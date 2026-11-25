@@ -990,6 +990,8 @@ class FlvConverter:
             tags.append(tag)
             prev_expected = 11 + size
             p += 11 + size
+            if p == len(d):
+                rep.warn(f"file ends at offset {p} without the final PreviousTagSize (truncated after the last tag)")
         meta = next((s["value"] for s in scripts if s["name"] == "onMetaData"), None)
         rep.data = {"header": header, "metadata": meta, "scripts": scripts, "tag_counts": dict(Counter(t["type"] for t in tags)),
                     "codecs": {k: dict(v) for k, v in stats.items() if v}, "keyframes": keyframes, "last_timestamp_ms": last_ts,
