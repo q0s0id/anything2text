@@ -1,0 +1,85 @@
+﻿///$tab Main
+SET ThousandSep=',';
+SET DateFormat='YYYY-MM-DD';
+LET vToday = Today();
+vNoLet = 1 + 2;   // LET is optional
+/* block
+   comment */
+REM this whole thing is a comment;
+$(Must_Include=lib://Scripts/common.qvs);
+LIB CONNECT TO 'Sales DB (user)';
+ODBC CONNECT TO MyDsn (XUserId is abc, XPassword is def);
+///$tab Load
+Map_Region:
+MAPPING LOAD * INLINE [
+Code, Region
+N, North
+S, South
+];
+
+[Sales Facts]:
+LOAD
+    OrderID,
+    ApplyMap('Map_Region', RegionCode, 'Unknown') AS Region,
+    Amount * 1.2 as [Amount Gross],
+    "Customer Name",
+    Extension
+FROM [lib://Data/sales_$(vToday).qvd] (qvd)
+WHERE Amount > 0 and Comment <> 'a;b';
+
+Concatenate ([Sales Facts])
+LOAD OrderID, Amount
+FROM 'lib://Data/old sales.xlsx' (ooxml, embedded labels, table is Sheet1);
+
+Totals:
+NoConcatenate
+LOAD Region, Sum(Amount) as Total
+RESIDENT [Sales Facts]
+GROUP BY Region
+ORDER BY Region desc;
+
+LEFT JOIN (Totals)
+LOAD Region, Count(OrderID) as Orders;
+SQL SELECT Region, OrderID FROM dbo."Order Lines" o JOIN [dbo].[Regions] r ON 1=1;
+
+Calendar:
+LOAD Date(MakeDate(2024) + RecNo() - 1) as Date
+AUTOGENERATE 366;
+///$tab Control
+SUB Log(msg, level)
+  TRACE [$(level)] $(msg);
+END SUB
+
+FOR i = 1 TO 3 STEP 1
+  IF $(i) = 2 THEN
+    CALL Log('two', 'info');
+  ELSEIF $(i) = 3 THEN
+    LET vMsg = 'three' & chr(39) & '$(=Replace('a', 'b', 'c'))';
+  ELSE
+    CALL Log('other', 'debug')
+  END IF
+NEXT i
+
+FOR EACH vFile IN FileList('lib://Data/*.csv')
+  WHEN IsNull(vFile) EXIT FOR;
+NEXT vFile
+
+DO WHILE i < 10
+  LET i = i + 1;
+LOOP
+
+SWITCH vMode
+CASE 1
+  TRACE one;
+DEFAULT
+  TRACE other;
+END SWITCH
+
+STORE [Sales Facts] INTO [lib://Out/sales.qvd] (qvd);
+STORE OrderID, Region FROM Totals INTO 'lib://Out/totals.csv' (txt);
+DROP TABLE Calendar;
+DROP FIELDS Extension FROM [Sales Facts];
+RENAME FIELD Amount TO NetAmount;
+QUALIFY *;
+UNQUALIFY OrderID;
+EXIT SCRIPT;
