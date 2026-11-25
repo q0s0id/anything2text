@@ -1537,13 +1537,13 @@ def read_rig_property_ref(c: Cursor) -> dict:  # v2.rs 8804
 
 
 def read_rig_asset(c: Cursor, asset_id: int, version: int, start: int) -> dict:  # v2.rs 8483 (partial)
-    """Header, nodes, controls, constraints, channels, drivers ported; any other rig section still raises Unported at the asset start."""
+    """Header, nodes, controls, constraints, channels, drivers, poses ported; any other rig section still raises Unported at the asset start."""
     owner = c.read_u16()
     counts = [c.read_u16() for _ in range(6)]  # nodes, controls, constraints, channels, drivers, poses
     counts.append(c.read_u16() if version >= 17 else 0)  # Q1S_VERSION_RIG_DEFORMERS
     counts += [c.read_u16() for _ in range(3)] if version >= 18 else [0, 0, 0]  # RIG_POSE_VARIANTS
-    if any(counts[5:]):
-        raise Unported("asset:Rig sections after drivers (read_rig_asset v2.rs 8643-8803)", start)
+    if any(counts[6:]):
+        raise Unported("asset:Rig sections after poses (read_rig_asset v2.rs 8661-8803)", start)
     nodes = []
     for _ in range(counts[0]):
         nid, name = c.read_u16(), c.read_string_u16()
@@ -1619,8 +1619,16 @@ def read_rig_asset(c: Cursor, asset_id: int, version: int, start: int) -> dict: 
         d["target"] = read_rig_property_ref(c)
         d["target_min"], d["target_max"] = _f(c), _f(c)
         drivers.append(d)
+    poses = []
+    for _ in range(counts[5]):  # v2.rs 8643
+        pid, name = c.read_u16(), c.read_string_u16()
+        values = []
+        for _ in range(c.read_u16()):
+            prop = read_rig_property_ref(c)
+            values.append({"property": prop, "value": _f(c)})
+        poses.append({"pose_id": pid, "name": name, "values": values})
     return {"asset_id": asset_id, "owner_q0rg_id": owner, "nodes": nodes, "controls": controls,
-            "constraints": constraints, "channels": channels, "drivers": drivers, "poses": [], "deformers": [], "pose_drivers": [], "mirror_pairs": [],
+            "constraints": constraints, "channels": channels, "drivers": drivers, "poses": poses, "deformers": [], "pose_drivers": [], "mirror_pairs": [],
             "variants": []}
 
 

@@ -33,7 +33,8 @@ P["assets"].append({"Rig": {"asset_id": 60, "owner_q0rg_id": 1, "nodes": [
                                                           {"frame": 4, "value": 1.25, "easing": {"Preset": {"family": "Back", "mode": "InOut"}}}]},
                  {"property": {"ControlX": 1}, "keys": [{"frame": 2, "value": -3.5, "easing": "Hold"}]}],
     "drivers": [{"driver_id": 1, "source_control": 2, "source_min": 0.0, "source_max": 2.5, "target": {"NodeTy": 3},
-                 "target_min": -1.0, "target_max": 1.0}], "poses": [], "deformers": [], "pose_drivers": [],
+                 "target_min": -1.0, "target_max": 1.0}], "poses": [{"pose_id": 1, "name": "wave", "values": [{"property": {"NodeRotation": 2}, "value": 0.5}, {"property": {"ControlValue": 2}, "value": 1.75}]},
+              {"pose_id": 2, "name": "rest", "values": []}], "deformers": [], "pose_drivers": [],
     "mirror_pairs": [], "variants": []}})
 json.dump(src, open(G + "rig_nodes.source.json", "w"))
 for out in ["rig_nodes.q1s", "rig_nodes.q0s"]:
