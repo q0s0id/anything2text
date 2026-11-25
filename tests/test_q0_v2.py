@@ -123,3 +123,16 @@ def test_invalid_asset_kind_and_flags():
         q0_v2.parse_body(hdr + b"\x01\x00\x09\x00\x00", 51)
     with pytest.raises(q0_v2.V2Error, match="unsupported flags"):
         q0_v2.parse_body(b"\x02\x00" + hdr[2:], 51)
+
+
+def test_samples_exercise_every_packed_handle_mode():
+    q0_v2.PACKED_TRACE = seen = set()
+    try:
+        for p in V2:
+            info = open_container(open(p, "rb").read())
+            q0_v2.parse_body(info["body"], info["body_version"])
+    finally:
+        q0_v2.PACKED_TRACE = None
+    assert {(h >> 3) & 3 for h in seen if h & 1} == {0, 1, 2, 3}
+    assert {(h >> 5) & 3 for h in seen if h & 2} >= {0, 1, 2}
+    assert any(not h & 4 for h in seen) and any(h & 0x80 for h in seen)

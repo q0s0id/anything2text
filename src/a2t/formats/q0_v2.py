@@ -15,8 +15,10 @@ gives (what ``bin/q0dump dump`` prints under ``decoded.project``): externally
 tagged enums (``{"Vector": {...}}``), unit enums as strings (``"Round"``),
 ``Option`` as ``null``, bytes as standard padded base64, map keys as strings,
 object keys sorted (serde_json ``Value`` without ``preserve_order``).  f32
-values are kept as Python floats holding the exact f32 value; non-finite
-floats become ``None`` like serde_json does.
+values are Python floats holding the exact f32 value: q0dump goes through
+``to_value``, which widens f32 to f64, so its JSON prints the same digits as
+Python's ``repr`` (e.g. ``1.100000023841858``).  Non-finite floats become
+``None`` like serde_json does.
 
 The reader decodes as far as the port goes and then stops: the result carries
 the decoded prefix, the list of top-level keys that are complete, and the
@@ -61,6 +63,9 @@ HANDLE_RAW, HANDLE_ON_GRID, HANDLE_QUADRATIC, HANDLE_SHARED = 0, 1, 2, 3
 
 CAP_SHAPES = {0: "Round", 1: "Butt", 2: "Square"}
 JOIN_SHAPES = {0: "Bevel", 1: "Miter", 2: "Round"}
+
+# Set to a set() to collect every packed anchor header byte decoded (tests).
+PACKED_TRACE = None
 
 _F32 = struct.Struct("<f")
 _U32 = struct.Struct("<I")
@@ -235,6 +240,8 @@ def read_packed_path(c: Cursor, state: dict) -> dict:  # v2.rs 6671
     anchors = []
     for _ in range(c.read_u16()):
         header = c.read_u8()
+        if "seen" in state:  # optional instrumentation for tests
+            state["seen"].add(header)
         has = [bool(header & PACKED_HAS_IN), bool(header & PACKED_HAS_OUT)]
         modes = [(header >> PACKED_IN_SHIFT) & 3, (header >> PACKED_OUT_SHIFT) & 3]
         for side in range(2):
@@ -363,6 +370,8 @@ def parse_asset(c: Cursor, version: int, packed: bool, earlier: list, media: dic
             else:
                 raise V2Error("packed paths repeat a missing drawing")
         state = {"previous": (0, 0), "control": None}
+        if PACKED_TRACE is not None:
+            state["seen"] = PACKED_TRACE
         for _ in range(path_count):
             if packed:
                 paths.append(read_packed_path(c, state))
