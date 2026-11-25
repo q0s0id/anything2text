@@ -1,1 +1,982 @@
-"""TODO"""
+"""Containers and common media: ZIP, gzip/bzip2/xz, tar, generic OLE2, PNG, GIF, JPEG, RIFF (WAV/AVI/WEBP).
+
+Archives produce one child report per member (recursively, depth-limited), so a zip of
+MIDI files becomes a zip report with fully decoded MIDI children. Images get chunk/segment
+listings, metadata, decoded pixels where feasible (PNG, GIF) with colour stats and an ASCII
+preview; WAV gets format, duration and per-channel peak/RMS. Everything else is kept raw.
+"""
+from __future__ import annotations
+
+import bz2
+import contextvars
+import lzma
+import math
+import os
+import struct
+import zlib
+
+from ..core import Blob, Report
+from ..imaging import stats_and_preview
+from ..markdown import esc, table
+from ..registry import convert_bytes, register
+
+_DEPTH = contextvars.ContextVar("a2t_depth", default=0)
+MAX_DEPTH = 6
+MAX_MEMBERS = 5000
+
+
+def convert_child(data: bytes, name: str, opts) -> Report:
+    d = _DEPTH.get()
+    if d >= MAX_DEPTH:
+        r = Report("generic", "Generic file (nesting limit reached)")
+        r.data = {"raw": Blob(data, 0, name)}
+        r.source = {"path": name, "size": len(data)}
+        r.warn(f"nesting depth {MAX_DEPTH} reached; member kept raw")
+        return r
+    tok = _DEPTH.set(d + 1)
+    try:
+        return convert_bytes(data, name, opts)
+    finally:
+        _DEPTH.reset(tok)
+
+
+# ------------------------------------------------------------------ archives
+
+@register
+class ZipConverter:
+    id = "zip"
+    name = "ZIP archive"
+    extensions = (".zip", ".jar", ".apk", ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".epub", ".whl", ".nupkg", ".vsix")
+    description = "Every entry with metadata (method, sizes, CRC, times) and a fully converted child report per file."
+
+    def sniff(self, head, path):
+        return 0.9 if head[:4] in (b"PK\x03\x04", b"PK\x05\x06") else 0.0
+
+    def convert(self, data, path, opts) -> Report:
+        from ..zipread import ZipArchive
+        rep = Report(self.id, self.name)
+        z = ZipArchive(data)
+        for w in z.warnings:
+            rep.warn(w)
+        entries = []
+        for i, e in enumerate(z.entries[:MAX_MEMBERS]):
+            info = e.info()
+            if not e.is_dir:
+                b = z.read(e)
+                if b is None:
+                    info["raw"] = Blob(z.raw(e), e.data_offset, e.name, "could not decompress")
+                else:
+                    child = convert_child(b, f"{path}!/{e.name}", opts)
+                    info["child"] = len(rep.children)
+                    info["detected"] = child.format_id
+                    rep.children.append(child)
+            if e.warnings:
+                info["warnings"] = e.warnings
+                for w in e.warnings:
+                    rep.warn(f"{e.name}: {w}")
+            entries.append(info)
+        if len(z.entries) > MAX_MEMBERS:
+            rep.warn(f"only the first {MAX_MEMBERS} of {len(z.entries)} entries were expanded")
+        kind = "ZIP"
+        names = {e.name for e in z.entries}
+        if "[Content_Types].xml" in names:
+            kind = "Office Open XML (" + ("Word" if any(n.startswith("word/") for n in names) else "Excel" if any(n.startswith("xl/") for n in names)
+                                         else "PowerPoint" if any(n.startswith("ppt/") for n in names) else "?") + ")"
+        elif "META-INF/MANIFEST.MF" in names:
+            kind = "Java archive (JAR/APK)" if "AndroidManifest.xml" not in names else "Android package (APK)"
+        elif "mimetype" in names:
+            mt = z.read(z.get("mimetype")) or b""
+            kind = f"OpenDocument/EPUB ({mt.decode('ascii', 'replace').strip()})"
+        rep.data = {"archive_comment": z.comment, "entries": entries}
+        rep.summary = {"kind": kind, "entries": len(z.entries), "files": sum(1 for e in z.entries if not e.is_dir),
+                       "uncompressed_bytes": sum(e.usize for e in z.entries), "compressed_bytes": sum(e.csize for e in z.entries)}
+        rows = [{k: e.get(k) for k in ("name", "method", "size", "compressed_size", "crc32", "modified", "detected") if k in e} for e in entries]
+        rep.markdown_sections.append(("Entries", table(rows, opts)))
+        rep._md_skip_full = True
+        return rep
+
+
+GZ_OS = {0: "FAT", 1: "Amiga", 2: "VMS", 3: "Unix", 4: "VM/CMS", 5: "Atari TOS", 6: "HPFS", 7: "Macintosh", 8: "Z-System",
+         9: "CP/M", 10: "TOPS-20", 11: "NTFS", 12: "QDOS", 13: "Acorn RISCOS", 255: "unknown"}
+
+
+@register
+class CompressedConverter:
+    id = "compressed"
+    name = "Compressed stream (gzip / bzip2 / xz / lzma / zlib)"
+    extensions = (".gz", ".tgz", ".bz2", ".xz", ".lzma", ".z")
+    description = "Header fields (gzip: name, mtime, OS, comment, extra), every member, decompressed child report."
+
+    def sniff(self, head, path):
+        if head[:2] == b"\x1f\x8b" or head[:3] == b"BZh" or head[:6] == b"\xfd7zXZ\x00":
+            return 0.9
+        if head[:1] == b"\x5d" and path.lower().endswith(".lzma"):
+            return 0.7
+        return 0.0
+
+    def convert(self, data, path, opts) -> Report:
+        rep = Report(self.id, self.name)
+        base = os.path.basename(path)
+        inner = base.rsplit(".", 1)[0] if "." in base else base + ".out"
+        if base.lower().endswith(".tgz"):
+            inner = base[:-4] + ".tar"
+        if data[:2] == b"\x1f\x8b":
+            members, out, pos = [], bytearray(), 0
+            while pos < len(data) and data[pos:pos + 2] == b"\x1f\x8b":
+                h = {"offset": pos}
+                cm, flg = data[pos + 2], data[pos + 3]
+                mtime = struct.unpack_from("<I", data, pos + 4)[0]
+                h.update(method="deflate" if cm == 8 else cm, flags=flg, mtime=mtime or None,
+                         mtime_utc=__import__("time").strftime("%Y-%m-%dT%H:%M:%SZ", __import__("time").gmtime(mtime)) if mtime else None, extra_flags=data[pos + 8], os=GZ_OS.get(data[pos + 9], data[pos + 9]))
+                p = pos + 10
+                if flg & 4:
+                    xl = struct.unpack_from("<H", data, p)[0]
+                    h["extra_hex"] = data[p + 2:p + 2 + xl].hex()
+                    p += 2 + xl
+                if flg & 8:
+                    e = data.index(b"\0", p)
+                    h["original_name"] = data[p:e].decode("latin-1")
+                    p = e + 1
+                if flg & 16:
+                    e = data.index(b"\0", p)
+                    h["comment"] = data[p:e].decode("latin-1")
+                    p = e + 1
+                if flg & 2:
+                    h["header_crc16"] = struct.unpack_from("<H", data, p)[0]
+                    p += 2
+                d = zlib.decompressobj(-15)
+                try:
+                    chunk = d.decompress(data[p:])
+                except zlib.error as ex:
+                    rep.errors.append({"error": f"deflate error in member at {pos}: {ex}"})
+                    rep.unparsed.append(Blob(data[pos:], pos, "undecodable gzip member"))
+                    break
+                tail = d.unused_data
+                if len(tail) >= 8:
+                    crc, isize = struct.unpack_from("<II", tail, 0)
+                    h["crc32"] = f"{crc:08x}"
+                    h["isize"] = isize
+                    h["crc_ok"] = (zlib.crc32(chunk) & 0xFFFFFFFF) == crc
+                    if not h["crc_ok"]:
+                        rep.warn(f"gzip member at {pos}: CRC mismatch")
+                    tail = tail[8:]
+                else:
+                    rep.warn("gzip trailer missing (truncated)")
+                h["size"] = len(chunk)
+                members.append(h)
+                out += chunk
+                consumed = len(data) - pos - len(tail)
+                pos += consumed
+                if h.get("original_name"):
+                    inner = h["original_name"]
+                if not tail.startswith(b"\x1f\x8b"):
+                    if tail.strip(b"\0"):
+                        rep.unparsed.append(Blob(tail, pos, "bytes after the last gzip member"))
+                    break
+            rep.data = {"container": "gzip", "members": members}
+            payload = bytes(out)
+        else:
+            kind = "bzip2" if data[:3] == b"BZh" else "xz" if data[:6] == b"\xfd7zXZ\x00" else "lzma"
+            try:
+                payload = bz2.decompress(data) if kind == "bzip2" else lzma.decompress(data)
+            except Exception as ex:
+                rep.errors.append({"error": f"{kind} decompression failed: {ex}"})
+                rep.data = {"container": kind, "raw": Blob(data, 0)}
+                return rep
+            rep.data = {"container": kind}
+            if kind == "bzip2":
+                rep.data["block_size_100k"] = int(chr(data[3])) if data[3:4].isdigit() else None
+        rep.summary = {"container": rep.data["container"], "compressed_bytes": len(data), "decompressed_bytes": len(payload),
+                       "ratio": round(len(data) / len(payload), 4) if payload else None, "inner_name": inner}
+        rep.children.append(convert_child(payload, f"{path}!/{inner}", opts))
+        rep.summary["inner_format"] = rep.children[0].format_id
+        return rep
+
+
+@register
+class TarConverter:
+    id = "tar"
+    name = "tar archive"
+    extensions = (".tar",)
+    description = "ustar/pax/GNU headers for every member (mode, owner, times, links) and converted child per file."
+
+    def sniff(self, head, path):
+        return 0.9 if len(head) >= 512 and head[257:262] == b"ustar" else (0.4 if path.lower().endswith(".tar") else 0.0)
+
+    def convert(self, data, path, opts) -> Report:
+        rep = Report(self.id, self.name)
+        pos, members = 0, []
+        longname = None
+        pax: dict = {}
+        types = {b"0": "file", b"\0": "file", b"1": "hardlink", b"2": "symlink", b"3": "char device", b"4": "block device",
+                 b"5": "directory", b"6": "fifo", b"7": "contiguous", b"x": "pax header", b"g": "pax global", b"L": "GNU long name",
+                 b"K": "GNU long link"}
+
+        def num(b):
+            b = b.strip(b"\0 ")
+            if not b:
+                return 0
+            if b[0] & 0x80:
+                return int.from_bytes(b, "big") & ~(0x80 << (8 * (len(b) - 1)))
+            try:
+                return int(b, 8)
+            except ValueError:
+                return None
+        while pos + 512 <= len(data):
+            h = data[pos:pos + 512]
+            if h == bytes(512):
+                break
+            name = h[0:100].split(b"\0")[0].decode("utf-8", "replace")
+            size = num(h[124:136]) or 0
+            t = h[156:157]
+            chk = num(h[148:156])
+            calc = sum(h[:148]) + 32 * 8 + sum(h[156:])
+            prefix = h[345:500].split(b"\0")[0].decode("utf-8", "replace") if h[257:262] == b"ustar" else ""
+            if prefix:
+                name = prefix + "/" + name
+            body = data[pos + 512:pos + 512 + size]
+            if t in (b"L",):
+                longname = body.split(b"\0")[0].decode("utf-8", "replace")
+                pos += 512 + (size + 511) // 512 * 512
+                continue
+            if t in (b"x",):
+                for line in body.decode("utf-8", "replace").split("\n"):
+                    if " " in line and "=" in line:
+                        k, v = line.split(" ", 1)[1].split("=", 1)
+                        pax[k] = v
+                pos += 512 + (size + 511) // 512 * 512
+                continue
+            m = {"name": pax.pop("path", None) or longname or name, "type": types.get(t, t.decode("latin-1")), "size": size,
+                 "mode": oct(num(h[100:108]) or 0), "uid": num(h[108:116]), "gid": num(h[116:124]), "mtime": num(h[136:148]),
+                 "uname": h[265:297].split(b"\0")[0].decode("utf-8", "replace"), "gname": h[297:329].split(b"\0")[0].decode("utf-8", "replace"),
+                 "offset": pos, "checksum_ok": chk == calc}
+            if t in (b"1", b"2"):
+                m["link_target"] = h[157:257].split(b"\0")[0].decode("utf-8", "replace")
+            if pax:
+                m["pax"] = dict(pax)
+                pax.clear()
+            longname = None
+            if not m["checksum_ok"]:
+                rep.warn(f"header checksum mismatch at {pos}")
+            if t in (b"0", b"\0", b"7") and len(members) < MAX_MEMBERS:
+                m["child"] = len(rep.children)
+                child = convert_child(body, f"{path}!/{m['name']}", opts)
+                m["detected"] = child.format_id
+                rep.children.append(child)
+            members.append(m)
+            pos += 512 + (size + 511) // 512 * 512
+        rep.data = {"members": members}
+        if pos < len(data) and data[pos:].strip(b"\0"):
+            rep.unparsed.append(Blob(data[pos:], pos, "trailing bytes"))
+        rep.summary = {"members": len(members), "files": sum(1 for m in members if m["type"] == "file"),
+                       "total_bytes": sum(m["size"] for m in members)}
+        rep.markdown_sections.append(("Members", table([{k: m.get(k) for k in ("name", "type", "size", "mode", "uname", "mtime", "link_target", "detected") if k in m} for m in members], opts)))
+        rep._md_skip_full = True
+        return rep
+
+
+@register
+class CfbConverter:
+    id = "cfb"
+    name = "OLE2 compound file (doc/xls/ppt/msi/msg/…)"
+    extensions = (".doc", ".xls", ".ppt", ".msi", ".msg", ".pub", ".vsd", ".mpp", ".db", ".max")
+    description = "Directory tree, every stream (raw), summary-information property sets, strings per stream."
+
+    def sniff(self, head, path):
+        return 0.6 if head[:8] == bytes.fromhex("d0cf11e0a1b11ae1") else 0.0
+
+    def convert(self, data, path, opts) -> Report:
+        from ..cfb import SUMMARY_NAMES, open_cfb, read_property_set
+        from ..core import iter_strings
+        rep = Report(self.id, self.name)
+        cf = open_cfb(data)
+        for w in cf.warnings:
+            rep.warn(w)
+        streams, props = [], {}
+        for e in cf.walk():
+            if e.type != 2:
+                continue
+            b = cf.read(e)
+            s = {"path": "/".join(e.path), "size": len(b), "raw": Blob(b, None, "/".join(e.path))}
+            if e.name.lstrip("\x05") in ("SummaryInformation", "DocumentSummaryInformation"):
+                props[e.name.lstrip("\x05")] = s["property_set"] = read_property_set(b)
+            strs = [{"offset": o, "encoding": enc, "text": t} for o, enc, t in iter_strings(b, 6)][:2000]
+            if strs:
+                s["strings"] = strs
+            streams.append(s)
+        kinds = {"WordDocument": "Word 97-2003", "Workbook": "Excel 97-2003", "Book": "Excel 5", "PowerPoint Document": "PowerPoint 97-2003",
+                 "__substg1.0_0037001F": "Outlook message", "Contents": "possibly binary FLA / other"}
+        names = {s["path"].split("/")[-1] for s in streams}
+        app = next((v for k, v in kinds.items() if k in names), "unknown application")
+        rep.data = {"header": cf.header, "directory": [e.to_json() for e in cf.entries], "streams": streams, "property_sets": props}
+        summ = {}
+        for sec in props.get("SummaryInformation", {}).get("sections", []):
+            for pid, v in sec["properties"].items():
+                if pid in SUMMARY_NAMES and v not in (None, ""):
+                    summ[SUMMARY_NAMES[pid]] = v
+        rep.summary = {"application": app, "streams": len(streams), "storages": sum(1 for e in cf.entries if e.type == 1), **summ}
+        rep.markdown_sections.append(("Streams", table([{"path": esc(s["path"]), "size": s["size"], "strings": len(s.get("strings", []))} for s in streams], opts)))
+        for s in streams:
+            if s.get("strings"):
+                rep.markdown_sections.append((f"Strings in {esc(s['path'])}", "\n".join(f"- @{x['offset']} ({x['encoding']}): `{esc(x['text'][:300])}`" for x in s["strings"][:300])))
+        rep._md_skip_full = True
+        return rep
+
+
+# ------------------------------------------------------------------ images
+
+PNG_COLOR = {0: "grayscale", 2: "RGB", 3: "palette", 4: "grayscale+alpha", 6: "RGBA"}
+
+
+def _paeth(a, b, c):
+    p = a + b - c
+    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+    return a if pa <= pb and pa <= pc else (b if pb <= pc else c)
+
+
+def png_pixels(ihdr: dict, raw: bytes, palette, trns) -> bytes:
+    w, h, bd, ct = ihdr["width"], ihdr["height"], ihdr["bit_depth"], ihdr["color_type"]
+    ch = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[ct]
+    bpp_bits = ch * bd
+    stride = (w * bpp_bits + 7) // 8
+    bpp = max(1, bpp_bits // 8)
+    out = bytearray(w * h * 4)
+    prev = bytearray(stride)
+    p = 0
+    for y in range(h):
+        f = raw[p]
+        line = bytearray(raw[p + 1:p + 1 + stride])
+        p += 1 + stride
+        for i in range(stride):
+            a = line[i - bpp] if i >= bpp else 0
+            b = prev[i]
+            c = prev[i - bpp] if i >= bpp else 0
+            if f == 1:
+                line[i] = (line[i] + a) & 255
+            elif f == 2:
+                line[i] = (line[i] + b) & 255
+            elif f == 3:
+                line[i] = (line[i] + ((a + b) >> 1)) & 255
+            elif f == 4:
+                line[i] = (line[i] + _paeth(a, b, c)) & 255
+        prev = line
+        for x in range(w):
+            if bd < 8:
+                bitpos = x * bd
+                v = (line[bitpos // 8] >> (8 - bd - bitpos % 8)) & ((1 << bd) - 1)
+                samples = [v]
+            elif bd == 8:
+                samples = list(line[x * ch:(x + 1) * ch])
+            else:
+                samples = [line[(x * ch + k) * 2] for k in range(ch)]  # high byte of 16-bit
+            if ct == 3:
+                r_, g, b_ = palette[samples[0]] if samples[0] < len(palette) else (0, 0, 0)
+                a_ = trns[samples[0]] if trns and samples[0] < len(trns) else 255
+            elif ct in (0, 4):
+                v = samples[0] * 255 // ((1 << bd) - 1) if bd < 8 else samples[0]
+                r_ = g = b_ = v
+                a_ = samples[1] if ct == 4 else 255
+            else:
+                r_, g, b_ = samples[:3]
+                a_ = samples[3] if ct == 6 else 255
+            o = (y * w + x) * 4
+            out[o:o + 4] = bytes((r_, g, b_, a_))
+    return bytes(out)
+
+
+@register
+class PngConverter:
+    id = "png"
+    name = "PNG image"
+    extensions = (".png", ".apng")
+    description = "Every chunk (CRC-checked), IHDR/PLTE/tRNS/text/time/phys/colour chunks decoded, APNG frames, pixels → stats + ASCII preview."
+
+    def sniff(self, head, path):
+        return 1.0 if head[:8] == b"\x89PNG\r\n\x1a\n" else 0.0
+
+    def convert(self, data, path, opts) -> Report:
+        rep = Report(self.id, self.name)
+        pos, chunks, idat = 8, [], bytearray()
+        ihdr, palette, trns, texts = None, [], None, []
+        while pos + 12 <= len(data):
+            ln, typ = struct.unpack_from(">I4s", data, pos)
+            body = data[pos + 8:pos + 8 + ln]
+            crc = struct.unpack_from(">I", data, pos + 8 + ln)[0] if pos + 12 + ln <= len(data) else None
+            t = typ.decode("latin-1")
+            c = {"offset": pos, "type": t, "length": ln, "crc_ok": crc == (zlib.crc32(typ + body) & 0xFFFFFFFF),
+                 "critical": t[0].isupper(), "public": t[1].isupper()}
+            try:
+                if t == "IHDR":
+                    w, h, bd, ct, cm, fm, il = struct.unpack(">IIBBBBB", body)
+                    ihdr = dict(width=w, height=h, bit_depth=bd, color_type=ct, color=PNG_COLOR.get(ct), compression=cm, filter=fm, interlace="Adam7" if il else "none")
+                    c["decoded"] = ihdr
+                elif t == "PLTE":
+                    palette = [tuple(body[i:i + 3]) for i in range(0, len(body) - 2, 3)]
+                    c["decoded"] = {"entries": len(palette), "colors": ["#%02X%02X%02X" % p for p in palette]}
+                elif t == "tRNS":
+                    trns = list(body)
+                    c["decoded"] = {"alpha": trns} if ihdr and ihdr["color_type"] == 3 else {"raw_hex": body.hex()}
+                elif t == "IDAT":
+                    idat += body
+                    c["decoded"] = None
+                elif t == "tEXt":
+                    k, _, v = body.partition(b"\0")
+                    texts.append({"keyword": k.decode("latin-1"), "text": v.decode("latin-1")})
+                    c["decoded"] = texts[-1]
+                elif t == "zTXt":
+                    k, _, v = body.partition(b"\0")
+                    texts.append({"keyword": k.decode("latin-1"), "text": zlib.decompress(v[1:]).decode("latin-1"), "compressed": True})
+                    c["decoded"] = texts[-1]
+                elif t == "iTXt":
+                    k, _, rest = body.partition(b"\0")
+                    cf, cmth = rest[0], rest[1]
+                    lang, _, rest = rest[2:].partition(b"\0")
+                    tk, _, txt = rest.partition(b"\0")
+                    if cf:
+                        txt = zlib.decompress(txt)
+                    texts.append({"keyword": k.decode("latin-1"), "language": lang.decode("latin-1"), "translated_keyword": tk.decode("utf-8", "replace"),
+                                  "text": txt.decode("utf-8", "replace"), "compressed": bool(cf)})
+                    c["decoded"] = texts[-1]
+                elif t == "tIME":
+                    y, mo, d, hh, mi, ss = struct.unpack(">HBBBBB", body)
+                    c["decoded"] = {"modified": f"{y:04d}-{mo:02d}-{d:02d}T{hh:02d}:{mi:02d}:{ss:02d}Z"}
+                elif t == "pHYs":
+                    x, y, u = struct.unpack(">IIB", body)
+                    c["decoded"] = {"x_ppu": x, "y_ppu": y, "unit": "metre" if u == 1 else "unknown", **({"dpi": [round(x * 0.0254, 2), round(y * 0.0254, 2)]} if u == 1 else {})}
+                elif t == "gAMA":
+                    c["decoded"] = {"gamma": struct.unpack(">I", body)[0] / 100000}
+                elif t == "sRGB":
+                    c["decoded"] = {"rendering_intent": ["perceptual", "relative colorimetric", "saturation", "absolute colorimetric"][body[0]] if body and body[0] < 4 else body.hex()}
+                elif t == "cHRM":
+                    v = [x / 100000 for x in struct.unpack(">8I", body)]
+                    c["decoded"] = {"white": v[0:2], "red": v[2:4], "green": v[4:6], "blue": v[6:8]}
+                elif t == "iCCP":
+                    k, _, v = body.partition(b"\0")
+                    prof = zlib.decompress(v[1:])
+                    c["decoded"] = {"profile_name": k.decode("latin-1"), "profile_size": len(prof), "profile": Blob(prof, None, "ICC profile")}
+                elif t == "bKGD":
+                    c["decoded"] = {"raw_hex": body.hex()}
+                elif t == "acTL":
+                    n, plays = struct.unpack(">II", body)
+                    c["decoded"] = {"frames": n, "plays": plays or "infinite"}
+                elif t == "fcTL":
+                    seq, w, h, x, y, dn, dd, dop, bop = struct.unpack(">IIIIIHHBB", body)
+                    c["decoded"] = {"sequence": seq, "width": w, "height": h, "x": x, "y": y, "delay_s": round(dn / (dd or 100), 4),
+                                    "dispose": ["none", "background", "previous"][dop] if dop < 3 else dop, "blend": ["source", "over"][bop] if bop < 2 else bop}
+                elif t == "IEND":
+                    c["decoded"] = None
+                else:
+                    c["raw"] = Blob(body, pos + 8, t)
+            except Exception as ex:
+                c["decode_error"] = str(ex)
+                c["raw"] = Blob(body, pos + 8, t)
+            if not c["crc_ok"]:
+                rep.warn(f"chunk {t} at {pos}: CRC mismatch")
+            chunks.append(c)
+            pos += 12 + ln
+            if t == "IEND":
+                break
+        if pos < len(data):
+            rep.unparsed.append(Blob(data[pos:], pos, "bytes after IEND"))
+            rep.warn(f"{len(data) - pos} bytes after IEND")
+        image: dict = {}
+        if ihdr:
+            try:
+                raw = zlib.decompress(bytes(idat))
+                image["decompressed_bytes"] = len(raw)
+                image["idat_compressed_bytes"] = len(idat)
+                if ihdr["interlace"] == "none" and ihdr["width"] * ihdr["height"] <= 16_000_000:
+                    image.update(stats_and_preview(ihdr["width"], ihdr["height"], png_pixels(ihdr, raw, palette, trns)))
+                elif ihdr["interlace"] != "none":
+                    image["note"] = "Adam7 interlaced: pixel preview not implemented"
+            except Exception as ex:
+                image["error"] = f"pixel decode failed: {ex}"
+                rep.warn(image["error"])
+        rep.data = {"ihdr": ihdr, "chunks": chunks, "text": texts, "image": image, "idat": Blob(bytes(idat), None, "concatenated IDAT (zlib)")}
+        rep.summary = {"size": f"{ihdr['width']}×{ihdr['height']}" if ihdr else None, "color": ihdr and ihdr["color"], "bit_depth": ihdr and ihdr["bit_depth"],
+                       "interlace": ihdr and ihdr["interlace"], "chunks": [c["type"] for c in chunks], "text_entries": len(texts),
+                       "animated": any(c["type"] == "acTL" for c in chunks)}
+        rep.markdown_sections.append(("Chunks", table([{"offset": c["offset"], "type": c["type"], "length": c["length"], "crc_ok": c["crc_ok"],
+                                                       "decoded": ", ".join(f"{k}={v}" for k, v in (c.get("decoded") or {}).items() if not isinstance(v, (list, Blob)))[:300]} for c in chunks], opts)))
+        if texts:
+            rep.markdown_sections.append(("Text", "\n".join(f"- **{esc(t['keyword'])}**: {esc(t['text'])}" for t in texts)))
+        if image.get("ascii_preview"):
+            rep.markdown_sections.append(("Preview", "Top colours: " + ", ".join(f"{c['rgba']} ({c['share']:.0%})" for c in image["top_colors"][:6])
+                                          + f"\n\n```text\n{image['ascii_preview']}\n```"))
+        rep._md_skip_full = True
+        return rep
+
+
+def lzw_decode(data: bytes, min_code: int, npix: int) -> bytes:
+    clear, end = 1 << min_code, (1 << min_code) + 1
+    size = min_code + 1
+    dic = [bytes([i]) for i in range(clear)] + [b"", b""]
+    out = bytearray()
+    prev = None
+    bitbuf = bits = 0
+    i = 0
+    while i < len(data) and len(out) < npix:
+        bitbuf |= data[i] << bits
+        bits += 8
+        i += 1
+        while bits >= size:
+            code = bitbuf & ((1 << size) - 1)
+            bitbuf >>= size
+            bits -= size
+            if code == clear:
+                size = min_code + 1
+                dic = dic[:clear + 2]
+                prev = None
+                continue
+            if code == end:
+                return bytes(out)
+            if code < len(dic):
+                entry = dic[code]
+                if prev is not None:
+                    dic.append(prev + entry[:1])
+            elif prev is not None:
+                entry = prev + prev[:1]
+                dic.append(entry)
+            else:
+                return bytes(out)
+            out += entry
+            prev = entry
+            if len(dic) == (1 << size) and size < 12:
+                size += 1
+    return bytes(out)
+
+
+@register
+class GifConverter:
+    id = "gif"
+    name = "GIF image"
+    extensions = (".gif",)
+    description = "Header, palettes, every extension block (GCE, comments, app/NETSCAPE loop), every frame; first frame pixels → preview."
+
+    def sniff(self, head, path):
+        return 1.0 if head[:6] in (b"GIF87a", b"GIF89a") else 0.0
+
+    def convert(self, data, path, opts) -> Report:
+        rep = Report(self.id, self.name)
+        w, h, flags, bg, aspect = struct.unpack_from("<HHBBB", data, 6)
+        p = 13
+        gct = []
+        if flags & 0x80:
+            n = 2 << (flags & 7)
+            gct = [tuple(data[p + i * 3:p + i * 3 + 3]) for i in range(n)]
+            p += 3 * n
+        blocks, frames, comments = [], [], []
+        gce = None
+        first_rgba = None
+        while p < len(data):
+            b = data[p]
+            if b == 0x3B:
+                blocks.append({"offset": p, "type": "trailer"})
+                p += 1
+                break
+            if b == 0x21:
+                label = data[p + 1]
+                q = p + 2
+                subs = []
+                while q < len(data) and data[q]:
+                    subs.append(data[q + 1:q + 1 + data[q]])
+                    q += 1 + data[q]
+                q += 1
+                blk = {"offset": p, "type": {0xF9: "graphic control", 0xFE: "comment", 0xFF: "application", 0x01: "plain text"}.get(label, f"ext 0x{label:02x}")}
+                if label == 0xF9 and subs and len(subs[0]) >= 4:
+                    pf, delay, ti = struct.unpack_from("<BHB", subs[0])
+                    gce = {"delay_s": delay / 100, "disposal": (pf >> 2) & 7, "user_input": bool(pf & 2), "transparent_index": ti if pf & 1 else None}
+                    blk.update(gce)
+                elif label == 0xFE:
+                    txt = b"".join(subs).decode("latin-1")
+                    comments.append(txt)
+                    blk["text"] = txt
+                elif label == 0xFF and subs:
+                    blk["application"] = subs[0].decode("latin-1")
+                    if subs[0][:8] in (b"NETSCAPE", b"ANIMEXTS") and len(subs) > 1 and len(subs[1]) >= 3:
+                        blk["loop_count"] = struct.unpack_from("<H", subs[1], 1)[0] or "infinite"
+                    else:
+                        blk["data"] = Blob(b"".join(subs[1:]), None, "application data")
+                else:
+                    blk["data"] = Blob(b"".join(subs), None)
+                blocks.append(blk)
+                p = q
+                continue
+            if b == 0x2C:
+                x, y, fw, fh, f2 = struct.unpack_from("<HHHHB", data, p + 1)
+                q = p + 10
+                lct = None
+                if f2 & 0x80:
+                    n = 2 << (f2 & 7)
+                    lct = [tuple(data[q + i * 3:q + i * 3 + 3]) for i in range(n)]
+                    q += 3 * n
+                mcs = data[q]
+                q += 1
+                lzw = bytearray()
+                while q < len(data) and data[q]:
+                    lzw += data[q + 1:q + 1 + data[q]]
+                    q += 1 + data[q]
+                q += 1
+                fr = {"offset": p, "x": x, "y": y, "width": fw, "height": fh, "interlaced": bool(f2 & 0x40), "local_palette": len(lct) if lct else 0,
+                      "lzw_min_code_size": mcs, "lzw_bytes": len(lzw), **(gce or {})}
+                if first_rgba is None and fw * fh <= 4_000_000:
+                    try:
+                        idx = lzw_decode(bytes(lzw), mcs, fw * fh)
+                        pal = lct or gct
+                        ti = (gce or {}).get("transparent_index")
+                        rgba = bytearray(fw * fh * 4)
+                        rows = list(range(fh))
+                        if f2 & 0x40:
+                            rows = list(range(0, fh, 8)) + list(range(4, fh, 8)) + list(range(2, fh, 4)) + list(range(1, fh, 2))
+                        for r_i, yy in enumerate(rows):
+                            for xx in range(fw):
+                                k = r_i * fw + xx
+                                v = idx[k] if k < len(idx) else 0
+                                c = pal[v] if v < len(pal) else (0, 0, 0)
+                                o = (yy * fw + xx) * 4
+                                rgba[o:o + 4] = bytes((*c, 0 if v == ti else 255))
+                        first_rgba = (fw, fh, bytes(rgba))
+                        fr["decoded_pixels"] = len(idx)
+                    except Exception as ex:
+                        fr["decode_error"] = str(ex)
+                frames.append(fr)
+                blocks.append({"offset": p, "type": "image", "frame": len(frames) - 1})
+                gce = None
+                p = q
+                continue
+            rep.warn(f"unknown block 0x{b:02x} at {p}")
+            rep.unparsed.append(Blob(data[p:], p, "unparsed tail"))
+            break
+        image = stats_and_preview(*first_rgba) if first_rgba else {}
+        total_delay = sum(f.get("delay_s", 0) for f in frames)
+        rep.data = {"version": data[:6].decode(), "screen": {"width": w, "height": h, "background_index": bg, "aspect": aspect,
+                    "color_resolution_bits": ((flags >> 4) & 7) + 1, "global_palette": ["#%02X%02X%02X" % c for c in gct]},
+                    "blocks": blocks, "frames": frames, "comments": comments, "first_frame": image}
+        rep.summary = {"version": data[:6].decode(), "size": f"{w}×{h}", "frames": len(frames), "animated": len(frames) > 1,
+                       "duration_s": round(total_delay, 3), "global_palette_colors": len(gct), "comments": len(comments)}
+        rep.markdown_sections.append(("Frames", table([{k: v for k, v in f.items() if k != "offset"} for f in frames], opts)))
+        if image.get("ascii_preview"):
+            rep.markdown_sections.append(("First frame preview", f"```text\n{image['ascii_preview']}\n```"))
+        rep._md_skip_full = True
+        return rep
+
+
+JPEG_MARKERS = {0xC0: "SOF0 baseline", 0xC1: "SOF1 extended", 0xC2: "SOF2 progressive", 0xC3: "SOF3 lossless", 0xC4: "DHT", 0xDB: "DQT",
+                0xDA: "SOS", 0xDD: "DRI", 0xFE: "COM", 0xD8: "SOI", 0xD9: "EOI", **{0xE0 + i: f"APP{i}" for i in range(16)}}
+EXIF_TAGS = {0x010F: "Make", 0x0110: "Model", 0x0112: "Orientation", 0x011A: "XResolution", 0x011B: "YResolution", 0x0128: "ResolutionUnit",
+             0x0131: "Software", 0x0132: "DateTime", 0x013B: "Artist", 0x8298: "Copyright", 0x8769: "ExifIFD", 0x8825: "GPSIFD",
+             0x829A: "ExposureTime", 0x829D: "FNumber", 0x8827: "ISO", 0x9003: "DateTimeOriginal", 0x9004: "DateTimeDigitized",
+             0x920A: "FocalLength", 0xA002: "PixelXDimension", 0xA003: "PixelYDimension", 0xA434: "LensModel", 0x9209: "Flash",
+             0x0001: "GPSLatitudeRef", 0x0002: "GPSLatitude", 0x0003: "GPSLongitudeRef", 0x0004: "GPSLongitude", 0x0006: "GPSAltitude",
+             0x010E: "ImageDescription", 0xA420: "ImageUniqueID", 0x9286: "UserComment"}
+
+
+def parse_tiff_ifds(t: bytes) -> dict:
+    if len(t) < 8:
+        return {}
+    bo = "<" if t[:2] == b"II" else ">"
+    out: dict = {}
+
+    def val(typ, cnt, off_or_val, raw4):
+        size = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1, 9: 4, 10: 8}.get(typ, 1) * cnt
+        b = raw4[:size] if size <= 4 else t[off_or_val:off_or_val + size]
+        if typ == 2:
+            return b.split(b"\0")[0].decode("latin-1", "replace")
+        if typ == 3:
+            v = list(struct.unpack(bo + f"{cnt}H", b[:2 * cnt]))
+        elif typ in (4, 9):
+            v = list(struct.unpack(bo + f"{cnt}{'I' if typ == 4 else 'i'}", b[:4 * cnt]))
+        elif typ in (5, 10):
+            nums = struct.unpack(bo + f"{2 * cnt}{'I' if typ == 5 else 'i'}", b[:8 * cnt])
+            v = [round(nums[i] / nums[i + 1], 6) if nums[i + 1] else None for i in range(0, len(nums), 2)]
+        elif typ == 1:
+            v = list(b)
+        else:
+            return b.hex()[:200]
+        return v[0] if len(v) == 1 else v
+
+    def ifd(off, depth=0):
+        if off + 2 > len(t) or depth > 4:
+            return
+        n = struct.unpack_from(bo + "H", t, off)[0]
+        for i in range(min(n, 500)):
+            e = off + 2 + i * 12
+            if e + 12 > len(t):
+                break
+            tag, typ, cnt = struct.unpack_from(bo + "HHI", t, e)
+            raw4 = t[e + 8:e + 12]
+            ov = struct.unpack_from(bo + "I", raw4)[0]
+            try:
+                v = val(typ, cnt, ov, raw4)
+            except Exception:
+                v = None
+            name = EXIF_TAGS.get(tag, f"0x{tag:04X}")
+            if name in ("ExifIFD", "GPSIFD"):
+                ifd(ov, depth + 1)
+            elif not (isinstance(v, list) and len(v) > 64):
+                out[name] = v
+    ifd(struct.unpack_from(bo + "I", t, 4)[0])
+    return out
+
+
+@register
+class JpegConverter:
+    id = "jpeg"
+    name = "JPEG image"
+    extensions = (".jpg", ".jpeg", ".jpe", ".jfif")
+    description = "Every marker segment, frame header (size, components, sampling), JFIF/Exif (incl. GPS)/comments; scan data kept raw."
+
+    def sniff(self, head, path):
+        return 1.0 if head[:3] == b"\xff\xd8\xff" else 0.0
+
+    def convert(self, data, path, opts) -> Report:
+        rep = Report(self.id, self.name)
+        p, segs, frame, exif, comments = 2, [{"offset": 0, "marker": "SOI"}], None, {}, []
+        while p + 2 <= len(data):
+            if data[p] != 0xFF:
+                nxt = data.find(b"\xff", p)
+                if nxt < 0:
+                    break
+                p = nxt
+                continue
+            m = data[p + 1]
+            if m in (0xD8, 0x01) or 0xD0 <= m <= 0xD7 or m == 0xFF:
+                p += 1 if m == 0xFF else 2
+                continue
+            if m == 0xD9:
+                segs.append({"offset": p, "marker": "EOI"})
+                p += 2
+                break
+            if p + 4 > len(data):
+                break
+            ln = struct.unpack_from(">H", data, p + 2)[0]
+            body = data[p + 4:p + 2 + ln]
+            s = {"offset": p, "marker": JPEG_MARKERS.get(m, f"0xFF{m:02X}"), "length": ln}
+            if m in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF) and len(body) >= 6:
+                prec, hh, ww, nc = struct.unpack_from(">BHHB", body)
+                comps = [{"id": body[6 + i * 3], "h_sampling": body[7 + i * 3] >> 4, "v_sampling": body[7 + i * 3] & 15, "quant_table": body[8 + i * 3]} for i in range(nc)]
+                frame = {"process": s["marker"], "precision": prec, "width": ww, "height": hh, "components": comps}
+                s["decoded"] = frame
+            elif m == 0xE0 and body[:5] == b"JFIF\0":
+                v1, v2, u, xd, yd = struct.unpack_from(">BBBHH", body, 5)
+                s["decoded"] = {"jfif": f"{v1}.{v2:02d}", "density_unit": ["none", "dpi", "dpcm"][u] if u < 3 else u, "x_density": xd, "y_density": yd}
+            elif m == 0xE1 and body[:6] == b"Exif\0\0":
+                exif = parse_tiff_ifds(body[6:])
+                s["decoded"] = {"exif_tags": len(exif)}
+            elif m == 0xE1 and body.startswith(b"http://ns.adobe.com/xap/1.0/\0"):
+                s["decoded"] = {"xmp": body[29:].decode("utf-8", "replace")}
+            elif m == 0xFE:
+                comments.append(body.decode("latin-1"))
+                s["decoded"] = {"comment": comments[-1]}
+            elif m == 0xEE and body[:5] == b"Adobe":
+                s["decoded"] = {"adobe_transform": body[11] if len(body) > 11 else None}
+            elif m == 0xE2 and body[:12] == b"ICC_PROFILE\0":
+                s["decoded"] = {"icc_chunk": body[12], "of": body[13]}
+            if m not in (0xC4, 0xDB, 0xDA) and "decoded" not in s:
+                s["raw"] = Blob(body, p + 4)
+            segs.append(s)
+            p += 2 + ln
+            if m == 0xDA:  # entropy-coded data until next non-RST marker
+                q = p
+                while True:
+                    q = data.find(b"\xff", q)
+                    if q < 0 or q + 1 >= len(data):
+                        q = len(data)
+                        break
+                    if data[q + 1] == 0 or 0xD0 <= data[q + 1] <= 0xD7:
+                        q += 2
+                        continue
+                    break
+                segs.append({"offset": p, "marker": "scan data", "length": q - p})
+                p = q
+        if p < len(data):
+            rep.unparsed.append(Blob(data[p:], p, "bytes after EOI"))
+        rep.data = {"frame": frame, "segments": segs, "exif": exif, "comments": comments, "raw": Blob(data, 0, "whole file")}
+        rep.summary = {"size": f"{frame['width']}×{frame['height']}" if frame else None, "process": frame and frame["process"],
+                       "components": frame and len(frame["components"]), "exif": {k: exif[k] for k in ("Make", "Model", "DateTimeOriginal", "Orientation") if k in exif},
+                       "comments": comments, "segments": len(segs)}
+        rep.markdown_sections.append(("Segments", table([{"offset": s["offset"], "marker": s["marker"], "length": s.get("length", ""),
+                                                         "decoded": str(s.get("decoded", ""))[:300]} for s in segs], opts)))
+        if exif:
+            rep.markdown_sections.append(("Exif", table([{"tag": k, "value": v} for k, v in exif.items()], opts)))
+        rep._md_skip_full = True
+        return rep
+
+
+# ------------------------------------------------------------------ RIFF
+
+WAVE_FORMATS = {1: "PCM", 2: "MS ADPCM", 3: "IEEE float", 6: "A-law", 7: "µ-law", 0x11: "IMA ADPCM", 0x55: "MP3", 0xFFFE: "extensible"}
+INFO_TAGS = {"INAM": "title", "IART": "artist", "IPRD": "album", "ICMT": "comment", "ICRD": "date", "IGNR": "genre", "ISFT": "software",
+             "ICOP": "copyright", "ITRK": "track", "IENG": "engineer", "ISBJ": "subject", "IKEY": "keywords"}
+
+
+def pcm_stats(fmt: dict, data: bytes) -> dict:
+    ch, bits, tag = fmt["channels"], fmt["bits_per_sample"], fmt["format_tag"]
+    if tag == 0xFFFE:
+        tag = fmt.get("subformat_tag", 1)
+    if tag not in (1, 3) or bits not in (8, 16, 24, 32) or not ch:
+        return {}
+    bps = bits // 8
+    frame = bps * ch
+    n = len(data) // frame
+    step = max(1, n // 200000)
+    peaks, sums, cnt = [0.0] * ch, [0.0] * ch, 0
+    env = []
+    win = max(1, n // 64)
+    for i in range(0, n, step):
+        for c in range(ch):
+            o = i * frame + c * bps
+            s = data[o:o + bps]
+            if tag == 3:
+                v = struct.unpack("<f", s)[0] if bits == 32 else 0.0
+            elif bits == 8:
+                v = (s[0] - 128) / 128
+            elif bits == 16:
+                v = struct.unpack("<h", s)[0] / 32768
+            elif bits == 24:
+                v = int.from_bytes(s, "little", signed=True) / 8388608
+            else:
+                v = struct.unpack("<i", s)[0] / 2147483648
+            a = abs(v)
+            peaks[c] = max(peaks[c], a)
+            sums[c] += v * v
+        cnt += 1
+    db = lambda x: round(20 * math.log10(x), 2) if x > 0 else None
+    # 64-bucket loudness envelope of channel 0 → sparkline
+    blocks = "▁▂▃▄▅▆▇█"
+    for b0 in range(0, n, win):
+        mx = 0.0
+        for i in range(b0, min(n, b0 + win), max(1, win // 200)):
+            o = i * frame
+            s = data[o:o + bps]
+            if bits == 16:
+                v = abs(struct.unpack("<h", s)[0]) / 32768
+            elif bits == 8:
+                v = abs(s[0] - 128) / 128
+            elif bits == 24:
+                v = abs(int.from_bytes(s, "little", signed=True)) / 8388608
+            elif tag == 3:
+                v = abs(struct.unpack("<f", s)[0])
+            else:
+                v = abs(struct.unpack("<i", s)[0]) / 2147483648
+            mx = max(mx, v)
+        env.append(mx)
+    spark = "".join(blocks[min(7, int(e * 8))] for e in env)
+    return {"frames": n, "peak": [round(p, 6) for p in peaks], "peak_dbfs": [db(p) for p in peaks],
+            "rms_dbfs": [db(math.sqrt(s / cnt)) if cnt else None for s in sums], "sampled_every_n_frames": step,
+            "envelope_sparkline": spark, "silent": all(p == 0 for p in peaks)}
+
+
+@register
+class RiffConverter:
+    id = "riff"
+    name = "RIFF container (WAV / AVI / WEBP / other)"
+    extensions = (".wav", ".wave", ".avi", ".webp", ".ani", ".rmi", ".sf2", ".dls")
+    description = "Chunk tree with offsets; WAV fmt/fact/cue/smpl/LIST INFO decoded, duration, per-channel peak/RMS, loudness sparkline."
+
+    def sniff(self, head, path):
+        if head[:4] in (b"RIFF", b"RIFX", b"RF64") and head[8:12] != b"RMID":
+            return 0.9
+        return 0.0
+
+    def convert(self, data, path, opts) -> Report:
+        rep = Report(self.id, self.name)
+        form = data[8:12].decode("latin-1")
+        info: dict = {}
+        fmt = None
+        audio = None
+
+        def walk(start, end, depth=0):
+            nonlocal fmt, audio
+            out, p = [], start
+            while p + 8 <= end:
+                cid = data[p:p + 4].decode("latin-1")
+                ln = struct.unpack_from("<I", data, p + 4)[0]
+                body = data[p + 8:p + 8 + ln]
+                c = {"offset": p, "id": cid, "length": ln}
+                if p + 8 + ln > end:
+                    rep.warn(f"chunk {cid!r} at {p} overruns its parent ({ln} bytes declared)")
+                if cid in ("LIST", "RIFF") and len(body) >= 4:
+                    c["list_type"] = body[:4].decode("latin-1")
+                    c["children"] = walk(p + 12, min(end, p + 8 + ln), depth + 1)
+                    if c["list_type"] == "INFO":
+                        for ch in c["children"]:
+                            info[INFO_TAGS.get(ch["id"], ch["id"])] = ch.get("text")
+                elif cid == "fmt " and len(body) >= 16:
+                    tag, chn, sr, br, align, bits = struct.unpack_from("<HHIIHH", body)
+                    fmt = {"format_tag": tag, "format": WAVE_FORMATS.get(tag, f"0x{tag:04x}"), "channels": chn, "sample_rate": sr,
+                           "byte_rate": br, "block_align": align, "bits_per_sample": bits}
+                    if tag == 0xFFFE and len(body) >= 40:
+                        vb, mask = struct.unpack_from("<HI", body, 18)
+                        fmt.update(valid_bits=vb, channel_mask=f"{mask:#x}", subformat_tag=struct.unpack_from("<H", body, 24)[0],
+                                   subformat_guid=body[24:40].hex())
+                    c["decoded"] = fmt
+                elif cid == "data":
+                    c["data"] = Blob(body, p + 8, "sample data")
+                    if fmt:
+                        audio = {"duration_s": round(len(body) / fmt["byte_rate"], 6) if fmt["byte_rate"] else None, **pcm_stats(fmt, body)}
+                        c["decoded"] = audio
+                elif cid == "fact" and len(body) >= 4:
+                    c["decoded"] = {"sample_frames": struct.unpack_from("<I", body)[0]}
+                elif cid == "cue " and len(body) >= 4:
+                    n = struct.unpack_from("<I", body)[0]
+                    c["decoded"] = {"cues": [dict(zip(("id", "position", "chunk", "chunk_start", "block_start", "sample_offset"),
+                                                      struct.unpack_from("<II4sIII", body, 4 + 24 * i))) for i in range(min(n, (len(body) - 4) // 24))]}
+                    for q in c["decoded"]["cues"]:
+                        q["chunk"] = q["chunk"].decode("latin-1")
+                elif cid == "smpl" and len(body) >= 36:
+                    v = struct.unpack_from("<9I", body)
+                    loops = [dict(zip(("id", "type", "start", "end", "fraction", "play_count"), struct.unpack_from("<6I", body, 36 + 24 * i))) for i in range(min(v[7], (len(body) - 36) // 24))]
+                    c["decoded"] = {"manufacturer": v[0], "product": v[1], "sample_period_ns": v[2], "midi_unity_note": v[3], "pitch_fraction": v[4],
+                                    "smpte_format": v[5], "smpte_offset": v[6], "loops": loops}
+                elif cid == "bext" and len(body) >= 348:
+                    c["decoded"] = {"description": body[:256].split(b"\0")[0].decode("latin-1"), "originator": body[256:288].split(b"\0")[0].decode("latin-1"),
+                                    "date": body[320:330].decode("latin-1"), "time": body[330:338].decode("latin-1"),
+                                    "time_reference": struct.unpack_from("<Q", body, 338)[0]}
+                elif depth and all(32 <= x < 127 or x == 0 for x in body[:200]) and body:
+                    c["text"] = body.split(b"\0")[0].decode("latin-1")
+                elif cid == "avih" and len(body) >= 40:
+                    v = struct.unpack_from("<10I", body)
+                    c["decoded"] = {"us_per_frame": v[0], "fps": round(1e6 / v[0], 3) if v[0] else None, "total_frames": v[4], "streams": v[6], "width": v[8], "height": v[9]}
+                elif cid == "strh" and len(body) >= 48:
+                    c["decoded"] = {"type": body[:4].decode("latin-1"), "handler": body[4:8].decode("latin-1", "replace"),
+                                    "rate": struct.unpack_from("<I", body, 24)[0] / max(1, struct.unpack_from("<I", body, 20)[0]),
+                                    "length": struct.unpack_from("<I", body, 32)[0]}
+                elif cid in ("VP8 ", "VP8L", "VP8X") and form == "WEBP":
+                    if cid == "VP8X" and len(body) >= 10:
+                        c["decoded"] = {"flags": body[0], "width": 1 + int.from_bytes(body[4:7], "little"), "height": 1 + int.from_bytes(body[7:10], "little")}
+                    elif cid == "VP8L" and len(body) >= 5:
+                        b = int.from_bytes(body[1:5], "little")
+                        c["decoded"] = {"width": (b & 0x3FFF) + 1, "height": ((b >> 14) & 0x3FFF) + 1, "lossless": True}
+                    elif cid == "VP8 " and len(body) >= 10:
+                        c["decoded"] = {"width": struct.unpack_from("<H", body, 6)[0] & 0x3FFF, "height": struct.unpack_from("<H", body, 8)[0] & 0x3FFF}
+                    c["data"] = Blob(body, p + 8)
+                else:
+                    c["data"] = Blob(body, p + 8)
+                out.append(c)
+                p += 8 + ln + (ln & 1)
+            if p < end and depth == 0:
+                rep.unparsed.append(Blob(data[p:end], p, "trailing bytes inside RIFF"))
+            return out
+        riff_len = struct.unpack_from("<I", data, 4)[0]
+        end = min(len(data), 8 + riff_len)
+        chunks = walk(12, end)
+        if end < len(data):
+            rep.unparsed.append(Blob(data[end:], end, "bytes after the RIFF chunk"))
+            rep.warn(f"{len(data) - end} bytes after the RIFF chunk")
+        rep.data = {"form": form, "riff_length": riff_len, "chunks": chunks, "info": info}
+        rep.summary = {"form": form, "chunks": [c["id"] for c in chunks], **({"title": info["title"]} if info.get("title") else {})}
+        if fmt:
+            rep.summary.update({"audio": f"{fmt['format']} {fmt['sample_rate']} Hz, {fmt['bits_per_sample']}-bit, {fmt['channels']} ch"})
+        if audio:
+            rep.summary.update({k: audio[k] for k in ("duration_s", "peak_dbfs", "rms_dbfs") if k in audio})
+        def rows(cs, d=0):
+            for c in cs:
+                yield {"offset": c["offset"], "chunk": "  " * d + c["id"] + (f" ({c['list_type']})" if "list_type" in c else ""), "length": c["length"],
+                       "decoded": (c.get("text") or ", ".join(f"{k}={v}" for k, v in (c.get("decoded") or {}).items() if not isinstance(v, (list, dict))))[:300]}
+                yield from rows(c.get("children", []), d + 1)
+        rep.markdown_sections.append(("Chunks", table(list(rows(chunks)), opts)))
+        if audio and audio.get("envelope_sparkline"):
+            rep.markdown_sections.append(("Loudness envelope (channel 1, 64 buckets)", f"`{audio['envelope_sparkline']}`"))
+        rep._md_skip_full = True
+        return rep
