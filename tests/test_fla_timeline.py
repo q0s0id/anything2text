@@ -228,3 +228,39 @@ def test_button_tails_and_corpus_has_no_unparsed_tail_bytes():
     assert chk["undecoded_ranges"] == [] and chk["tails"][0]["length"] == 1571
     inst = page["instances"][0]
     assert inst["component_params"]["minWidth"] == "0"
+
+
+# ── FLA <-> SWF twin cross-check (TODO #3c) ──────────────────────────────────
+SW = os.path.join(os.path.dirname(__file__), "samples", "swf")
+TWINS = ["avm1__custom_clip_methods__test", "avm1__edittext_margins__test", "avm1__goto_frame2__test",
+         "avm2__soundmixer_stopall__test"]
+
+
+def _xcheck(stem):
+    from a2t.formats.fla_swf_crosscheck import crosscheck
+    return crosscheck(convert_file(os.path.join(S, stem + ".fla")).data, convert_file(os.path.join(SW, stem + ".swf")).data)
+
+
+def test_fla_swf_twins_agree_on_frames_labels_scripts_instances():
+    for stem in TWINS:
+        r = _xcheck(stem)
+        assert r["ok"], (stem, [c for c in r["checks"] if not c["ok"]])
+    r = {c["check"]: c for c in _xcheck("avm1__goto_frame2__test")["checks"]}   # XFL: labels incl. 'undefined' / 'false'
+    assert r["frame_labels"]["fla"] == [(9, "SomeFrame"), (10, "SomeFrame2"), (11, "undefined"), (12, "false"), (18, "SomeFrame2")]
+    assert r["total_frames"]["swf"] == 28 and r["instance_names"]["fla"] == ["clip"]
+    r = {c["check"]: c for c in _xcheck("avm1__custom_clip_methods__test")["checks"]}   # binary FLA
+    assert r["instance_names"]["fla"] == ["childinst"] and r["script_frames"]["fla"] == [0, 1, 2]
+    assert _xcheck("avm1__custom_clip_methods__test")["fla_kind"] == "binary"
+    r = {c["check"]: c for c in _xcheck("avm2__soundmixer_stopall__test")["checks"]}
+    assert r["script_frames_as3"]["fla"] == [0, 1, 2] and r["scene_names"]["swf"] == ["Scene 1"]
+
+
+def test_fla_swf_crosscheck_detects_disagreement():
+    from a2t.formats.fla_swf_crosscheck import crosscheck
+    fla = convert_file(os.path.join(S, "avm1__custom_clip_methods__test.fla")).data
+    swf = convert_file(os.path.join(SW, "avm1__custom_clip_methods__test.swf")).data
+    swf["timeline"][1]["display_list"][0]["name"] = "other"                  # renamed instance
+    swf["timeline"][0]["display_list"][0]["transform"]["x"] = 200.0          # moved instance
+    swf["timeline"][2]["events"] = []                                        # frame script gone
+    bad = {c["check"] for c in crosscheck(fla, swf)["checks"] if not c["ok"]}
+    assert {"script_frames", "instance_positions"} <= bad
