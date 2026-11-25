@@ -54,13 +54,19 @@ def exact(path):
     return d["project"]
 
 
-UNORDERED = {"layer_metadata", "instance_names", "frame_labels", "library_item_folders"}  # HashMap serialized as pairs (serde_support::pairs): order is arbitrary
+UNORDERED = {"layer_metadata", "instance_names", "frame_labels", "library_item_folders", "layer_parents"}  # HashMap serialized as pairs (serde_support::pairs): order is arbitrary
 
 
 def canon(key, value):
     if key in UNORDERED:
         return sorted(value, key=lambda x: json.dumps(x, sort_keys=True))
+    if key == "runtime":
+        return {k: canon(k, v) for k, v in value.items()}
     return value
+
+
+def canon_project(p):
+    return {k: canon(k, norm(v)) for k, v in p.items()}
 
 
 def compare(path):
@@ -96,18 +102,23 @@ def test_differential_vs_q0dump(path):
     assert not diff, f"differs: {diff}"
     assert "meta" in same
     assert n["assets_decoded"] <= len(e["assets"])
+    if n["stopped_at"] is None:  # fully decoded: whole-project equality
+        assert "rest" not in n
+        assert canon_project(n["project"]) == canon_project(e)
+        print(os.path.basename(path), "WHOLE PROJECT identical")
+        return
     # the stop point is a real section boundary: rest + decoded prefix == body
-    assert n["stopped_at"] is not None
     assert len(n["rest"]) == len(open_container(open(path, "rb").read())["body"]) - n["stopped_at"]["body_offset"]
     print(os.path.basename(path), "identical:", same, "skipped:", skipped)
 
 
 @pytest.mark.skipif(BRIDGE is None, reason="q0dump not built (tools/build_q0dump.sh)")
 def test_differential_summary(capsys):
-    total = ok = 0
+    total = ok = whole = 0
     keys: dict = {}
     for p in V2:
         n, e, same, diff, skipped = compare(p)
+        whole += n["stopped_at"] is None and canon_project(n["project"]) == canon_project(e)
         total += len(e["assets"])
         ok += sum(1 for s in same if s.startswith("assets["))
         for k in list(e) + ["runtime." + r for r in e["runtime"]]:
@@ -115,7 +126,7 @@ def test_differential_summary(capsys):
             t[1] += 1
             t[0] += k in same or (k == "assets" and "assets" in n["complete_keys"] and not diff)
     with capsys.disabled():
-        print(f"\nq0_v2 differential: {ok}/{total} assets identical (rest unported)")
+        print(f"\nq0_v2 differential: {ok}/{total} assets identical; whole project identical {whole}/{len(V2)}")
         print("per key:", ", ".join(f"{k} {a}/{b}" for k, (a, b) in sorted(keys.items())))
     assert ok > 0
 
@@ -172,6 +183,12 @@ def test_converter_attaches_native_v2_without_bridge(path):
     d = n["decoded_v2"]
     info = open_container(open(path, "rb").read())
     body = info["body"]
+    if d["stopped_at"] is None:  # fully native: no raw tail, whole file covered, no bridge warning
+        assert "body_rest" not in n and d.get("complete")
+        assert rep.stats["coverage_bytes"] == f"{len(open(path, 'rb').read())}/{len(open(path, 'rb').read())}"
+        assert not any("q0dump helper not available" in w for w in rep.warnings)
+        assert render(rep)
+        return
     stop = d["stopped_at"]["body_offset"]
     # the raw tail is exactly the undecoded remainder of the body, at the right offset
     assert n["body_rest"].data == body[stop:]

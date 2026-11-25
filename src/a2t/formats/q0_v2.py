@@ -855,6 +855,8 @@ Q1S_VERSION_SCENES = 29
 Q1S_VERSION_LIBRARY_FOLDERS = 30
 Q1S_VERSION_PHYSICS = 40
 Q1S_VERSION_CAMERA_LENGTHS = 48
+Q1S_VERSION_LAYER_PARENTS = 45
+Q1S_VERSION_SCENE_CAMERAS = 47
 
 
 def read_camera_track(c: Cursor) -> dict:  # v2.rs 6224 (frame_count comes from read_camera_lengths, v48+)
@@ -935,7 +937,9 @@ def read_runtime_prefix(c: Cursor, version: int, rt: dict, done: list) -> None: 
         for _ in range(n):
             sid, q = c.read_u16(), c.read_u16()
             rt["scenes"].append({"name": c.read_string_u16(), "q0rg_id": q, "scene_id": sid})
-        done.append("scenes")  # older files: ProjectV2 post-processing fills scenes (not ported)
+    else:
+        rt["scenes"] = []  # pre-v29: legacy single scene, inferred from meta.entry_q0rg_id
+    done.append("scenes")
     folders, items = [], []
     if version >= Q1S_VERSION_LIBRARY_FOLDERS:
         folders = [c.read_string_u16() for _ in range(c.read_u16())]
@@ -1347,6 +1351,179 @@ def read_lighting(c: Cursor) -> dict:  # lighting.rs 573 (+ sanitize 54/149/340)
     return {"setups": setups}
 
 
+# ---------------------------------------------------------------- three/wire.rs read_scene
+
+SCENE_LAYOUT = 2
+
+
+def _rust_max(a: float, b: float) -> float:  # f32::max ignores a NaN side
+    if math.isnan(a):
+        return b
+    if math.isnan(b):
+        return a
+    return max(a, b)
+
+
+def _rust_clamp(v: float, lo: float, hi: float) -> float:  # f32::clamp keeps NaN
+    return v if math.isnan(v) else min(max(v, lo), hi)
+
+
+class _In:  # wire.rs 85
+    def __init__(self, c: Cursor):
+        self.c = c
+
+    def bool(self) -> bool:
+        b = self.c.read_u8()
+        if b > 1:
+            raise V2Error("invalid 3D flag")
+        return b == 1
+
+    def v3(self) -> dict:
+        x, y, z = self.c.read_f32(), self.c.read_f32(), self.c.read_f32()
+        return {"x": json_f32(x), "y": json_f32(y), "z": json_f32(z)}
+
+    def rgba(self) -> dict:
+        return rgba(self.c.read_exact(4))
+
+    def f(self):
+        return json_f32(self.c.read_f32())
+
+    def count(self, each: int, u32: bool = False) -> int:
+        n = self.c.read_u32() if u32 else self.c.read_u16()
+        if n * max(each, 1) > self.c.remaining():
+            raise V2Error("3D data count runs past the end")
+        return n
+
+
+def _read_pose(i: _In) -> dict:  # wire.rs 654
+    return {"position": i.v3(), "target": i.v3(), "roll": i.f(), "zoom": i.c.read_f32()}
+
+
+def _quat_normalized(x, y, z, w) -> dict:  # math.rs 214
+    d = f32(f32(f32(f32(x * x) + f32(y * y)) + f32(z * z)) + f32(w * w))
+    ln = f32(math.sqrt(d)) if d >= 0 else math.nan
+    if ln > 1.0e-12 and math.isfinite(ln):
+        x, y, z, w = (f32(v / ln) for v in (x, y, z, w))
+    else:
+        x, y, z, w = 0.0, 0.0, 0.0, 1.0
+    return {"x": x, "y": y, "z": z, "w": w}
+
+
+def _read_trs(i: _In) -> dict:  # wire.rs 669
+    t = i.v3()
+    F = i.c.read_f32
+    q = _quat_normalized(F(), F(), F(), F())
+    return {"translation": t, "rotation": q, "scale": i.v3()}
+
+
+def _dedup_sorted(keys: list) -> list:
+    keys = sorted(keys, key=lambda k: k["frame"])
+    return [k for n, k in enumerate(keys) if n == 0 or keys[n - 1]["frame"] != k["frame"]]
+
+
+def read_scene3d(c: Cursor) -> dict:  # wire.rs 885 (+ Scene3dData::sanitize scene.rs 798)
+    i = _In(c)
+    layout = c.read_u8()
+    if not 1 <= layout <= SCENE_LAYOUT:
+        raise V2Error("unknown 3D setup layout")
+    setups = []
+    for _ in range(i.count(2 + 2 + 32 + 2)):
+        q = c.read_u16()
+        enabled, ortho = i.bool(), i.bool()
+        pose = _read_pose(i)
+        keys = [{"frame": c.read_u16(), "pose": _read_pose(i)} for _ in range(i.count(2 + 32))]
+        lights = []
+        for _ in range(i.count(2 + 2 + 2 + 24)):
+            lt = {"light_id": c.read_u16(), "name": c.read_string_u16()}
+            k = c.read_u8()
+            if k > 2:
+                raise V2Error("invalid 3D light kind")
+            lt["kind"] = ("Point", "Spot", "Sun")[k]
+            lt["enabled"] = i.bool()
+            lt["position"], lt["target"] = i.v3(), i.v3()
+            fl = c.read_u8()
+            if fl > 1:
+                raise V2Error("invalid 3D light follow flag")
+            lt["follow"] = c.read_u32() if fl else None
+            lt["color"] = i.rgba()
+            lt["intensity"], lt["range"], lt["cone"], lt["softness"] = (c.read_f32() for _ in range(4))
+            lt["shadows"] = i.bool()
+            lt["keys"] = [{"frame": c.read_u16(), "position": i.v3(), "target": i.v3(), "color": i.rgba(),
+                           "intensity": i.f(), "range": i.f()} for _ in range(i.count(2 + 24 + 4 + 8))]
+            lights.append(lt)
+        s = {"q0rg_id": q, "camera": {"enabled": enabled, "orthographic": ortho, "pose": pose, "keys": keys},
+             "lights": lights, "ambient": i.rgba(), "ambient_intensity": i.f(), "light_flat": i.bool()}
+        fl = c.read_u8()
+        if fl > 1:
+            raise V2Error("invalid 3D layer flag")
+        s["light_flat_layer"] = c.read_u16() if fl else None
+        s["shadows"] = i.bool()
+        if layout >= 2:
+            ph = {"gravity": i.f(), "floor": i.bool(), "floor_offset": i.f(), "bodies": []}
+            for _ in range(i.count(4 + 1 + 1 + 12 + 24)):
+                b = {"instance_id": c.read_u32(), "falls": i.bool()}
+                sh = c.read_u8()
+                if sh > 1:
+                    raise V2Error("invalid 3D body shape")
+                b["shape"] = ("Box", "Ball")[sh]
+                b.update(bounce=i.f(), friction=i.f(), weight=i.f(), push=i.v3(), spin=i.v3())
+                ph["bodies"].append(b)
+            liquids = []
+            for _ in range(i.count(2 + 2 + 2 + 4 + 1 + 24 + 4 + 12 + 8 + 1 + 2 + 2)):
+                lq = {"liquid_id": c.read_u16(), "name": c.read_string_u16(), "layer_id": c.read_u16(),
+                      "color": i.rgba(), "clear": i.bool(), "from": i.v3(), "to": i.v3(), "spacing": i.f(),
+                      "splash": i.v3(), "thickness": i.f(), "cling": i.f(), "tank": i.bool(),
+                      "start_frame": c.read_u16()}
+                frames = []
+                for _ in range(i.count(4)):
+                    frames.append([[c.read_i16(), c.read_i16(), c.read_i16()] for _ in range(i.count(6, True))])
+                lq["frames"] = frames
+                liquids.append(lq)
+            fog = {"on": i.bool(), "color": i.rgba(), "near": i.f(), "far": i.f()}
+        else:
+            ph = {"gravity": 980.0, "floor": True, "floor_offset": 0.0, "bodies": []}
+            liquids = []
+            fog = {"on": False, "color": rgba(bytes((196, 206, 222, 255))), "near": 900.0, "far": 4000.0}  # Fog3d::default
+        s.update(physics=ph, liquids=liquids, fog=fog)
+        setups.append(s)
+    poses = []
+    for _ in range(i.count(2 + 4 + 2)):
+        q, iid = c.read_u16(), c.read_u32()
+        pk = []
+        for _ in range(i.count(4)):
+            fr = c.read_u16()
+            pk.append({"frame": fr, "bones": [[c.read_u16(), _read_trs(i)] for _ in range(i.count(2 + 40))]})
+        poses.append({"q0rg_id": q, "instance_id": iid, "keys": pk})
+    seen = set()
+    setups = [s for s in setups if not (s["q0rg_id"] in seen or seen.add(s["q0rg_id"]))]
+    for s in setups:
+        cam = s["camera"]
+        cam["keys"] = _dedup_sorted(cam["keys"])
+        z = cam["pose"]["zoom"]
+        if not math.isfinite(z) or z < 1.0:
+            cam["pose"]["zoom"] = 1.0
+        for k in cam["keys"]:
+            k["pose"]["zoom"] = _rust_max(k["pose"]["zoom"], 1.0)
+        ids = set()
+        s["lights"] = [x for x in s["lights"] if not (x["light_id"] in ids or ids.add(x["light_id"]))]
+        for x in s["lights"]:
+            x["keys"] = _dedup_sorted(x["keys"])
+            x["intensity"] = _rust_clamp(x["intensity"], 0.0, 100.0)
+            x["range"] = _rust_max(x["range"], 0.0)
+            x["cone"] = _rust_clamp(x["cone"], 1.0, 179.0)
+            x["softness"] = _rust_clamp(x["softness"], 0.0, 1.0)
+            for k in ("intensity", "range", "cone", "softness"):
+                x[k] = json_f32(x[k])
+    for s in setups:
+        s["camera"]["pose"]["zoom"] = json_f32(s["camera"]["pose"]["zoom"])
+        for k in s["camera"]["keys"]:
+            k["pose"]["zoom"] = json_f32(k["pose"]["zoom"])
+    poses = [t for t in poses if t["instance_id"] != 0 and t["keys"]]
+    for t in poses:
+        t["keys"] = _dedup_sorted(t["keys"])
+    return {"setups": setups, "poses": poses}
+
+
 # ---------------------------------------------------------------- body
 
 def parse_body(body: bytes, version: int) -> dict:  # v2.rs 7768
@@ -1408,7 +1585,41 @@ def parse_body(body: bytes, version: int) -> dict:  # v2.rs 7768
         rt["lighting"] = (read_lighting(c) if version >= Q1S_VERSION_PARTICLES and c.remaining() > 0
                           else {"setups": []})  # the first particle builds wrote no lighting block
         out["runtime_complete"].append("lighting")
-        raise Unported("runtime.scene3d (three/wire.rs read_scene, v2.rs 8198-)", c.offset)
+        rt["scene3d"] = read_scene3d(c) if version >= Q1S_VERSION_THREE_D else {"poses": [], "setups": []}
+        out["runtime_complete"].append("scene3d")
+        parents = []
+        if version >= Q1S_VERSION_LAYER_PARENTS:  # parenting.rs 628 (HashMap -> serde_support::pairs)
+            seen = set()
+            for _ in range(c.read_u16()):
+                q, lid, par = c.read_u16(), c.read_u16(), c.read_u16()
+                if (q, lid) in seen:
+                    raise V2Error("a layer has two parents")
+                seen.add((q, lid))
+                parents.append([{"layer_id": lid, "q0rg_id": q}, par])
+        rt["layer_parents"] = parents
+        out["runtime_complete"].append("layer_parents")
+        cams: dict = {}
+        if version >= Q1S_VERSION_SCENE_CAMERAS:
+            for _ in range(c.read_u16()):
+                q = c.read_u16()
+                track = read_camera_track(c)
+                if q in cams:
+                    raise V2Error("duplicate scene camera")
+                cams[q] = track
+        if version >= Q1S_VERSION_CAMERA_LENGTHS:  # read_camera_lengths v2.rs 6167
+            f = c.read_u8()
+            if f > 1:
+                raise V2Error("invalid camera length flag")
+            if f:
+                rt["camera"]["frame_count"] = c.read_u16()  # skip_serializing_if None
+            for _ in range(c.read_u16()):
+                q, frames = c.read_u16(), c.read_u16()
+                cams.setdefault(q, {"enabled": False, "keys": []})["frame_count"] = frames
+        rt["scene_cameras"] = {str(k): cams[k] for k in sorted(cams, key=str)}  # BTreeMap -> Value map
+        out["runtime_complete"] += ["scene_cameras", "camera"]
+        if c.remaining():
+            raise V2Error(f"trailing bytes at body offset {c.offset} ({c.remaining()} remaining)")
+        complete.append("runtime")
     except Unported as u:
         out["stopped_at"] = {"section": u.section, "body_offset": u.pos}
         out["rest"] = body[u.pos:]

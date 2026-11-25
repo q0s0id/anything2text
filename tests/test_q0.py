@@ -50,7 +50,10 @@ def test_native_container_and_header(path):
             assert c["inflate_ok"] and c["trailing_after_deflate"] == 0
         assert n["body_header"]["unknown_flag_bits"] == 0
         assert n["body_header"]["fps"] > 0
-        assert rep.warnings  # tells the user the rest is raw
+        if n.get("decoded_v2", {}).get("complete"):  # fully native body: no raw rest, no bridge warning
+            assert "body_rest" not in n and "## Project" in render(rep)
+        else:
+            assert rep.warnings  # tells the user the rest is raw
 
 
 @needs_bridge

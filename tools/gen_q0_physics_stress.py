@@ -82,6 +82,47 @@ P["runtime"]["lighting"] = {"setups": [{"q0rg_id": qid, "enabled": False, "layer
                                         "lights": lights},
                                        {"q0rg_id": qid + 1, "enabled": True, "layer_id": None, "darkness": 0.5, "ambient": rgba(20, 26, 52, 255), "lights": []},
                                        {"q0rg_id": qid, "enabled": True, "layer_id": None, "darkness": 0.5, "ambient": rgba(0, 0, 0, 0), "lights": []}]}
+v3 = lambda x, y, z: {"x": x, "y": y, "z": z}
+pose = lambda z: {"position": v3(0.0, 0.0, -500.0), "target": v3(1.0, 2.0, 3.0), "roll": 0.5, "zoom": z}
+l3key = lambda f: {"frame": f, "position": v3(f, 1.0, 2.0), "target": v3(0.0, 0.0, 0.0), "color": rgba(f, 2, 3, 4), "intensity": 1.5, "range": 300.0}
+def l3(lid, kind, **k):
+    d = {"light_id": lid, "name": f"lamp{lid}", "kind": kind, "enabled": True, "position": v3(1.0, 2.0, 3.0), "target": v3(4.0, 5.0, 6.0),
+         "follow": None, "color": rgba(255, 255, 255, 255), "intensity": 2.0, "range": 500.0, "cone": 45.0, "softness": 0.5, "shadows": True, "keys": []}
+    d.update(k); return d
+trs = lambda q: {"translation": v3(1.0, 2.0, 3.0), "rotation": q, "scale": v3(1.0, 1.0, 2.0)}
+P["runtime"]["scene3d"] = {
+    "setups": [{"q0rg_id": qid, "camera": {"enabled": True, "orthographic": True, "pose": pose(0.5),
+                                          "keys": [{"frame": 9, "pose": pose(0.25)}, {"frame": 2, "pose": pose(3.0)}, {"frame": 9, "pose": pose(7.0)}]},
+                "lights": [l3(1, "Spot", follow=100, intensity=500.0, range=-3.0, cone=200.0, softness=-1.0, keys=[l3key(4), l3key(1), l3key(4)]),
+                           l3(2, "Sun", shadows=False, cone=0.1), l3(3, "Point"), l3(1, "Point")],
+                "ambient": rgba(70, 76, 92, 255), "ambient_intensity": 1.25, "light_flat": True, "light_flat_layer": 78, "shadows": False,
+                "physics": {"gravity": 500.0, "floor": False, "floor_offset": -10.0,
+                            "bodies": [{"instance_id": 100, "falls": True, "shape": "Ball", "bounce": 0.5, "friction": 0.25, "weight": 3.0,
+                                        "push": v3(1.0, 0.0, -1.0), "spin": v3(0.0, 90.0, 0.0)},
+                                       {"instance_id": 101, "falls": False, "shape": "Box", "bounce": 0.3, "friction": 0.6, "weight": 1.0,
+                                        "push": v3(0.0, 0.0, 0.0), "spin": v3(0.0, 0.0, 0.0)}]},
+                "liquids": [{"liquid_id": 1, "name": "goo", "layer_id": 78, "color": rgba(90, 170, 255, 110), "clear": False,
+                             "from": v3(-10.0, 0.0, 0.0), "to": v3(10.0, 20.0, 5.0), "spacing": 14.0, "splash": v3(0.0, -50.0, 0.0),
+                             "thickness": 0.1, "cling": 0.3, "tank": True, "start_frame": 2,
+                             "frames": [[[1, -2, 3], [-32768, 32767, 0]], [], [[5, 5, 5]]]}],
+                "fog": {"on": True, "color": rgba(196, 206, 222, 255), "near": 100.0, "far": 2000.0}},
+               {"q0rg_id": qid + 1, "camera": {"enabled": False, "orthographic": False, "pose": pose(2.0), "keys": []}, "lights": [],
+                "ambient": rgba(0, 0, 0, 255), "ambient_intensity": 0.0, "light_flat": False, "light_flat_layer": None, "shadows": True,
+                "physics": {"gravity": 980.0, "floor": True, "floor_offset": 0.0, "bodies": []}, "liquids": [],
+                "fog": {"on": False, "color": rgba(196, 206, 222, 255), "near": 900.0, "far": 4000.0}}],
+    "poses": [{"q0rg_id": qid, "instance_id": 100, "keys": [
+                  {"frame": 3, "bones": [[0, trs({"x": 0.0, "y": 0.0, "z": 0.0, "w": 2.0})], [5, trs({"x": 1.0, "y": 2.0, "z": 3.0, "w": 4.0})]]},
+                  {"frame": 1, "bones": [[1, trs({"x": 0.0, "y": 0.0, "z": 0.0, "w": 0.0})], [2, trs({"x": 0.1, "y": 0.2, "z": 0.3, "w": 0.9})]]},
+                  {"frame": 3, "bones": []}]},
+              {"q0rg_id": qid, "instance_id": 0, "keys": [{"frame": 0, "bones": []}]},
+              {"q0rg_id": qid, "instance_id": 101, "keys": []}]}
+P["runtime"]["layer_parents"] = [[{"q0rg_id": qid, "layer_id": 78}, lay_id] for lay_id in [P["q0rgs"][0]["layers"][0]["layer_id"]]]
+P["runtime"]["camera"]["frame_count"] = 5
+cam2 = {"enabled": True, "keys": [{"frame": 0, "state": {"center_x": 5.0, "center_y": 6.0, "zoom": 1.0, "rotation": 0.0}, "tween": "None"}]}
+for nid in (2, 3, 10):  # extra scenes (empty root timelines) so scene cameras have a scene after the first
+    P["q0rgs"].append({"q0rg_id": nid, "name": f"scene{nid}", "frame_count": 4, "script": "", "layers": []})
+    P["runtime"]["scenes"].append({"name": f"scene{nid}", "q0rg_id": nid, "scene_id": nid})
+P["runtime"]["scene_cameras"] = {"2": dict(cam2, frame_count=7), "10": cam2, "3": {"enabled": False, "keys": [], "frame_count": 4}}
 json.dump(src, open(G + "physics_stress.source.json", "w"))
 for out in ["physics_stress.q1s", "physics_stress.q0s"]:
     r = subprocess.run(["bin/q0dump", "from-json", G + "physics_stress.source.json", G + out], capture_output=True, text=True)

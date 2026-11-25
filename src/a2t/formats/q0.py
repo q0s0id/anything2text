@@ -394,9 +394,9 @@ class _Q0Base:
                     rep.markdown_sections.extend(project_markdown(dec["project"]))
                     self._embedded_q0v(rep, dec["project"], path, opts)
         elif native.get("kind") == "project_v2_container":
-            self._native_v2(rep, native, data, cov, path, opts)
-            rep.warn("q0dump helper not available: v2 body after the natively ported part is kept as raw bytes. "
-                     "Build it with tools/build_q0dump.sh for full decoding.")
+            if not self._native_v2(rep, native, data, cov, path, opts):
+                rep.warn("q0dump helper not available: v2 body after the natively ported part is kept as raw bytes. "
+                         "Build it with tools/build_q0dump.sh for full decoding.")
         self._summary(rep, native, rep.data.get("exact"))
         gaps = cov.gaps()
         for a, b in gaps:
@@ -406,20 +406,21 @@ class _Q0Base:
         return rep
 
     def _native_v2(self, rep, native, data, cov, path, opts):
-        """Partial native v2 decode (q0_v2.py, differential-tested against q0dump): serde-shaped
-        meta/assets/asset_names prefix, the rest stays a raw blob at its offset."""
+        """Native v2 decode (q0_v2.py, differential-tested against q0dump): the whole serde-shaped
+        project when every section is ported (returns True), else the decoded prefix with the
+        rest kept as a raw blob at its offset (returns False)."""
         from . import q0_v2
 
         rest = native.get("body_rest")
         if rest is None:
-            return
+            return False
         info = native["container"]
         try:
             body = zlib.decompressobj(-15).decompress(data[12:]) if info.get("packed") else data[6:]
             dec = q0_v2.parse_body(body, info["body_version"])
         except Exception as e:
             rep.warn(f"native v2 decoder (q0_v2) stopped: {type(e).__name__}: {e}")
-            return
+            return False
         stop = dec["stopped_at"]
         native["decoded_v2"] = {"project": dec["project"], "complete_keys": dec["complete_keys"],
                                 "assets_decoded": dec["assets_decoded"], "asset_count": dec["asset_count"],
@@ -431,8 +432,15 @@ class _Q0Base:
                                        f"body from {stop['section']} (offsets relative to {where})")
             if not info.get("packed"):
                 cov.mark(rest.offset, 6 + stop["body_offset"] - rest.offset, "assets (native q0_v2)")
+        else:  # every byte of the body decoded natively: same model q0dump gives
+            native.pop("body_rest", None)
+            native["decoded_v2"]["complete"] = True
+            cov.mark(0, len(data), "decoded natively (q0_v2)")
+            rep.stats["exact_decoder"] = "native q0_v2 (port of q0s-format v2.rs, differential-tested vs q0dump)"
+            rep.markdown_sections.extend(project_markdown(dec["project"]))
         rep.stats["native_v2_assets"] = f"{dec['assets_decoded']}/{dec['asset_count']}"
         self._embedded_q0v(rep, dec["project"], path, opts)
+        return stop is None
 
     def _embedded_q0v(self, rep, project, path, opts):
         """Q0V_ASSETS: every embedded .q0v payload becomes a fully decoded child report."""
