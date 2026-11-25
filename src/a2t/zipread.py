@@ -90,8 +90,12 @@ class ZipArchive:
     def _read(self):
         d = self.data
         i = d.rfind(EOCD, max(0, len(d) - 65557))
+        if 0 <= i and i + 22 > len(d):
+            self.warnings.append("end-of-central-directory record truncated; scanning local headers")
+            i = -2
         if i < 0:
-            self.warnings.append("no end-of-central-directory record; scanning local headers")
+            if i == -1:
+                self.warnings.append("no end-of-central-directory record; scanning local headers")
             self._scan_local()
             return
         (_, disk, cd_disk, n_disk, n_total, cd_size, cd_off, clen) = struct.unpack_from("<IHHHHIIH", d, i)
