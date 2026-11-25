@@ -1,5 +1,4 @@
 import datetime
-import hashlib
 import io
 import os
 import plistlib

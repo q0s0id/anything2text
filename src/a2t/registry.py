@@ -33,6 +33,7 @@ FORMAT_MODULES = [
     "a2t.formats.plist",
     "a2t.formats.macho",
     "a2t.formats.ios",
+    "a2t.formats.iso9660",
     "a2t.formats.containers",
     "a2t.formats.audio",
     "a2t.formats.video",
