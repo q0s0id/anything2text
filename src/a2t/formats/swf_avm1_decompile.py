@@ -55,6 +55,8 @@ class Ctx:
         self.unhandled: list[str] = []
         self.targets: set[int] = set()
         self.tmp = 0
+        self.steps = 0
+        self.budget = 20000 + 200 * len(acts)
         # backward jumps: loop heads
         self.heads: dict[int, tuple[int, str]] = {}
         for k, a in enumerate(acts):
@@ -177,6 +179,9 @@ def _emit(out, a, ind, text):
 def _block(cx: Ctx, i: int, j: int, st: list, ind: int, regs: dict, out: list, loops: list):
     acts = cx.acts
     while i < j:
+        cx.steps += 1
+        if cx.steps > cx.budget:
+            raise RuntimeError("step budget exceeded (malformed or self-referencing jumps/bodies)")
         a = acts[i]
         op = int(a["op"], 16)
         # ---- loop heads

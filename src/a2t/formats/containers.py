@@ -124,26 +124,31 @@ class CompressedConverter:
             members, out, pos = [], bytearray(), 0
             while pos < len(data) and data[pos:pos + 2] == b"\x1f\x8b":
                 h = {"offset": pos}
-                cm, flg = data[pos + 2], data[pos + 3]
-                mtime = struct.unpack_from("<I", data, pos + 4)[0]
-                h.update(method="deflate" if cm == 8 else cm, flags=flg, mtime=mtime or None,
-                         mtime_utc=__import__("time").strftime("%Y-%m-%dT%H:%M:%SZ", __import__("time").gmtime(mtime)) if mtime else None, extra_flags=data[pos + 8], os=GZ_OS.get(data[pos + 9], data[pos + 9]))
-                p = pos + 10
-                if flg & 4:
-                    xl = struct.unpack_from("<H", data, p)[0]
-                    h["extra_hex"] = data[p + 2:p + 2 + xl].hex()
-                    p += 2 + xl
-                if flg & 8:
-                    e = data.index(b"\0", p)
-                    h["original_name"] = data[p:e].decode("latin-1")
-                    p = e + 1
-                if flg & 16:
-                    e = data.index(b"\0", p)
-                    h["comment"] = data[p:e].decode("latin-1")
-                    p = e + 1
-                if flg & 2:
-                    h["header_crc16"] = struct.unpack_from("<H", data, p)[0]
-                    p += 2
+                try:
+                    cm, flg = data[pos + 2], data[pos + 3]
+                    mtime = struct.unpack_from("<I", data, pos + 4)[0]
+                    h.update(method="deflate" if cm == 8 else cm, flags=flg, mtime=mtime or None,
+                             mtime_utc=__import__("time").strftime("%Y-%m-%dT%H:%M:%SZ", __import__("time").gmtime(mtime)) if mtime else None, extra_flags=data[pos + 8], os=GZ_OS.get(data[pos + 9], data[pos + 9]))
+                    p = pos + 10
+                    if flg & 4:
+                        xl = struct.unpack_from("<H", data, p)[0]
+                        h["extra_hex"] = data[p + 2:p + 2 + xl].hex()
+                        p += 2 + xl
+                    if flg & 8:
+                        e = data.index(b"\0", p)
+                        h["original_name"] = data[p:e].decode("latin-1")
+                        p = e + 1
+                    if flg & 16:
+                        e = data.index(b"\0", p)
+                        h["comment"] = data[p:e].decode("latin-1")
+                        p = e + 1
+                    if flg & 2:
+                        h["header_crc16"] = struct.unpack_from("<H", data, p)[0]
+                        p += 2
+                except (struct.error, IndexError, ValueError) as ex:
+                    rep.errors.append({"converter": "compressed", "error": f"gzip header at {pos} damaged: {type(ex).__name__}: {ex}"})
+                    rep.unparsed.append(Blob(data[pos:], pos, "undecodable gzip member header"))
+                    break
                 d = zlib.decompressobj(-15)
                 try:
                     chunk = d.decompress(data[p:])
@@ -558,6 +563,11 @@ class GifConverter:
 
     def convert(self, data, path, opts) -> Report:
         rep = Report(self.id, self.name)
+        if len(data) < 13:
+            rep.errors.append({"converter": self.id, "error": f"GIF header truncated ({len(data)} of 13 bytes)"})
+            rep.data = {"raw": Blob(data, 0, "truncated GIF header")}
+            rep.summary = {"version": data[:6].decode("latin-1"), "frames": 0}
+            return rep
         w, h, flags, bg, aspect = struct.unpack_from("<HHBBB", data, 6)
         p = 13
         gct = []
@@ -568,89 +578,93 @@ class GifConverter:
         blocks, frames, comments = [], [], []
         gce = None
         first_rgba = None
-        while p < len(data):
-            b = data[p]
-            if b == 0x3B:
-                blocks.append({"offset": p, "type": "trailer"})
-                p += 1
-                break
-            if b == 0x21:
-                label = data[p + 1]
-                q = p + 2
-                subs = []
-                while q < len(data) and data[q]:
-                    subs.append(data[q + 1:q + 1 + data[q]])
-                    q += 1 + data[q]
-                q += 1
-                blk = {"offset": p, "type": {0xF9: "graphic control", 0xFE: "comment", 0xFF: "application", 0x01: "plain text"}.get(label, f"ext 0x{label:02x}")}
-                if label == 0xF9 and subs and len(subs[0]) >= 4:
-                    pf, delay, ti = struct.unpack_from("<BHB", subs[0])
-                    gce = {"delay_s": delay / 100, "disposal": (pf >> 2) & 7, "user_input": bool(pf & 2), "transparent_index": ti if pf & 1 else None}
-                    blk.update(gce)
-                elif label == 0xFE:
-                    txt = b"".join(subs).decode("latin-1")
-                    comments.append(txt)
-                    blk["text"] = txt
-                elif label == 0xFF and subs:
-                    blk["application"] = subs[0].decode("latin-1")
-                    if subs[0][:8] in (b"NETSCAPE", b"ANIMEXTS") and len(subs) > 1 and len(subs[1]) >= 3:
-                        blk["loop_count"] = struct.unpack_from("<H", subs[1], 1)[0] or "infinite"
+        try:
+            while p < len(data):
+                b = data[p]
+                if b == 0x3B:
+                    blocks.append({"offset": p, "type": "trailer"})
+                    p += 1
+                    break
+                if b == 0x21:
+                    label = data[p + 1]
+                    q = p + 2
+                    subs = []
+                    while q < len(data) and data[q]:
+                        subs.append(data[q + 1:q + 1 + data[q]])
+                        q += 1 + data[q]
+                    q += 1
+                    blk = {"offset": p, "type": {0xF9: "graphic control", 0xFE: "comment", 0xFF: "application", 0x01: "plain text"}.get(label, f"ext 0x{label:02x}")}
+                    if label == 0xF9 and subs and len(subs[0]) >= 4:
+                        pf, delay, ti = struct.unpack_from("<BHB", subs[0])
+                        gce = {"delay_s": delay / 100, "disposal": (pf >> 2) & 7, "user_input": bool(pf & 2), "transparent_index": ti if pf & 1 else None}
+                        blk.update(gce)
+                    elif label == 0xFE:
+                        txt = b"".join(subs).decode("latin-1")
+                        comments.append(txt)
+                        blk["text"] = txt
+                    elif label == 0xFF and subs:
+                        blk["application"] = subs[0].decode("latin-1")
+                        if subs[0][:8] in (b"NETSCAPE", b"ANIMEXTS") and len(subs) > 1 and len(subs[1]) >= 3:
+                            blk["loop_count"] = struct.unpack_from("<H", subs[1], 1)[0] or "infinite"
+                        else:
+                            blk["data"] = Blob(b"".join(subs[1:]), None, "application data")
                     else:
-                        blk["data"] = Blob(b"".join(subs[1:]), None, "application data")
-                else:
-                    blk["data"] = Blob(b"".join(subs), None)
-                blocks.append(blk)
-                p = q
-                continue
-            if b == 0x2C:
-                x, y, fw, fh, f2 = struct.unpack_from("<HHHHB", data, p + 1)
-                q = p + 10
-                lct = None
-                if f2 & 0x80:
-                    n = 2 << (f2 & 7)
-                    lct = [tuple(data[q + i * 3:q + i * 3 + 3]) for i in range(n)]
-                    q += 3 * n
-                mcs = data[q]
-                q += 1
-                lzw = bytearray()
-                while q < len(data) and data[q]:
-                    lzw += data[q + 1:q + 1 + data[q]]
-                    q += 1 + data[q]
-                q += 1
-                fr = {"offset": p, "x": x, "y": y, "width": fw, "height": fh, "interlaced": bool(f2 & 0x40), "local_palette": len(lct) if lct else 0,
-                      "lzw_min_code_size": mcs, "lzw_bytes": len(lzw), **(gce or {})}
-                if first_rgba is None and fw * fh <= 4_000_000:
-                    try:
-                        idx = lzw_decode(bytes(lzw), mcs, fw * fh)
-                        pal = lct or gct
-                        ti = (gce or {}).get("transparent_index")
-                        rgba = bytearray(fw * fh * 4)
-                        rows = list(range(fh))
-                        if f2 & 0x40:
-                            rows = list(range(0, fh, 8)) + list(range(4, fh, 8)) + list(range(2, fh, 4)) + list(range(1, fh, 2))
-                        for r_i, yy in enumerate(rows):
-                            for xx in range(fw):
-                                k = r_i * fw + xx
-                                v = idx[k] if k < len(idx) else 0
-                                c = pal[v] if v < len(pal) else (0, 0, 0)
-                                o = (yy * fw + xx) * 4
-                                rgba[o:o + 4] = bytes((*c, 0 if v == ti else 255))
-                        first_rgba = (fw, fh, bytes(rgba))
-                        fr["decoded_pixels"] = len(idx)
-                    except Exception as ex:
-                        fr["decode_error"] = str(ex)
-                frames.append(fr)
-                blocks.append({"offset": p, "type": "image", "frame": len(frames) - 1})
-                gce = None
-                p = q
-                continue
-            rep.warn(f"unknown block 0x{b:02x} at {p}")
-            rep.unparsed.append(Blob(data[p:], p, "unparsed tail"))
-            break
+                        blk["data"] = Blob(b"".join(subs), None)
+                    blocks.append(blk)
+                    p = q
+                    continue
+                if b == 0x2C:
+                    x, y, fw, fh, f2 = struct.unpack_from("<HHHHB", data, p + 1)
+                    q = p + 10
+                    lct = None
+                    if f2 & 0x80:
+                        n = 2 << (f2 & 7)
+                        lct = [tuple(data[q + i * 3:q + i * 3 + 3]) for i in range(n)]
+                        q += 3 * n
+                    mcs = data[q]
+                    q += 1
+                    lzw = bytearray()
+                    while q < len(data) and data[q]:
+                        lzw += data[q + 1:q + 1 + data[q]]
+                        q += 1 + data[q]
+                    q += 1
+                    fr = {"offset": p, "x": x, "y": y, "width": fw, "height": fh, "interlaced": bool(f2 & 0x40), "local_palette": len(lct) if lct else 0,
+                          "lzw_min_code_size": mcs, "lzw_bytes": len(lzw), **(gce or {})}
+                    if first_rgba is None and fw * fh <= 4_000_000:
+                        try:
+                            idx = lzw_decode(bytes(lzw), mcs, fw * fh)
+                            pal = lct or gct
+                            ti = (gce or {}).get("transparent_index")
+                            rgba = bytearray(fw * fh * 4)
+                            rows = list(range(fh))
+                            if f2 & 0x40:
+                                rows = list(range(0, fh, 8)) + list(range(4, fh, 8)) + list(range(2, fh, 4)) + list(range(1, fh, 2))
+                            for r_i, yy in enumerate(rows):
+                                for xx in range(fw):
+                                    k = r_i * fw + xx
+                                    v = idx[k] if k < len(idx) else 0
+                                    c = pal[v] if v < len(pal) else (0, 0, 0)
+                                    o = (yy * fw + xx) * 4
+                                    rgba[o:o + 4] = bytes((*c, 0 if v == ti else 255))
+                            first_rgba = (fw, fh, bytes(rgba))
+                            fr["decoded_pixels"] = len(idx)
+                        except Exception as ex:
+                            fr["decode_error"] = str(ex)
+                    frames.append(fr)
+                    blocks.append({"offset": p, "type": "image", "frame": len(frames) - 1})
+                    gce = None
+                    p = q
+                    continue
+                rep.warn(f"unknown block 0x{b:02x} at {p}")
+                rep.unparsed.append(Blob(data[p:], p, "unparsed tail"))
+                break
+        except (struct.error, IndexError) as ex:
+            rep.errors.append({"converter": "gif", "error": f"GIF block structure damaged at offset {p}: {type(ex).__name__}: {ex}"})
+            rep.unparsed.append(Blob(data[p:], p, "GIF data from the damaged block on"))
         image = stats_and_preview(*first_rgba) if first_rgba else {}
         total_delay = sum(f.get("delay_s", 0) for f in frames)
         rep.data = {"version": data[:6].decode(), "screen": {"width": w, "height": h, "background_index": bg, "aspect": aspect,
-                    "color_resolution_bits": ((flags >> 4) & 7) + 1, "global_palette": ["#%02X%02X%02X" % c for c in gct]},
+                    "color_resolution_bits": ((flags >> 4) & 7) + 1, "global_palette": ["#%02X%02X%02X" % tuple(c) if len(c) == 3 else "#" + bytes(c).hex().upper() + " (truncated)" for c in gct]},
                     "blocks": blocks, "frames": frames, "comments": comments, "first_frame": image}
         rep.summary = {"version": data[:6].decode(), "size": f"{w}×{h}", "frames": len(frames), "animated": len(frames) > 1,
                        "duration_s": round(total_delay, 3), "global_palette_colors": len(gct), "comments": len(comments)}
@@ -754,7 +768,7 @@ class JpegConverter:
             s = {"offset": p, "marker": JPEG_MARKERS.get(m, f"0xFF{m:02X}"), "length": ln}
             if m in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF) and len(body) >= 6:
                 prec, hh, ww, nc = struct.unpack_from(">BHHB", body)
-                comps = [{"id": body[6 + i * 3], "h_sampling": body[7 + i * 3] >> 4, "v_sampling": body[7 + i * 3] & 15, "quant_table": body[8 + i * 3]} for i in range(nc)]
+                comps = [{"id": body[6 + i * 3], "h_sampling": body[7 + i * 3] >> 4, "v_sampling": body[7 + i * 3] & 15, "quant_table": body[8 + i * 3]} for i in range(min(nc, (len(body) - 6) // 3))]
                 frame = {"process": s["marker"], "precision": prec, "width": ww, "height": hh, "components": comps}
                 s["decoded"] = frame
             elif m == 0xE0 and body[:5] == b"JFIF\0":
@@ -1064,7 +1078,7 @@ class RiffConverter:
             if p < end and depth == 0:
                 rep.unparsed.append(Blob(data[p:end], p, "trailing bytes inside RIFF"))
             return out
-        riff_len = struct.unpack_from("<I", data, 4)[0]
+        riff_len = struct.unpack("<I", data[4:8].ljust(4, b"\0"))[0]
         end = min(len(data), 8 + riff_len)
         chunks = walk(12, end)
         if end < len(data):

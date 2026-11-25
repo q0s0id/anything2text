@@ -916,7 +916,7 @@ class AxmlConverter:
         try:
             ax = parse_axml(data)
         except (AxmlError, struct.error) as e:
-            rep.errors.append(str(e)); rep.data = {"raw": Blob(data, 0, path)}
+            rep.errors.append({"converter": self.id, "error": f"{type(e).__name__}: {e}"}); rep.data = {"raw": Blob(data, 0, path)}
             return rep
         _axml_report(rep, ax, opts)
         if ax["parsed_bytes"] < len(data):
@@ -939,7 +939,7 @@ class ArscConverter:
         try:
             a = parse_arsc(data)
         except (AxmlError, struct.error) as e:
-            rep.errors.append(str(e)); rep.data = {"raw": Blob(data, 0, path)}
+            rep.errors.append({"converter": self.id, "error": f"{type(e).__name__}: {e}"}); rep.data = {"raw": Blob(data, 0, path)}
             return rep
         for w in a["warnings"]:
             rep.warn(w)
@@ -967,7 +967,7 @@ class DexConverter:
         try:
             x = parse_dex(data)
         except (AxmlError, struct.error) as e:
-            rep.errors.append(str(e)); rep.data = {"raw": Blob(data, 0, path)}
+            rep.errors.append({"converter": self.id, "error": f"{type(e).__name__}: {e}"}); rep.data = {"raw": Blob(data, 0, path)}
             return rep
         for w in x.pop("warnings"):
             rep.warn(w)
@@ -978,7 +978,7 @@ class DexConverter:
         rep.markdown_sections.append(("Classes", table([{"class": c["java"], "super": java_type(c["superclass"]) if c["superclass"] else "",
                                                           "access": " ".join(c["access"]),
                                                           "fields": len(c.get("static_fields", [])) + len(c.get("instance_fields", [])),
-                                                          "methods": ", ".join(m["name"] for m in c.get("direct_methods", []) + c.get("virtual_methods", []))}
+                                                          "methods": ", ".join(str(m.get("name")) for m in c.get("direct_methods", []) + c.get("virtual_methods", []))}
                                                          for c in x["classes"]], opts)))
         return rep
 

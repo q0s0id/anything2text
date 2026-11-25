@@ -173,6 +173,8 @@ def render(rep: Report, opts: Options | None = None, level: int = 1) -> str:
     if rep.errors:
         out.append(f"{h}# Errors\n")
         for e in rep.errors:
+            if not isinstance(e, dict):
+                e = {"error": e}
             out.append(f"- {esc(e.get('converter', ''))}: {esc(e.get('error', e))}")
         out.append("")
     if rep.warnings:

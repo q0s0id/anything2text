@@ -320,6 +320,13 @@ class Mp3Converter:
 # ------------------------------------------------------------------ Ogg / FLAC
 
 def vorbis_comments(b: bytes, p: int = 0) -> dict:
+    try:
+        return _vorbis_comments(b, p)
+    except (struct.error, IndexError):
+        return {"vendor": "", "comments": [], "comments_error": "vorbis comment block truncated or damaged"}
+
+
+def _vorbis_comments(b: bytes, p: int = 0) -> dict:
     vl = struct.unpack_from("<I", b, p)[0]; p += 4
     vendor = b[p:p + vl].decode("utf-8", "replace"); p += vl
     n = struct.unpack_from("<I", b, p)[0]; p += 4

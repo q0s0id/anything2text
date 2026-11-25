@@ -1178,6 +1178,9 @@ def timeline(tags: list, parser: SwfParser) -> list:
 
     for t in tags:
         c = t["code"]
+        if "decode_error" in t and c != 1:
+            cur["events"].append(f"undecodable {t['name']} tag at {t['offset']} ({t['decode_error']})")
+            continue
         if c == 1:
             cur["display_list"] = [{"depth": d, **v} for d, v in sorted(display.items())]
             frames.append(cur)
@@ -1246,7 +1249,21 @@ class SwfConverter:
             body = data
         elif sig == "CWS":
             d = zlib.decompressobj()
-            body = data[:8] + d.decompress(data[8:])
+            out, pos, good, cap = [], 8, 8, max(flen, 1 << 20) * 2 + (64 << 20)
+            try:
+                while pos < len(data) and sum(map(len, out)) < cap and not d.eof:
+                    good = pos
+                    out.append(d.decompress(data[pos:pos + 4096], cap - sum(map(len, out))))
+                    pos += 4096
+                    while d.unconsumed_tail and sum(map(len, out)) < cap:
+                        out.append(d.decompress(d.unconsumed_tail, cap - sum(map(len, out))))
+            except zlib.error as e:
+                # keep everything inflated before the damage; the corrupt rest stays as raw bytes
+                done = sum(map(len, out))
+                rep.errors.append({"converter": "swf", "error": f"zlib stream damaged after {done} inflated bytes: {e}"})
+                rep.warn(f"zlib error: {e}; using the {done} bytes inflated so far")
+                rep.unparsed.append(Blob(data[good:], good, "zlib stream from the damaged 4 KiB block on"))
+            body = data[:8] + b"".join(out)
             if d.unused_data:
                 rep.unparsed.append(Blob(d.unused_data, len(data) - len(d.unused_data), "bytes after zlib stream"))
             if not d.eof:
@@ -1265,12 +1282,19 @@ class SwfConverter:
         if len(body) != flen:
             rep.warn(f"header says {flen} uncompressed bytes, got {len(body)}")
         r = Rd(body, 8)
-        hdr["frame_size_px"] = r.rect()
-        hdr["width"] = hdr["frame_size_px"]["xmax"] - hdr["frame_size_px"]["xmin"]
-        hdr["height"] = hdr["frame_size_px"]["ymax"] - hdr["frame_size_px"]["ymin"]
-        hdr["frame_rate"] = r.fixed8() if False else body[r.p + 1] + body[r.p] / 256
-        hdr["frame_count"] = struct.unpack_from("<H", body, r.p + 2)[0]
-        start = r.p + 4
+        try:
+            hdr["frame_size_px"] = r.rect()
+            hdr["width"] = hdr["frame_size_px"]["xmax"] - hdr["frame_size_px"]["xmin"]
+            hdr["height"] = hdr["frame_size_px"]["ymax"] - hdr["frame_size_px"]["ymin"]
+            hdr["frame_rate"] = r.fixed8() if False else body[r.p + 1] + body[r.p] / 256
+            hdr["frame_count"] = struct.unpack_from("<H", body, r.p + 2)[0]
+            start = r.p + 4
+        except (IndexError, struct.error, ValueError) as e:
+            rep.errors.append({"converter": "swf", "error": f"SWF header damaged ({type(e).__name__}: {e}); no tags decoded, remaining bytes kept raw"})
+            hdr.setdefault("frame_size_px", {"xmin": 0, "xmax": 0, "ymin": 0, "ymax": 0})
+            hdr.update({"width": 0, "height": 0, "frame_rate": 0.0, "frame_count": 0})
+            rep.unparsed.append(Blob(body[8:], 8, "SWF body after damaged header"))
+            start = len(body)
         P = SwfParser(body, ver, rep, opts, path)
         tags = P.tags(start, len(body), "root")
         swf_video_children(P, hdr["frame_rate"])

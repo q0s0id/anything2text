@@ -35,14 +35,65 @@ DOC_DEFAULTS = {"width": 550, "height": 400, "frameRate": 24, "backgroundColor":
 
 # ------------------------------------------------------------------ helpers
 
-def parse_xml(raw: bytes) -> ET.Element:
+class _PartialTree:
+    """XMLParser target that keeps whatever was built before a well-formedness error."""
+
+    def __init__(self):
+        self.root = None
+        self.stack: list = []
+        self.last = None
+
+    def start(self, tag, attrib):
+        el = ET.Element(tag, attrib)
+        if self.stack:
+            self.stack[-1].append(el)
+        elif self.root is None:
+            self.root = el
+        self.stack.append(el)
+        self.last = None
+        return el
+
+    def end(self, tag):
+        self.last = self.stack.pop() if self.stack else None
+        return self.last
+
+    def data(self, d):
+        if self.last is not None:
+            self.last.tail = (self.last.tail or "") + d
+        elif self.stack:
+            self.stack[-1].text = (self.stack[-1].text or "") + d
+
+    def close(self):
+        return self.root
+
+
+def parse_xml(raw: bytes, rep: Report | None = None, what: str = "XML") -> ET.Element:
+    """Strict parse; with `rep`, a damaged document yields the partial tree (everything before the
+    first well-formedness error) and the error is recorded on the report instead of raised."""
     try:
         return ET.fromstring(raw)
-    except ET.ParseError:
+    except ET.ParseError as first:
         # some writers emit stray control chars; strip them and retry
         txt = raw.decode("utf-8", "replace")
         txt = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", txt)
-        return ET.fromstring(txt.encode("utf-8"))
+        try:
+            return ET.fromstring(txt.encode("utf-8"))
+        except ET.ParseError as e:
+            if rep is None:
+                raise
+            tgt = _PartialTree()
+            parser = ET.XMLParser(target=tgt)
+            try:
+                parser.feed(txt.encode("utf-8"))
+                parser.close()
+            except ET.ParseError:
+                pass
+            root = tgt.root if tgt.root is not None else ET.Element("damaged")
+            msg = f"{what}: not well-formed ({e}); " + ("partial tree up to the error kept" if tgt.root is not None
+                                                        else "no root element recovered, document kept as an empty model")
+            rep.errors.append({"converter": "fla", "error": msg})
+            rep.warn(msg)
+            return root
 
 
 def xml_to_simple(el: ET.Element):
@@ -230,9 +281,11 @@ def decode_bitmap_dat(b: bytes) -> dict:
     if b[:3] == b"\xff\xd8\xff":
         return {"kind": "JPEG"} | jpeg_size(b)
     if b[:8] == b"\x89PNG\r\n\x1a\n":
+        if len(b) < 24:
+            return {"kind": "PNG", "error": "truncated before IHDR dimensions"}
         w, h = struct.unpack_from(">II", b, 16)
         return {"kind": "PNG", "width": w, "height": h}
-    if b[:3] in (b"FWS", b"CWS", b"ZWS"):
+    if b[:3] in (b"FWS", b"CWS", b"ZWS") and len(b) >= 8:
         return {"kind": "SWF", "compression": {"F": "none", "C": "zlib", "Z": "lzma"}[chr(b[0])], "swf_version": b[3],
                 "uncompressed_length": struct.unpack_from("<I", b, 4)[0]}
     if b[:3] == b"ID3" or b[:2] in (b"\xff\xfb", b"\xff\xfa", b"\xff\xf3"):
@@ -417,7 +470,7 @@ def convert_xfl(src: XflSource, rep: Report, opts) -> None:
         rep.errors.append({"error": "DOMDocument.xml missing — not a complete XFL document"})
         doc = {}
     else:
-        doc = X.el_to_obj(parse_xml(raw_doc))
+        doc = X.el_to_obj(parse_xml(raw_doc, rep, "DOMDocument.xml"))
     attrs = {k: v for k, v in doc.items() if not isinstance(v, (dict, list)) and k != "type"}
     document = {"width": attrs.get("width", DOC_DEFAULTS["width"]), "height": attrs.get("height", DOC_DEFAULTS["height"]),
                 "frame_rate": attrs.get("frameRate", DOC_DEFAULTS["frameRate"]),
@@ -443,7 +496,7 @@ def convert_xfl(src: XflSource, rep: Report, opts) -> None:
             rep.warn(f"symbol file LIBRARY/{href} missing")
         else:
             try:
-                item = X.el_to_obj(parse_xml(raw))
+                item = X.el_to_obj(parse_xml(raw, rep, f"LIBRARY/{href}"))
                 sym.update(item)
                 if isinstance(item.get("timeline"), dict):
                     sym["stats"] = X.timeline_stats(item["timeline"])
@@ -461,7 +514,7 @@ def convert_xfl(src: XflSource, rep: Report, opts) -> None:
         raw = src.get(fname)
         if raw:
             try:
-                data[key] = xml_to_simple(parse_xml(raw))
+                data[key] = xml_to_simple(parse_xml(raw, rep, fname))
             except ET.ParseError as e:
                 data[key] = {"xml_error": str(e)}
             data[key + "_xml"] = raw.decode("utf-8", "replace")
@@ -528,7 +581,7 @@ def convert_xfl(src: XflSource, rep: Report, opts) -> None:
         "library_symbols": dict(sym_types), "library_media": len(lib["media"]), "fonts": len(lib["fonts"]),
         "scripts": len(scripts), "archive_entries": len(src.entries),
     }
-    rep.stats["xml_elements"] = sum(1 for _ in parse_xml(raw_doc).iter()) if raw_doc else 0
+    rep.stats["xml_elements"] = sum(1 for _ in parse_xml(raw_doc, Report("x", "x")).iter()) if raw_doc else 0
     # markdown
     md = rep.markdown_sections
     md.append(("Document", table([{"property": k, "value": v} for k, v in attrs.items()], opts)))

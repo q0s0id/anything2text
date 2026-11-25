@@ -8,6 +8,8 @@ Unknown chunks are kept as raw blobs.
 """
 from __future__ import annotations
 
+import struct
+
 import bisect
 
 from ..core import Blob, BinReader, Coverage, Report
@@ -194,7 +196,7 @@ class TempoMap:
 
     def seconds(self, tick: int) -> float:
         if self.smpte:
-            return tick / self.ticks_per_second
+            return tick / self.ticks_per_second if self.ticks_per_second else 0.0
         if not self.tpq:
             return 0.0
         i = bisect.bisect_right(self.ticks, tick) - 1
@@ -274,7 +276,10 @@ def parse_midi(data: bytes, rep: Report) -> dict:
             cov.mark(cstart - 8, 8 + ln, "RIFF chunk")
             r.pos = cstart + ln + (ln & 1)
         else:
-            raise ValueError("RMID without data chunk")
+            # no usable 'data' chunk: keep everything after the RIFF header, record the error
+            rep.errors.append({"converter": "midi", "error": "RMID without data chunk"})
+            base = min(len(data), 12)
+            data_end = len(data)
         smf = data[base:data_end]
     else:
         smf = data
@@ -292,18 +297,26 @@ def parse_midi(data: bytes, rep: Report) -> dict:
             rep.warn(f"chunk {cid!r} at {base + cstart} declares {ln} bytes but only {avail} remain")
         chunk = {"id": cid.decode("latin-1"), "offset": base + cstart, "length": ln}
         if cid == b"MThd":
-            hr = BinReader(smf, body_start, body_start + avail, big=True)
-            fmt, ntrks, division = hr.u16(), hr.u16(), hr.u16()
-            header = {"format": fmt, "format_meaning": {0: "single multi-channel track", 1: "simultaneous tracks",
+            hdr = smf[body_start : body_start + avail]
+            if len(hdr) < 6:
+                rep.errors.append({"converter": "midi", "offset": base + body_start,
+                                   "error": f"MThd chunk has only {len(hdr)} of 6 header bytes; missing fields assumed 0 / 480 tpq"})
+                hdr = hdr + b"\x00\x00\x00\x00\x01\xe0"[len(hdr):]
+            if header is not None:
+                rep.warn(f"duplicate MThd chunk at {base + cstart}; first one is used")
+            fmt, ntrks, division = struct.unpack(">HHH", hdr[:6])
+            header_new = {"format": fmt, "format_meaning": {0: "single multi-channel track", 1: "simultaneous tracks",
                                                          2: "independent sequential patterns"}.get(fmt, "unknown"),
                       "declared_tracks": ntrks, "division_raw": division}
             if division & 0x8000:
                 fps = 256 - (division >> 8)
-                header.update({"timing": "smpte", "smpte_fps": 29.97 if fps == 29 else fps, "ticks_per_frame": division & 0xFF})
+                header_new.update({"timing": "smpte", "smpte_fps": 29.97 if fps == 29 else fps, "ticks_per_frame": division & 0xFF})
             else:
-                header.update({"timing": "metrical", "ticks_per_quarter": division})
+                header_new.update({"timing": "metrical", "ticks_per_quarter": division})
             if avail > 6:
-                header["extra_header_bytes"] = Blob(smf[body_start + 6 : body_start + avail], base + body_start + 6)
+                header_new["extra_header_bytes"] = Blob(smf[body_start + 6 : body_start + avail], base + body_start + 6)
+            if header is None:
+                header = header_new
             cov.mark(base + cstart, 8 + avail, "MThd")
         elif cid == b"MTrk":
             tracks_raw.append((body_start, body_start + avail, base + cstart))
@@ -316,7 +329,9 @@ def parse_midi(data: bytes, rep: Report) -> dict:
     if r.remaining:
         out["trailing_bytes"] = Blob(smf[r.pos :], base + r.pos)
     if header is None:
-        raise ValueError("no MThd header chunk")
+        rep.errors.append({"converter": "midi", "error": "no MThd header chunk; format 0 / 480 ticks per quarter assumed"})
+        header = {"format": 0, "format_meaning": "unknown (no MThd)", "declared_tracks": 0, "division_raw": 480,
+                  "timing": "metrical", "ticks_per_quarter": 480}
     out["header"] = header
     out["chunks"] = chunks
 

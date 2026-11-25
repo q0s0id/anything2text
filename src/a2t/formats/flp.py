@@ -560,7 +560,9 @@ def parse_flp(data: bytes, rep: Report) -> dict:
                 payload = r.read(ln)
         except Exception as e:
             rep.warn(f"event stream truncated at offset {off}: {e}")
-            events.append({"offset": off, "id": None, "kind": "undecodable_tail", "raw": Blob(data[off:end], off)})
+            rep.errors.append({"converter": "flp", "offset": off, "error": f"event stream truncated: {e}; {end - off} raw bytes kept"})
+            events.append({"index": len(events), "offset": off, "id": None, "group": "damaged", "name": "UndecodableTail",
+                           "kind": "undecodable_tail", "size": end - off, "raw": Blob(data[off:end], off, "undecodable tail")})
             break
         group, name, sk = EVENTS.get(eid, ("unknown", f"Unknown{eid}", None))
         ev: dict = {"index": len(events), "offset": off, "id": eid, "group": group, "name": name, "kind": k, "size": len(payload)}

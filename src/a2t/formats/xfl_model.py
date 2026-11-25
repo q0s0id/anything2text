@@ -159,11 +159,15 @@ def matrix_info(m: dict) -> dict:
 
 def enrich(o: dict) -> None:
     t = o.get("type")
-    if t == "Edge":
-        if "edges" in o:
-            o["decoded"] = decode_edges(str(o["edges"]))
-    elif t == "Matrix":
-        o["decomposed"] = matrix_info(o)
+    try:
+        if t == "Edge":
+            if "edges" in o:
+                o["decoded"] = decode_edges(str(o["edges"]))
+        elif t == "Matrix":
+            o["decomposed"] = matrix_info(o)
+    except (ValueError, TypeError, IndexError, KeyError, OverflowError, ArithmeticError) as e:
+        # damaged attribute text: keep the raw attributes, note why the derived view is missing
+        o["decode_error"] = f"{type(e).__name__}: {e}"
 
 
 # ---------------------------------------------------------------- summaries
