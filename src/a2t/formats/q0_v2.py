@@ -1620,6 +1620,24 @@ def parse_body(body: bytes, version: int) -> dict:  # v2.rs 7768
         if c.remaining():
             raise V2Error(f"trailing bytes at body offset {c.offset} ({c.remaining()} remaining)")
         complete.append("runtime")
+        if version < Q1S_VERSION_Q0RG_CLOCK:  # v2.rs 8245: old loop ranges become placement-relative
+            lengths = {q["q0rg_id"]: q["frame_count"] for q in project["q0rgs"]}
+            for q in project["q0rgs"]:
+                for layer in q["layers"]:
+                    for pl in layer["placements"]:
+                        tid = pl["target"].get("Q0rg") if isinstance(pl["target"], dict) else None
+                        if tid is None or tid not in lengths:
+                            continue
+                        frames = lengths[tid]
+                        pb = pl["fx"]["q0rg_playback"]
+                        last_def = max(frames - 1, 0)
+                        if pb["mode"] in ("Loop", "LoopReversed") and (
+                                (pb["first_frame"] == 0 and pb["last_frame"] == last_def)
+                                or (pb["first_frame"] != 0 and pb["last_frame"] is None)):
+                            last = pb["last_frame"] if pb["last_frame"] is not None else last_def
+                            pb["placement_relative"] = True  # PlaybackRange::set_range v2.rs 1221
+                            pb["first_frame"] = min(pb["first_frame"], last)
+                            pb["last_frame"] = None if pb["first_frame"] == 0 and last == last_def else last
     except Unported as u:
         out["stopped_at"] = {"section": u.section, "body_offset": u.pos}
         out["rest"] = body[u.pos:]
