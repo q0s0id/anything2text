@@ -1,6 +1,6 @@
 # anything2text — progress log
 
-Last updated: 2026-11-25 21:45 MSK (session 1). Test suite: `python3 -m pytest -q tests/` → **151 passed**.
+Last updated: 2026-11-25 21:50 MSK (session 1). Test suite: `python3 -m pytest -q tests/` → **165 passed**.
 
 ## Done
 
@@ -23,6 +23,7 @@ Last updated: 2026-11-25 21:45 MSK (session 1). Test suite: `python3 -m pytest -
 | .q0v / .qvs | complete: 80-byte header, frame index (pts, shared payloads), every frame PNG decoded (colours, transparency, change vs previous, ASCII previews), audio PCM16 / deflate blocks / source bitstream with levels; every `parse_layout` check re-implemented without stopping at the first error | 7 tests on files written by q0idmation's own `Q0vWriter` (`q0vsamplegen`), 13 damaged variants; validity + error text cross-checked against the crate's `validate_bytes` (`bin/q0vcheck`) |
 | .qvs (Qlik text, fallback) | complete parser for Qlik script syntax; only used when a .qvs is clearly Qlik text, never for Q0V magic or binary data | 6 tests (`test_qlik.py`); 195-file corpus: 0 crashes |
 | .swf | complete tag walk (FWS/CWS/ZWS); shapes → SVG, morph shapes, fonts (code tables, layout, kerning), static text recovered as characters, edit text (HTML, layout), lossless bitmaps decoded, JPEG/PNG/binary data/MP3 handed to child converters, sounds, video streams, buttons, PlaceObject1–4 with filters/blend/clip actions, AVM1 disassembly, AVM2 ABC (classes, traits, signatures, full bytecode listing), frame-by-frame display list | 9 tests on 10 real Ruffle/Shumway movies; 398-file Ruffle corpus: 0 crashes, 0 tags left raw |
+| mp3 / ogg / flac | MP3: ID3v2.2–2.4 (all frames, cover art as child), ID3v1, APE presence, Xing/Info/LAME/VBRI, frame scan with junk kept, exact + gapless duration; Ogg: pages with CRC, Vorbis/Opus/FLAC/Speex headers + comments, duration; FLAC: all metadata blocks | 6 tests, durations equal ffprobe; MP3 inside q0v and SWF routed here |
 | archives & media | ZIP (recursive children), gzip/bz2/xz, tar (pax/GNU), generic OLE2, PNG (all modes, pixel-exact vs Pillow), GIF (LZW), JPEG (segments, Exif), RIFF/WAV (format, peak/RMS, envelope), AVI/WEBP basics | 10 tests (`test_containers.py`) on Pillow/stdlib-generated samples |
 
 ## Where the q0/q1/qv formats came from
@@ -40,7 +41,7 @@ Last updated: 2026-11-25 21:45 MSK (session 1). Test suite: `python3 -m pytest -
 - q0: native (bridge-free) decoding of the q1s v2+ body is not ported; without `bin/q0dump` the body is a raw blob.
   `.q0l`, QVM and other q0idmation formats are not handled; q0v payloads embedded in q0s/q1s (Q0V_ASSETS) are not yet handed to the q0v converter.
 - q0v: frame pixels are decoded within a 12 Mpixel budget per file (beyond that: offset, length, sha256 only).
-- SWF: glyph outlines of fonts are not turned into SVG; DefineFont4 CFF and video frames are kept as bytes; no MP3 frame decoder yet (MP3 children use generic).
+- SWF: glyph outlines of fonts are not turned into SVG; DefineFont4 CFF and video frames are kept as bytes.
 - FLP: event ids 31, 35–40, 157, 158 have no known meaning (kept raw with id); FL 21+ playlist/automation
   details beyond PyFLP knowledge; plugin state of 3rd-party VSTs is a raw blob (by nature).
 - FLA binary: frame duration/tween/label semantics only partially decoded (upstream decoder limitation);
@@ -52,8 +53,8 @@ Last updated: 2026-11-25 21:45 MSK (session 1). Test suite: `python3 -m pytest -
 
 ## Prioritized TODO (next sessions)
 
-1. Hand embedded q0v assets inside q0s/q1s to the q0v converter (children), plus .q0l and other q0idmation formats.
-2. MP3/Ogg/FLAC frame-level converters (used by q0v source audio, SWF sounds, FLA media).
+1. Other q0idmation formats (.q0l, QVM bytecode, plugins) — embedded q0v assets are now done.
+2. (done: MP3/Ogg/FLAC) — next media: MP4/MOV atoms, AVI index, FLV tags (FLA video media).
 3. SWF polish: font glyph SVGs, AVM1 decompile-to-pseudocode, cross-check against FLA scenes/labels.
 4. Native Python port of q1s v2 body decoding, differential-tested against q0dump on every gen/ sample.
 5. FLA binary: decode CPicFrame tails (durations, labels, tweens) using fla-decoder docs; Media sound → WAV info.
