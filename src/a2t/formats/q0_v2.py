@@ -5,7 +5,8 @@ file `src/v2.rs` (line numbers below refer to that file):
 
 * ``parse_body``        7768-8285  (ported: header + asset table; stops at q0rgs)
 * ``parse_asset``       8286-8482  (ported: Bitmap, Vector unpacked/packed, Q0v,
-                                    Q0v reference, Raster; NOT yet: Rig, Model)
+                                    Q0v reference, Raster, Model envelope; NOT yet: Rig)
+* ``three::wire::inflate_from`` wire.rs 165 (ported; inner ``read_model_raw`` not yet)
 * ``pixels::read_raster`` pixels.rs 826-863 (ported, + from_packed validity check)
 * ``read_packed_path``  6671-6775  (ported) + ``packed_value``/``nudged``/
   ``quadratic_handle`` 6471-6538 (ported), ``read_optional_vec2`` 8883 (ported)
@@ -352,6 +353,36 @@ def read_raster(c: Cursor, asset_id: int, seen: list) -> dict:  # pixels.rs 826
     return {"asset_id": asset_id, "tiles": [[x, y, b64(tiles[(x, y)])] for x, y in sorted(tiles)]}
 
 
+# ---------------------------------------------------------------- 3D model (three/wire.rs)
+
+MAX_MODEL_BYTES = 1 << 30
+
+
+def read_model_envelope(c: Cursor) -> bytes:
+    """`three::wire::inflate_from` (wire.rs 165): u32 raw_len, u32 packed_len, raw deflate.
+
+    serde (`wire::serde_model`) emits base64 of `model_to_bytes(model)`, i.e. the
+    model re-written and re-deflated (miniz level 6). For files written by the
+    crate that equals the envelope bytes as stored, which is what is returned
+    (the differential test checks it). NOT yet ported: `read_model_raw`
+    (wire.rs ~330-) -- the inner node/material/texture/mesh/clip structure is
+    inflated and length-checked but not validated or decoded.
+    """
+    start = c.offset
+    ln, packed_len = c.read_u32(), c.read_u32()
+    packed = c.read_exact(packed_len)
+    if ln > MAX_MODEL_BYTES or ln > len(packed) * 1032 + 64:
+        raise V2Error("3D data is too large")
+    d = zlib.decompressobj(-15)
+    try:
+        raw = d.decompress(packed, ln + 1)
+    except zlib.error as e:
+        raise V2Error("3D data is damaged") from e
+    if len(raw) != ln:
+        raise V2Error("3D data is damaged")
+    return c.data[start:c.offset]
+
+
 # ---------------------------------------------------------------- assets
 
 def _read_stroke(c: Cursor):
@@ -452,7 +483,7 @@ def parse_asset(c: Cursor, version: int, packed: bool, earlier: list, media: dic
     elif kind == ASSET_KIND_RIG and version >= Q1S_VERSION_RIGGING:
         raise Unported("asset:Rig (read_rig_asset v2.rs 8483-8803)", start)
     elif kind == ASSET_KIND_MODEL and version >= Q1S_VERSION_THREE_D:
-        raise Unported("asset:Model (three::wire::read_model)", start)
+        asset = {"Model": {"asset_id": asset_id, "data": b64(read_model_envelope(c))}}
     elif kind == ASSET_KIND_RASTER and version >= Q1S_VERSION_RASTER:
         asset = {"Raster": read_raster(c, asset_id, media["tiles"])}
     else:
