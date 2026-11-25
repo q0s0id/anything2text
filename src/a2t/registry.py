@@ -11,6 +11,7 @@ import hashlib
 import importlib
 import os
 import time
+from collections import Counter
 from typing import Callable
 
 from .core import Options, Report
@@ -117,7 +118,36 @@ def convert_bytes(data: bytes, path: str = "<bytes>", opts: Options | None = Non
     return rep
 
 
+def convert_directory(path: str, opts: Options | None = None, forced: str | None = None) -> Report:
+    """A folder: an unpacked XFL document is converted as one FLA; anything else becomes a
+    listing plus one child report per file (recursively)."""
+    opts = opts or Options()
+    if os.path.exists(os.path.join(path, "DOMDocument.xml")):
+        return convert_bytes(b"", path, opts, forced or "fla")
+    rep = Report("directory", "Directory")
+    listing = []
+    for root, dirs, files in os.walk(path):
+        dirs.sort()
+        if os.path.exists(os.path.join(root, "DOMDocument.xml")) and root != path:
+            listing.append({"path": os.path.relpath(root, path), "type": "xfl-folder"})
+            rep.children.append(convert_bytes(b"", root, opts, "fla"))
+            dirs[:] = []
+            continue
+        for fn in sorted(files):
+            full = os.path.join(root, fn)
+            rel = os.path.relpath(full, path)
+            listing.append({"path": rel, "size": os.path.getsize(full)})
+            rep.children.append(convert_file(full, opts, forced))
+    rep.data = {"entries": listing}
+    rep.summary = {"files": sum(1 for x in listing if "size" in x), "total_bytes": sum(x.get("size", 0) for x in listing),
+                   "formats": dict(sorted(Counter(c.format_id for c in rep.children).items()))}
+    rep.source = {"path": path, "name": os.path.basename(os.path.abspath(path)), "type": "directory"}
+    return rep
+
+
 def convert_file(path: str, opts: Options | None = None, forced: str | None = None) -> Report:
+    if os.path.isdir(path):
+        return convert_directory(path, opts, forced)
     with open(path, "rb") as f:
         data = f.read()
     return convert_bytes(data, path, opts, forced)

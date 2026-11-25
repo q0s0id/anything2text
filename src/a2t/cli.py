@@ -47,18 +47,25 @@ def _write(rep, fmt: str, opts: Options, out_dir: str | None, pretty: bool, src:
 def cmd_convert(a) -> int:
     opts = _opts(a)
     rc = 0
-    files = []
+    files = []  # (path, output name)
     for p in a.files:
-        if os.path.isdir(p):
-            for root, _, names in os.walk(p):
-                files.extend(os.path.join(root, n) for n in sorted(names))
+        if os.path.isdir(p) and not a.bundle:
+            for root, dirs, names in os.walk(p):
+                dirs.sort()
+                rel = os.path.relpath(root, p)
+                if os.path.exists(os.path.join(root, "DOMDocument.xml")):  # unpacked XFL = one document
+                    files.append((root, os.path.basename(os.path.abspath(root)) if rel == "." else rel.replace(os.sep, "__")))
+                    dirs[:] = []
+                    continue
+                for n in sorted(names):
+                    files.append((os.path.join(root, n), n if rel == "." else os.path.join(rel, n).replace(os.sep, "__")))
         else:
-            files.append(p)
-    for p in files:
+            files.append((p, os.path.basename(os.path.abspath(p))))
+    for p, name in files:
         rep = convert_file(p, opts, forced=a.converter)
         if rep.errors:
             rc = 1
-        written = _write(rep, a.format, opts, a.output, a.pretty, p)
+        written = _write(rep, a.format, opts, a.output, a.pretty, name)
         for w in written:
             print(f"wrote {w}", file=sys.stderr)
     return rc
@@ -88,6 +95,7 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("files", nargs="+")
     c.add_argument("-f", "--format", choices=["json", "md", "both"], default="md")
     c.add_argument("-o", "--output", help="output directory (default: stdout)")
+    c.add_argument("--bundle", action="store_true", help="convert a directory into ONE report (children per file)")
     c.add_argument("--pretty", action="store_true", help="indent JSON")
     c.add_argument("-c", "--converter", help="force a converter id (see `a2t formats`)")
     c.add_argument("--blob-mode", choices=["base64", "hex", "summary"], default="base64",
