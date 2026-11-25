@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "anything2text"
+version = "0.1.0"
+description = "Convert files (q0idmation .q0s/.q1s, MIDI, FL Studio .flp, Adobe Animate .fla, and more) into complete, AI-readable JSON and Markdown."
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest", "mido", "olefile"]
+
+[project.scripts]
+a2t = "a2t.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

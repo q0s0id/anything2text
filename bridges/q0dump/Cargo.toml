@@ -1,0 +1,13 @@
+[package]
+name = "q0dump"
+version = "0.1.0"
+edition = "2021"
+description = "anything2text bridge: parse q0idmation .q0s/.q1s with the real q0s-format crate and print JSON"
+
+[workspace]
+
+[dependencies]
+# Point at a q0idmation checkout. Override with a [patch] or by editing this path.
+q0s-format = { path = "../../../q0-ref/q0s-format", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
