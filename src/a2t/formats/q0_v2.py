@@ -1642,4 +1642,13 @@ def parse_body(body: bytes, version: int) -> dict:  # v2.rs 7768
         out["stopped_at"] = {"section": u.section, "body_offset": u.pos}
         out["rest"] = body[u.pos:]
     out["assets_decoded"] = len(project["assets"])
+    out["project"] = _sorted_keys(project)  # serde_json Value: object keys sorted
     return out
+
+
+def _sorted_keys(v):
+    if isinstance(v, dict):
+        return {k: _sorted_keys(v[k]) for k in sorted(v)}
+    if isinstance(v, list):
+        return [_sorted_keys(x) for x in v]
+    return v
