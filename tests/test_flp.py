@@ -173,9 +173,9 @@ def test_channel_states():
     assert len(ch("channels/envelope.fst")["envelope_lfo"]) == 5
     assert ch("channels/layer-crossfade.fst")["layer_flags"] == 2
     assert ch("channels/layer-random.fst")["layer_flags"] == 1
-    pts = ch("channels/automation-points.fst")["automation"]["points"]
+    pts = ch("channels/automation-points.fst")["automation"][0]["points"]
     assert [int(p["position"]) for p in pts] == [0, 8, 8, 16, 24, 32]
-    assert ch("channels/automation-lfo.fst")["automation"]["lfo_amount"] == 64
+    assert ch("channels/automation-lfo.fst")["automation"][0]["lfo_amount"] == 64
 
 
 def test_corrupted_files_are_reported():
