@@ -136,3 +136,24 @@ def test_samples_exercise_every_packed_handle_mode():
     assert {(h >> 3) & 3 for h in seen if h & 1} == {0, 1, 2, 3}
     assert {(h >> 5) & 3 for h in seen if h & 2} >= {0, 1, 2}
     assert any(not h & 4 for h in seen) and any(h & 0x80 for h in seen)
+
+
+@pytest.mark.parametrize("path", V2, ids=lambda p: os.path.relpath(p, D))
+def test_converter_attaches_native_v2_without_bridge(path):
+    from a2t import Options, convert_file
+    from a2t.markdown import render
+
+    rep = convert_file(path, Options(use_bridge=False))
+    assert not rep.errors, rep.errors
+    n = rep.data["native"]
+    d = n["decoded_v2"]
+    info = open_container(open(path, "rb").read())
+    body = info["body"]
+    stop = d["stopped_at"]["body_offset"]
+    # the raw tail is exactly the undecoded remainder of the body, at the right offset
+    assert n["body_rest"].data == body[stop:]
+    assert n["body_rest"].offset == stop + (0 if info.get("packed") else 6)
+    assert rep.stats["native_v2_assets"] == f"{d['assets_decoded']}/{d['asset_count']}"
+    q0v = [a for a in d["project"]["assets"] if "Q0v" in a]
+    assert len(rep.children) == len(q0v)
+    assert render(rep)
