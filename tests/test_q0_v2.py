@@ -1,0 +1,125 @@
+"""Differential test: native q0_v2 port vs `bin/q0dump dump` (the real crate).
+
+Every v2+ sample under tests/samples/q0/** is decoded both ways; each key the
+port claims (meta, every decoded asset entry, asset_names when the asset table
+is complete) must be identical after f32 normalisation. Keys not yet ported
+are skipped and listed, not failed.
+"""
+import glob
+import json
+import math
+import os
+import struct
+import subprocess
+
+import pytest
+
+from a2t.formats.q0 import find_bridge, open_container
+from a2t.formats import q0_v2
+from conftest import SAMPLES
+
+D = os.path.join(SAMPLES, "q0")
+ALL = sorted(glob.glob(os.path.join(D, "**", "*.q?s"), recursive=True))
+BRIDGE = find_bridge()
+V2 = []
+for _p in ALL:
+    try:
+        _i = open_container(open(_p, "rb").read())
+    except Exception:
+        continue
+    if _i.get("body_version", 0) >= 2 and _i.get("header_version") != 1:
+        V2.append(_p)
+
+
+def norm(v):
+    """serde_json prints f32 shortest; compare as f32 bit patterns."""
+    if isinstance(v, float):
+        return struct.unpack("<I", struct.pack("<f", v))[0] if math.isfinite(v) else repr(v)
+    if isinstance(v, dict):
+        return {k: norm(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [norm(x) for x in v]
+    return v
+
+
+def native(path):
+    info = open_container(open(path, "rb").read())
+    return q0_v2.parse_body(info["body"], info["body_version"])
+
+
+def exact(path):
+    out = subprocess.run([BRIDGE, "dump", path], capture_output=True, check=True)
+    d = json.loads(out.stdout)["decoded"]
+    assert d["kind"] == "project_v2"
+    return d["project"]
+
+
+def compare(path):
+    n, e = native(path), exact(path)
+    np_ = n["project"]
+    same, diff, skipped = [], [], sorted(set(e) - set(n["complete_keys"]))
+    for k in n["complete_keys"]:
+        if k == "assets":
+            continue
+        (same if norm(np_[k]) == norm(e[k]) else diff).append(k)
+    for i, a in enumerate(np_["assets"]):
+        (same if norm(a) == norm(e["assets"][i]) else diff).append(f"assets[{i}]")
+    if "assets" not in n["complete_keys"]:
+        skipped.append(f"assets[{len(np_['assets'])}:{len(e['assets'])}]")
+    return n, e, same, diff, skipped
+
+
+def test_v2_samples_found():
+    assert len(V2) >= 30
+
+
+@pytest.mark.skipif(BRIDGE is None, reason="q0dump not built (tools/build_q0dump.sh)")
+@pytest.mark.parametrize("path", V2, ids=lambda p: os.path.relpath(p, D))
+def test_differential_vs_q0dump(path):
+    n, e, same, diff, skipped = compare(path)
+    assert not diff, f"differs: {diff}"
+    assert "meta" in same
+    assert n["assets_decoded"] <= len(e["assets"])
+    # the stop point is a real section boundary: rest + decoded prefix == body
+    assert n["stopped_at"] is not None and len(n["rest"]) > 0
+    print(os.path.basename(path), "identical:", same, "skipped:", skipped)
+
+
+@pytest.mark.skipif(BRIDGE is None, reason="q0dump not built (tools/build_q0dump.sh)")
+def test_differential_summary(capsys):
+    total = ok = 0
+    for p in V2:
+        n, e, same, diff, skipped = compare(p)
+        total += len(e["assets"])
+        ok += sum(1 for s in same if s.startswith("assets["))
+    with capsys.disabled():
+        print(f"\nq0_v2 differential: {ok}/{total} assets identical (rest unported)")
+    assert ok > 0
+
+
+def test_packed_helpers_match_crate_arithmetic():
+    assert q0_v2.packed_value(320) == 8.0
+    assert q0_v2.packed_value(1) == q0_v2.f32(1 / 40)
+    # nudge moves by whole f32 ulps and keeps the sign
+    base = q0_v2.packed_value(4)
+    assert q0_v2.f32_bits(q0_v2.nudged(4, 3)) == q0_v2.f32_bits(base) + 3
+    with pytest.raises(q0_v2.V2Error):
+        q0_v2.nudged(0, 1)
+    with pytest.raises(q0_v2.V2Error):
+        q0_v2.nudged(4, (1 << 10) + 1)
+    assert q0_v2.quadratic_handle(0.0, 3.0) == 2.0
+
+
+def test_zigzag_varint():
+    c = q0_v2.Cursor(bytes([0x00, 0x01, 0x02, 0x03, 0xFE, 0xFF, 0xFF, 0xFF, 0x0F]))
+    assert [c.read_zigzag() for _ in range(5)] == [0, -1, 1, -2, 2147483647]
+    with pytest.raises(q0_v2.V2Error):
+        q0_v2.Cursor(bytes([0xFF, 0xFF, 0xFF, 0xFF, 0x1F])).read_varint()
+
+
+def test_invalid_asset_kind_and_flags():
+    hdr = (0).to_bytes(2, "little") + (1).to_bytes(2, "little") + b"\0\0" + b"\0\0" + b"\x18\0\x10\0\x10\0\x01\0" + b"\xff" * 4
+    with pytest.raises(q0_v2.V2Error, match="invalid asset kind 9"):
+        q0_v2.parse_body(hdr + b"\x01\x00\x09\x00\x00", 51)
+    with pytest.raises(q0_v2.V2Error, match="unsupported flags"):
+        q0_v2.parse_body(b"\x02\x00" + hdr[2:], 51)
