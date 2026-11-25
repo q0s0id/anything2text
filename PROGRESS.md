@@ -1,6 +1,6 @@
 # anything2text — progress log
 
-Last updated: 2026-11-25 21:40 MSK (session 1). Test suite: `python3 -m pytest -q tests/` → **165 passed**.
+Last updated: 2026-11-25 21:40 MSK (session 1). Test suite: `python3 -m pytest -q tests/` → **179 passed**.
 
 ## Done
 
@@ -25,6 +25,7 @@ Last updated: 2026-11-25 21:40 MSK (session 1). Test suite: `python3 -m pytest -
 | .swf | complete tag walk (FWS/CWS/ZWS); shapes → SVG, morph shapes, fonts (code tables, layout, kerning), static text recovered as characters, edit text (HTML, layout), lossless bitmaps decoded, JPEG/PNG/binary data/MP3 handed to child converters, sounds, video streams, buttons, PlaceObject1–4 with filters/blend/clip actions, AVM1 disassembly, AVM2 ABC (classes, traits, signatures, full bytecode listing), frame-by-frame display list | 9 tests on 10 real Ruffle/Shumway movies; 398-file Ruffle corpus: 0 crashes, 0 tags left raw |
 | mp3 / ogg / flac | MP3: ID3v2.2–2.4 (all frames, cover art as child), ID3v1, APE presence, Xing/Info/LAME/VBRI, frame scan with junk kept, exact + gapless duration; Ogg: pages with CRC, Vorbis/Opus/FLAC/Speex headers + comments, duration; FLAC: all metadata blocks | 6 tests, durations equal ffprobe; MP3 inside q0v and SWF routed here |
 | archives & media | ZIP (recursive children), gzip/bz2/xz, tar (pax/GNU), generic OLE2, PNG (all modes, pixel-exact vs Pillow), GIF (LZW), JPEG (segments, Exif), RIFF/WAV (format, peak/RMS, envelope), AVI/WEBP basics | 10 tests (`test_containers.py`) on Pillow/stdlib-generated samples |
+| structured text | JSON (dup keys, schema of key paths), JSONL/NDJSON (per-line records, bad lines kept), generic XML (tree with comments/PIs/tails, namespaces, element paths; XFL left to FLA), CSV/TSV (dialect + header sniffing, all rows, per-column type/stats; extension required), INI/CFG (order/case kept, duplicates reported), TOML (tomllib, datetimes tagged), YAML (PyYAML if installed, else key outline); full text always in `data.text`, errors with line/column/offset | 14 tests (`test_structured.py`) incl. BOM/UTF-16/Latin-1 and malformed inputs |
 
 ## Where the q0/q1/qv formats came from
 
@@ -58,5 +59,5 @@ Last updated: 2026-11-25 21:40 MSK (session 1). Test suite: `python3 -m pytest -
 3. SWF polish: font glyph SVGs, AVM1 decompile-to-pseudocode, cross-check against FLA scenes/labels.
 4. Native Python port of q1s v2 body decoding, differential-tested against q0dump on every gen/ sample.
 5. FLA binary: decode CPicFrame tails (durations, labels, tweens) using fla-decoder docs; Media sound → WAV info.
-6. JSON/XML/CSV/INI/YAML structured text converters; SQLite; ELF/PE headers.
+6. (done: JSON/JSONL/XML/CSV/TSV/INI/TOML/YAML structured text) — next: SQLite; ELF/PE headers.
 7. CLI polish: `--summary-only`, `--max-md-bytes`, HTML output, progress for directories.
