@@ -1524,14 +1524,26 @@ def read_scene3d(c: Cursor) -> dict:  # wire.rs 885 (+ Scene3dData::sanitize sce
     return {"setups": setups, "poses": poses}
 
 
+RIG_PROPERTY_REFS = ("ControlX", "ControlY", "ControlValue", "NodeRotation", "ConstraintWeight", "NodeTx", "NodeTy",
+                     "NodeScaleX", "NodeScaleY", "BindingA11", "BindingA12", "BindingA21", "BindingA22", "BindingTx",
+                     "BindingTy")
+
+
+def read_rig_property_ref(c: Cursor) -> dict:  # v2.rs 8804
+    kind, i = c.read_u8(), c.read_u16()
+    if kind >= len(RIG_PROPERTY_REFS):
+        raise V2Error("invalid rig property reference")
+    return {RIG_PROPERTY_REFS[kind]: i}
+
+
 def read_rig_asset(c: Cursor, asset_id: int, version: int, start: int) -> dict:  # v2.rs 8483 (partial)
-    """Header + nodes + controls + constraints ported; any other rig section still raises Unported at the asset start."""
+    """Header, nodes, controls, constraints, channels, drivers ported; any other rig section still raises Unported at the asset start."""
     owner = c.read_u16()
     counts = [c.read_u16() for _ in range(6)]  # nodes, controls, constraints, channels, drivers, poses
     counts.append(c.read_u16() if version >= 17 else 0)  # Q1S_VERSION_RIG_DEFORMERS
     counts += [c.read_u16() for _ in range(3)] if version >= 18 else [0, 0, 0]  # RIG_POSE_VARIANTS
-    if any(counts[3:]):
-        raise Unported("asset:Rig sections after constraints (read_rig_asset v2.rs 8616-8803)", start)
+    if any(counts[5:]):
+        raise Unported("asset:Rig sections after drivers (read_rig_asset v2.rs 8643-8803)", start)
     nodes = []
     for _ in range(counts[0]):
         nid, name = c.read_u16(), c.read_string_u16()
@@ -1593,9 +1605,22 @@ def read_rig_asset(c: Cursor, asset_id: int, version: int, start: int) -> dict: 
                     raise V2Error("invalid optional u16 flag")
                 body[name] = c.read_u16() if f else None
         constraints.append({variant: body})
+    channels = []
+    for _ in range(counts[3]):  # v2.rs 8616
+        prop = read_rig_property_ref(c)
+        keys = []
+        for _ in range(c.read_u16()):
+            fr, val = c.read_u16(), _f(c)
+            keys.append({"frame": fr, "value": val, "easing": read_easing(c)})
+        channels.append({"property": prop, "keys": keys})
+    drivers = []
+    for _ in range(counts[4]):  # v2.rs 8631
+        d = {"driver_id": c.read_u16(), "source_control": c.read_u16(), "source_min": _f(c), "source_max": _f(c)}
+        d["target"] = read_rig_property_ref(c)
+        d["target_min"], d["target_max"] = _f(c), _f(c)
+        drivers.append(d)
     return {"asset_id": asset_id, "owner_q0rg_id": owner, "nodes": nodes, "controls": controls,
-            "constraints": constraints,
-            "channels": [], "drivers": [], "poses": [], "deformers": [], "pose_drivers": [], "mirror_pairs": [],
+            "constraints": constraints, "channels": channels, "drivers": drivers, "poses": [], "deformers": [], "pose_drivers": [], "mirror_pairs": [],
             "variants": []}
 
 

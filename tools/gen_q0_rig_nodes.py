@@ -29,7 +29,11 @@ P["assets"].append({"Rig": {"asset_id": 60, "owner_q0rg_id": 1, "nodes": [
                     {"PositionLimit": {"constraint_id": 4, "node_id": 2, "min_x": -5.0, "max_x": 5.0, "min_y": -2.5, "max_y": 2.5}},
                     {"Aim": {"constraint_id": 5, "node_id": 2, "target_control": 1, "angle_offset": 0.5, "weight": 0.5}},
                     {"Transform": {"constraint_id": 6, "node_id": 2, "target_node": 1, "position_weight": 0.25, "rotation_weight": 0.75}},
-                    {"Distance": {"constraint_id": 7, "node_id": 2, "target_control": 1, "min_distance": 1.0, "max_distance": 9.5, "weight": 1.0}}], "channels": [], "drivers": [], "poses": [], "deformers": [], "pose_drivers": [],
+                    {"Distance": {"constraint_id": 7, "node_id": 2, "target_control": 1, "min_distance": 1.0, "max_distance": 9.5, "weight": 1.0}}], "channels": [{"property": {"NodeRotation": 2}, "keys": [{"frame": 0, "value": 0.0, "easing": "Linear"},
+                                                          {"frame": 4, "value": 1.25, "easing": {"Preset": {"family": "Back", "mode": "InOut"}}}]},
+                 {"property": {"ControlX": 1}, "keys": [{"frame": 2, "value": -3.5, "easing": "Hold"}]}],
+    "drivers": [{"driver_id": 1, "source_control": 2, "source_min": 0.0, "source_max": 2.5, "target": {"NodeTy": 3},
+                 "target_min": -1.0, "target_max": 1.0}], "poses": [], "deformers": [], "pose_drivers": [],
     "mirror_pairs": [], "variants": []}})
 json.dump(src, open(G + "rig_nodes.source.json", "w"))
 for out in ["rig_nodes.q1s", "rig_nodes.q0s"]:
