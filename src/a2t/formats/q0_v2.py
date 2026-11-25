@@ -1525,13 +1525,13 @@ def read_scene3d(c: Cursor) -> dict:  # wire.rs 885 (+ Scene3dData::sanitize sce
 
 
 def read_rig_asset(c: Cursor, asset_id: int, version: int, start: int) -> dict:  # v2.rs 8483 (partial)
-    """Header + nodes ported; any other rig section still raises Unported at the asset start."""
+    """Header + nodes + controls ported; any other rig section still raises Unported at the asset start."""
     owner = c.read_u16()
     counts = [c.read_u16() for _ in range(6)]  # nodes, controls, constraints, channels, drivers, poses
     counts.append(c.read_u16() if version >= 17 else 0)  # Q1S_VERSION_RIG_DEFORMERS
     counts += [c.read_u16() for _ in range(3)] if version >= 18 else [0, 0, 0]  # RIG_POSE_VARIANTS
-    if any(counts[1:]):
-        raise Unported("asset:Rig sections after nodes (read_rig_asset v2.rs 8527-8803)", start)
+    if any(counts[2:]):
+        raise Unported("asset:Rig sections after controls (read_rig_asset v2.rs 8559-8803)", start)
     nodes = []
     for _ in range(counts[0]):
         nid, name = c.read_u16(), c.read_string_u16()
@@ -1548,7 +1548,21 @@ def read_rig_asset(c: Cursor, asset_id: int, version: int, start: int) -> dict: 
         binding = {"instance_id": c.read_u32(), "bind_offset": read_affine(c)} if b else None
         nodes.append({"node_id": nid, "name": name, "parent": parent, "rest": rest, "length": length,
                       "binding": binding})
-    return {"asset_id": asset_id, "owner_q0rg_id": owner, "nodes": nodes, "controls": [], "constraints": [],
+    controls = []
+    for _ in range(counts[1]):  # v2.rs 8527
+        cid, name = c.read_u16(), c.read_string_u16()
+        k = c.read_u8()
+        if k > 3:
+            raise V2Error("invalid rig control kind")
+        f = c.read_u8()
+        if f > 1:
+            raise V2Error("invalid optional u16 flag")
+        target = c.read_u16() if f else None
+        rx, ry, rv, mn, mx = (_f(c) for _ in range(5))
+        controls.append({"control_id": cid, "name": name, "kind": ("Position2D", "Rotation", "Slider", "Toggle")[k],
+                         "target_node": target, "rest_x": rx, "rest_y": ry, "rest_value": rv, "min_value": mn,
+                         "max_value": mx, "public_in_simple": c.read_bool("rig control public")})
+    return {"asset_id": asset_id, "owner_q0rg_id": owner, "nodes": nodes, "controls": controls, "constraints": [],
             "channels": [], "drivers": [], "poses": [], "deformers": [], "pose_drivers": [], "mirror_pairs": [],
             "variants": []}
 
