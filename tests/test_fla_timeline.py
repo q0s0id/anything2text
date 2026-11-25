@@ -47,6 +47,20 @@ def test_mx_schema22_frame_script_matches_swf_twin():
     assert page["consumed_bytes"] == page["size"]
 
 
+def test_cs4_schema29_frame_script_and_layer_name():
+    # CS4 frame schema 29: one extra u32 before the UTF-16 script; before the fix the
+    # tail ended mid-script (no script, empty layer name) yet counted as aligned.
+    r = convert_file(os.path.join(S, "avm1__movieclip_invalid_get_bounds_1__7LSP8L7.fla"))
+    tls = [l for s in r.data["streams"] for l in s.get("timeline") or []]
+    assert tls and all(l["name"] == "Layer 1" and l["alignment"] == "ok" for l in tls)
+    ks = [k for l in tls for k in l["keyframes"]]
+    assert all(k["schema"] == 29 for k in ks)
+    scripts = [k["script"] for k in ks if k.get("script")]
+    assert scripts == ['// SWF Version 7\r\n\r\nvar mc = createEmptyMovieClip("clip", getNextHighestDepth());\r\n'
+                       'loadMovie("SP8L7.swf", mc);\r\n']
+    assert all(s.get("consumed_bytes") == s["size"] for s in r.data["streams"] if s["kind"] in ("page", "symbol"))
+
+
 def test_sound_format_byte():
     assert sound_format(0x0a) == {"format_byte": 10, "codec_bits": 0, "sample_rate": 22050, "bits_per_sample": 16, "channels": 1}
     assert sound_format(0x0f)["channels"] == 2 and sound_format(0x0e)["sample_rate"] == 44100

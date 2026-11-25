@@ -18,6 +18,11 @@ meaning where the meaning is established, and marks everything else as raw:
   tag, frame_294 reads 1 consistently, and the hscroll script equals its SWF twin's
   single DoAction. Accepted as aligned when type_id == 1 and format_type in (1, 2)
   (format 2 seen only on button-symbol frames, carries no script).
+* CPicFrame schema 29 (CS4): one extra u32 sits between tl_count and the UTF-16
+  script (`tl_29_u32`, 0 in the corpus). Before this fix all 21 corpus CS4 frames were
+  counted aligned while ending mid-script (empty script, empty layer name); now each
+  ends exactly at the next null tag and carries its script. Schemas 25-28 unseen ->
+  suspect.
 * Remaining suspect frames (schema 0) come from a mis-aligned CPicShape body
   upstream of the frame (shape_schema 12 / truncated CS4 schema-5 objects), not from
   the frame tail; only span/script are reported when plausible.
@@ -43,6 +48,8 @@ def frame_aligned(fr: dict) -> bool:
     if not isinstance(tl, dict) or "_frame_tail_truncated" in fr or "_frame_post_truncated" in fr:
         return False
     fs = fr.get("frame_schema", 0)
+    if 25 <= fs <= 28:
+        return False  # unseen in the corpus; CS4 (29) adds a u32 before the script, 23/24 do not
     if fs >= 23:
         return tl.get("type_id") in (4, 5) and tl.get("format_type") in (0, 1, 2)
     # Flash MX (22): ANSI CStrings frame_250 / script (format 1) / frame_298;
