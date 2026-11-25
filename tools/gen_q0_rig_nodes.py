@@ -34,7 +34,9 @@ P["assets"].append({"Rig": {"asset_id": 60, "owner_q0rg_id": 1, "nodes": [
                  {"property": {"ControlX": 1}, "keys": [{"frame": 2, "value": -3.5, "easing": "Hold"}]}],
     "drivers": [{"driver_id": 1, "source_control": 2, "source_min": 0.0, "source_max": 2.5, "target": {"NodeTy": 3},
                  "target_min": -1.0, "target_max": 1.0}], "poses": [{"pose_id": 1, "name": "wave", "values": [{"property": {"NodeRotation": 2}, "value": 0.5}, {"property": {"ControlValue": 2}, "value": 1.75}]},
-              {"pose_id": 2, "name": "rest", "values": []}], "deformers": [], "pose_drivers": [],
+              {"pose_id": 2, "name": "rest", "values": []}], "deformers": [{"Skin": {"deformer_id": 1, "instance_id": 101, "asset_id": 50, "bind_transform": aff,
+                           "bones": [{"node_id": 2, "inverse_rest_world": aff}, {"node_id": 3, "inverse_rest_world": aff}],
+                           "anchors": [{"path_index": 0, "anchor_index": 0, "weights": [{"node_id": 2, "weight": 0.25}, {"node_id": 3, "weight": 0.75}]}]}}], "pose_drivers": [],
     "mirror_pairs": [], "variants": []}})
 json.dump(src, open(G + "rig_nodes.source.json", "w"))
 for out in ["rig_nodes.q1s", "rig_nodes.q0s"]:

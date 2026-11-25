@@ -1537,13 +1537,13 @@ def read_rig_property_ref(c: Cursor) -> dict:  # v2.rs 8804
 
 
 def read_rig_asset(c: Cursor, asset_id: int, version: int, start: int) -> dict:  # v2.rs 8483 (partial)
-    """Header, nodes, controls, constraints, channels, drivers, poses ported; any other rig section still raises Unported at the asset start."""
+    """Header, nodes, controls, constraints, channels, drivers, poses, deformers ported; any other rig section still raises Unported at the asset start."""
     owner = c.read_u16()
     counts = [c.read_u16() for _ in range(6)]  # nodes, controls, constraints, channels, drivers, poses
     counts.append(c.read_u16() if version >= 17 else 0)  # Q1S_VERSION_RIG_DEFORMERS
     counts += [c.read_u16() for _ in range(3)] if version >= 18 else [0, 0, 0]  # RIG_POSE_VARIANTS
-    if any(counts[6:]):
-        raise Unported("asset:Rig sections after poses (read_rig_asset v2.rs 8661-8803)", start)
+    if any(counts[7:]):
+        raise Unported("asset:Rig sections after deformers (read_rig_asset v2.rs 8731-8803)", start)
     nodes = []
     for _ in range(counts[0]):
         nid, name = c.read_u16(), c.read_string_u16()
@@ -1627,8 +1627,36 @@ def read_rig_asset(c: Cursor, asset_id: int, version: int, start: int) -> dict: 
             prop = read_rig_property_ref(c)
             values.append({"property": prop, "value": _f(c)})
         poses.append({"pose_id": pid, "name": name, "values": values})
+    deformers = []
+    for _ in range(counts[6]):  # v2.rs 8661
+        kind, did, iid, aid = c.read_u8(), c.read_u16(), c.read_u32(), c.read_u16()
+        d = {"deformer_id": did, "instance_id": iid, "asset_id": aid, "bind_transform": read_affine(c)}
+        if kind == 0:
+            d["bones"] = [{"node_id": c.read_u16(), "inverse_rest_world": read_affine(c)} for _ in range(c.read_u16())]
+            anchors = []
+            for _ in range(c.read_u16()):
+                pi, ai = c.read_u16(), c.read_u16()
+                ws = []
+                for _ in range(c.read_u8()):
+                    nid = c.read_u16()
+                    ws.append({"node_id": nid, "weight": _f(c)})
+                anchors.append({"path_index": pi, "anchor_index": ai, "weights": ws})
+            d["anchors"] = anchors
+            deformers.append({"Skin": d})
+        elif kind == 1:
+            d["axis_start"] = vec2(c.read_f32(), c.read_f32())
+            d["axis_end"] = vec2(c.read_f32(), c.read_f32())
+            d["start_control"], d["middle_control"], d["end_control"] = c.read_u16(), c.read_u16(), c.read_u16()
+            deformers.append({"Bend": d})
+        elif kind == 2:
+            d["rest_min"] = vec2(c.read_f32(), c.read_f32())
+            d["rest_max"] = vec2(c.read_f32(), c.read_f32())
+            d["controls"] = [c.read_u16() for _ in range(4)]
+            deformers.append({"Cage": d})
+        else:
+            raise V2Error("invalid rig deformer kind")
     return {"asset_id": asset_id, "owner_q0rg_id": owner, "nodes": nodes, "controls": controls,
-            "constraints": constraints, "channels": channels, "drivers": drivers, "poses": poses, "deformers": [], "pose_drivers": [], "mirror_pairs": [],
+            "constraints": constraints, "channels": channels, "drivers": drivers, "poses": poses, "deformers": deformers, "pose_drivers": [], "mirror_pairs": [],
             "variants": []}
 
 
