@@ -5,7 +5,8 @@ file `src/v2.rs` (line numbers below refer to that file):
 
 * ``parse_body``        7768-8285  (ported: header + asset table; stops at q0rgs)
 * ``parse_asset``       8286-8482  (ported: Bitmap, Vector unpacked/packed, Q0v,
-                                    Q0v reference; NOT yet: Rig, Model, Raster)
+                                    Q0v reference, Raster; NOT yet: Rig, Model)
+* ``pixels::read_raster`` pixels.rs 826-863 (ported, + from_packed validity check)
 * ``read_packed_path``  6671-6775  (ported) + ``packed_value``/``nudged``/
   ``quadratic_handle`` 6471-6538 (ported), ``read_optional_vec2`` 8883 (ported)
 * ``Cursor::read_varint/read_zigzag``  io.rs 63-83 (ported)
@@ -31,6 +32,7 @@ import base64
 import copy
 import math
 import struct
+import zlib
 
 BODY_FLAG_PACKED_PATHS = 1
 Q1S_VERSION_ASSET_NAMES = 5
@@ -161,6 +163,9 @@ class Cursor:
 
     def read_u32(self) -> int:
         return int.from_bytes(self.read_exact(4), "little")
+
+    def read_i16(self) -> int:
+        return int.from_bytes(self.read_exact(2), "little", signed=True)
 
     def read_f32(self) -> float:
         return _F32.unpack(self.read_exact(4))[0]
@@ -298,6 +303,55 @@ def read_packed_path(c: Cursor, state: dict) -> dict:  # v2.rs 6671
     return {"anchors": anchors, "closed": closed == 1}
 
 
+# ---------------------------------------------------------------- raster (pixels.rs)
+
+TILE = 64
+TILE_BYTES = TILE * TILE * 4
+MAX_TILES_PER_DRAWING = 8192
+MAX_TILES_PER_FILE = 131_072
+TILE_DATA, TILE_REPEAT = 0, 1
+
+
+def check_raster_tile(packed: bytes) -> None:
+    """`RasterTile::from_packed` (pixels.rs 207) validity: raw deflate to exactly one tile."""
+    d = zlib.decompressobj(-15)
+    try:
+        out = d.decompress(packed, TILE_BYTES + 1)
+    except zlib.error as e:
+        raise V2Error("raster tile is damaged") from e
+    if not d.eof or len(out) != TILE_BYTES or d.unused_data or d.unconsumed_tail:
+        raise V2Error("raster tile is damaged")
+
+
+def read_raster(c: Cursor, asset_id: int, seen: list) -> dict:  # pixels.rs 826
+    """Serde shape (pixels.rs `json::Shape`): {asset_id, tiles: [[x, y, b64(packed)]...]} in
+    BTreeMap (x, y) order; `packed()` returns the bytes as read from the file."""
+    count = c.read_u32()
+    if count > MAX_TILES_PER_DRAWING:
+        raise V2Error("raster drawing holds too many tiles")
+    tiles: dict = {}
+    for _ in range(count):
+        tx, ty = c.read_i16(), c.read_i16()
+        tag = c.read_u8()
+        if tag == TILE_DATA:
+            if len(seen) >= MAX_TILES_PER_FILE:
+                raise V2Error("file holds too many raster tiles")
+            packed = c.read_exact(c.read_u32())
+            check_raster_tile(packed)
+            seen.append(packed)
+        elif tag == TILE_REPEAT:
+            index = c.read_u32()
+            if index >= len(seen):
+                raise V2Error("raster tile repeats one not yet read")
+            packed = seen[index]
+        else:
+            raise V2Error("invalid raster tile tag")
+        if (tx, ty) in tiles:
+            raise V2Error("raster drawing repeats a tile position")
+        tiles[(tx, ty)] = packed
+    return {"asset_id": asset_id, "tiles": [[x, y, b64(tiles[(x, y)])] for x, y in sorted(tiles)]}
+
+
 # ---------------------------------------------------------------- assets
 
 def _read_stroke(c: Cursor):
@@ -392,21 +446,21 @@ def parse_asset(c: Cursor, version: int, packed: bool, earlier: list, media: dic
         asset = {"Q0v": {"asset_id": asset_id, "bytes": b64(data)}}
     elif kind == ASSET_KIND_Q0V_REFERENCE and version >= Q1S_VERSION_SHARED_MEDIA:
         original = c.read_u16()
-        if original not in media:
+        if original not in media["by_id"]:
             raise V2Error("shared media reference must name an earlier media asset")
-        asset = {"Q0v": {"asset_id": asset_id, "bytes": media[original]}}
+        asset = {"Q0v": {"asset_id": asset_id, "bytes": media["by_id"][original]}}
     elif kind == ASSET_KIND_RIG and version >= Q1S_VERSION_RIGGING:
         raise Unported("asset:Rig (read_rig_asset v2.rs 8483-8803)", start)
     elif kind == ASSET_KIND_MODEL and version >= Q1S_VERSION_THREE_D:
         raise Unported("asset:Model (three::wire::read_model)", start)
     elif kind == ASSET_KIND_RASTER and version >= Q1S_VERSION_RASTER:
-        raise Unported("asset:Raster (pixels::read_raster)", start)
+        asset = {"Raster": read_raster(c, asset_id, media["tiles"])}
     else:
         raise V2Error(f"invalid asset kind {kind}")
     if "Q0v" in asset:
-        if asset_id in media:
+        if asset_id in media["by_id"]:
             raise V2Error("duplicate media asset id")
-        media[asset_id] = asset["Q0v"]["bytes"]
+        media["by_id"][asset_id] = asset["Q0v"]["bytes"]
     return asset, asset_name
 
 
@@ -437,7 +491,7 @@ def parse_body(body: bytes, version: int) -> dict:  # v2.rs 7768
     out = {"project": project, "complete_keys": complete, "asset_count": asset_count, "q0rg_count": q0rg_count,
            "packed_paths": packed, "header_end": c.offset, "stopped_at": None}
     names: dict = {}
-    media: dict = {}
+    media: dict = {"by_id": {}, "tiles": []}  # MediaPayloads: shared q0v bytes + raster tiles
     try:
         for _ in range(asset_count):
             asset, an = parse_asset(c, version, packed, project["assets"], media)
