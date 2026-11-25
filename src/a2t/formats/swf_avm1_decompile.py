@@ -342,8 +342,31 @@ def _block(cx: Ctx, i: int, j: int, st: list, ind: int, regs: dict, out: list, l
                 _emit(out, a, ind, f"gotoAnd{'Play' if nxt == 6 else 'Stop'}({arg});")
                 i += 1
             else:
-                cx.mark(f"{a['name']} without Play/Stop @{a['offset']}")
-                _emit(out, a, ind, f"/* unhandled: {a['name']} {arg} (no Play/Stop follows) */")
+                # a goto that is neither followed by Play nor Stop keeps the current play state:
+                # nothing is lost, so it is rendered (not "unhandled") as a bare jump
+                _emit(out, a, ind, f"{'gotoFrame' if op == 0x81 else 'gotoLabel'}({arg});  /* play state unchanged */")
+        elif op in (0x8A, 0x8D):
+            if op == 0x8A:
+                arg = str(a["frame"] + 1)
+            else:
+                arg = _pop(st, cx).t
+            n = a.get("skip_count", 0)
+            e = min(i + 1 + n, j)
+            body: list = []
+            _block(cx, i + 1, e, list(st), ind + 1, regs, body, loops)
+            # SWF 4 `ifFrameLoaded`: the next `skip_count` actions run only if the frame is loaded
+            _emit(out, a, ind, f"ifFrameLoaded({arg}) {{  /* {a['name']}: skips {n} action(s) otherwise */")
+            out.extend(body)
+            _emit(out, None, ind, "}")
+            i = e
+            continue
+        elif op in (0x46, 0x55):
+            r = _forin(cx, i, j, st, ind, regs, out, loops)
+            if r is not None:
+                i = r
+                continue
+            cx.mark(f"{a['name']} @{a['offset']}")
+            _emit(out, a, ind, f"/* unhandled: {a['name']} (not a recognised for..in loop) */")
         elif op == 0x9F:
             f = _pop(st, cx)
             bias = a.get("scene_bias")
@@ -410,6 +433,51 @@ def _args(st, cx):
         cx.mark("argument count not constant")
         return []
     return [_pop(st, cx) for _ in range(int(n.lit))]
+
+
+_FORIN_FIRST = re.compile(r"^(var )?(.+) = (\S+);$")
+
+
+def _forin(cx, i, j, st, ind, regs, out, loops):
+    """for..in: [push obj] Enumerate2 | [push "name"] Enumerate, then the compiler's fixed loop shape
+
+        L: StoreRegister r ; Push null ; Equals2 (Equals) ; If -> X ; <assign var = r> body ; Jump L ; X:
+
+    Returns the index after the loop, or None when the shape does not match."""
+    acts = cx.acts
+    h = i + 1
+    if h + 3 >= j or not st:
+        return None
+    s_, p_, q_, r_ = acts[h:h + 4]
+    if (s_["op"] != "0x87" or p_["op"] != "0x96" or [list(v)[0] for v in p_.get("values", [])] != ["null"]
+            or q_["op"] not in ("0x49", "0x0E") or r_["op"] != "0x9D" or r_.get("target", 0) <= r_["offset"]):
+        return None
+    exit_off = r_["target"]
+    try:
+        k = cx.idx(exit_off) - 1
+    except Exception:
+        return None
+    if not (h + 3 < k < j) or acts[k]["op"] != "0x99" or acts[k].get("target") != s_["offset"] \
+            or acts[k]["offset"] + 5 != exit_off:
+        return None
+    o = st.pop()
+    if acts[i]["op"] == "0x46":   # Enumerate takes the *name* of a variable
+        o = E(o.lit) if isinstance(o.lit, str) and _PATH.match(o.lit) else E(f"eval({o.t})")
+    reg = regs.get(s_["register"], f"_r{s_['register']}")
+    body: list = []
+    bst = list(st)
+    _block(cx, h + 4, k, bst, ind + 1, regs, body, loops + [(s_["offset"], exit_off, "forin", h)])
+    var, vname = "", reg
+    if body:
+        m = _FORIN_FIRST.match(body[0][2])
+        if m and m.group(3) == reg:
+            var, vname = m.group(1) or "", m.group(2)
+            body = body[1:]
+    _emit(out, acts[i], ind, f"for ({var}{vname} in {o.t}) {{")
+    out.extend(body)
+    _emit(out, None, ind, "}")
+    st[:] = bst
+    return k + 1
 
 
 def _while(cx, i, k, j, st, ind, regs, out, loops) -> bool:

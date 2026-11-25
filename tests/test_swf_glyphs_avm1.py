@@ -204,7 +204,7 @@ def test_avm1_function2_registers_and_try():
 def test_avm1_unhandled_is_marked_not_guessed():
     r = pc(act(0x8D, b"\x02") + act(0x2D) + jmp(0x99, 0 + 3) + push(1) + act(0x26))
     assert not r["unhandled"] == []
-    assert "/* unhandled: WaitForFrame2" in r["pseudocode"] or "WaitForFrame2" in " ".join(r["unhandled"])
+    assert "stack underflow" in " ".join(r["unhandled"])      # WaitForFrame2 without a frame operand
     assert "goto L" in r["pseudocode"] and "unstructured Jump" in r["pseudocode"]
     # stack underflow flagged
     assert "stack underflow" in " ".join(pc(act(0x26))["unhandled"])
@@ -228,3 +228,40 @@ def test_avm1_ternary_expression():
     code = push("r") + push("v") + act(0x1C) + act(0x12) + jmp(0x9D, len(a_) + 5) + a_ + jmp(0x99, len(b_)) + b_ + act(0x1D)
     r = pc(code)
     assert r["pseudocode"] == "r = v ? 1 : 2;" and r["unhandled"] == []
+
+
+# ------------------------------------------------------------------ for..in / ifFrameLoaded / bare goto
+def _forin_code(enum_op, first, assign_op, var):
+    sr = bytes([0x87, 1, 0, 0])                              # StoreRegister r0
+    head = sr + b"\x96\x01\x00\x02" + act(0x49) + b""        # Push null ; Equals2
+    body = push(var) + b"\x96\x02\x00\x04\x00" + act(assign_op)   # Push var, r0 ; SetVariable / DefineLocal
+    body += push(var) + act(0x1C) + act(0x26)                 # trace(var)
+    iff = jmp(0x9D, len(body) + 5)
+    back = jmp(0x99, -(len(head) + len(iff) + len(body) + 5))
+    return first + act(enum_op) + head + iff + body + back
+
+
+def test_avm1_for_in_enumerate2_and_enumerate():
+    r = pc(_forin_code(0x55, push("o") + act(0x1C), 0x1D, "k"))
+    assert r["pseudocode"] == "for (k in o) {\n    trace(k);\n}" and r["unhandled"] == []
+    r = pc(_forin_code(0x55, push("o") + act(0x1C), 0x3C, "k"))      # DefineLocal -> var
+    assert r["pseudocode"] == "for (var k in o) {\n    trace(k);\n}" and r["complete"]
+    r = pc(_forin_code(0x46, push("a.b"), 0x1D, "k"))                # Enumerate takes the variable NAME
+    assert r["pseudocode"] == "for (k in a.b) {\n    trace(k);\n}" and r["complete"]
+    r = pc(push("o") + act(0x1C) + act(0x55) + act(0x26))            # no loop shape -> marked, not guessed
+    assert r["unhandled"] and "Enumerate2" in r["unhandled"][0]
+
+
+def test_avm1_wait_for_frame_and_bare_goto():
+    code = b"\x8a\x03\x00" + struct.pack("<HB", 4, 2) + push(1) + act(0x26) + act(0x07)
+    r = pc(code)
+    assert r["pseudocode"].startswith("ifFrameLoaded(5) {") and "trace(1);" in r["pseudocode"] and r["pseudocode"].endswith("}\nstop();")
+    code = push("f") + act(0x1C) + b"\x8d\x01\x00\x02" + push(7) + act(0x26)
+    r = pc(code)
+    assert r["pseudocode"].startswith("ifFrameLoaded(f) {") and "trace(7);" in r["pseudocode"] and r["complete"]
+    r = pc(b"\x81\x02\x00" + struct.pack("<H", 2) + push(1) + act(0x26))     # GotoFrame without Play/Stop
+    assert r["pseudocode"].startswith("gotoFrame(3);") and r["complete"]
+    r = pc(b"\x8c" + struct.pack("<H", 4) + b"end\0" + push(1) + act(0x26))
+    assert r["pseudocode"].startswith('gotoLabel("end");') and r["complete"]
+    r = pc(b"\x81\x02\x00" + struct.pack("<H", 2) + act(0x06))               # with Play: unchanged behaviour
+    assert r["pseudocode"] == "gotoAndPlay(3);"
