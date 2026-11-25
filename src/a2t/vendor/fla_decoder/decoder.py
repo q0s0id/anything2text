@@ -1034,6 +1034,11 @@ def _read_fun_8facd0(r: Reader, ar: ArchiveReader, frame_schema: int = 23) -> di
             result['tl_char_ids'] = [r.u32() for _ in range(count)]
     # format_type dispatch: 0=FUN_498020, 1=FUN_8f9290, 2=CString
     if result['format_type'] == 1 and result['type_id'] >= 4:
+        if frame_schema >= 29:
+            # CS4: two extra u32 before the script (always 0 in the corpus);
+            # verified: object then ends exactly at the next tag. 25-28 unseen.
+            result['tl_cs4_a'] = r.u32()
+            result['tl_cs4_b'] = r.u32()
         result['tl_label'] = _read_flash_cstring(r)
     elif frame_schema < 23 and result['format_type'] == 1:
         result['tl_label'] = _read_flash_cstring(r)

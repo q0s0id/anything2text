@@ -97,3 +97,11 @@ Last updated: 2026-11-25 22:08 MSK (session 1). Test suite: `python3 -m pytest -
 5. FLA binary: (stage 1 done 2026-11-25: fla_timeline.py, spans/scripts/labels/layers/scenes/sound info+children; stage 2 done 2026-11-26: MX schema-22 frame tails/layer names, 84 ok / 3 suspect) — next: fix the CPicShape-body misalignment behind the 3 schema-0 frames (get_instance_at_depth, BoundsChild8*), find CS4 schema-29 FLAs to test, decode tween/easing fields (no corpus FLA has a motion tween with a SWF twin yet: need samples), find FLAs with labels + sounds to verify.
 6. (done: JSON/JSONL/XML/CSV/TSV/INI/TOML/YAML structured text; SQLite; ELF/PE, 2026-11-26).
 7. (done: `--summary-only`, `--max-md-bytes`, `-f html|all` (src/a2t/html.py), `--progress`, `--list-formats`, exit codes 0/1/2/3; stdlib web UI `python3 -m a2t serve` in src/a2t/web.py; tests/test_cli.py + tests/test_web.py — suite 187 passed).
+
+
+## USER PRIORITY (Nov 26, 00:19 MSK) — do these next, before other TODOs
+1. APK (Android): ZIP + binary AndroidManifest.xml (AXML) decoding, resources.arsc, DEX headers/classes/methods, signatures (v1 META-INF + v2/v3 signing block).
+2. IPA (iOS): ZIP + Info.plist (binary plist), embedded.mobileprovision (CMS/plist), Mach-O executables (fat/thin, load commands, segments, symbols, entitlements, code signature).
+3. ISO 9660 disc images in general (PVD, Joliet, Rock Ridge, UDF if feasible, full file tree, children converted recursively).
+4. PSP game images: ISO (UMD) + CSO/ZSO compressed images, PARAM.SFO, EBOOT.BIN/PBP (PSAR/DATA.PSP etc.), ICON0/PIC1 images, UMD_DATA.BIN.
+Tell the user (WakeParent) as each one lands.
