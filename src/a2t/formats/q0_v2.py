@@ -770,6 +770,84 @@ def read_layer_metadata(c: Cursor, version: int) -> list:  # v2.rs 7815-7916
     return out
 
 
+Q1S_VERSION_APPEARANCE_FRAGMENTS = 10
+Q1S_VERSION_APPEARANCE_AFFINE = 11
+Q1S_VERSION_AUDIO_TIMELINE_CLIPS = 20
+Q1S_VERSION_FILL_GRADIENTS = 26
+Q1S_VERSION_AUDIO_EDITING = 35
+AFFINE_IDENTITY = {"a11": 1.0, "a12": 0.0, "a21": 0.0, "a22": 1.0, "tx": 0.0, "ty": 0.0}
+
+
+def read_affine(c: Cursor) -> dict:  # v2.rs 8855
+    a11, a12, a21, a22, tx, ty = (_f(c) for _ in range(6))
+    return {"a11": a11, "a12": a12, "a21": a21, "a22": a22, "tx": tx, "ty": ty}
+
+
+def read_mask_path(c: Cursor) -> dict:  # v2.rs 8865
+    closed = c.read_bool("appearance mask closed")
+    anchors = []
+    for _ in range(c.read_u16()):
+        x = c.read_f32()
+        pt = vec2(x, c.read_f32())
+        i = read_optional_vec2(c)
+        anchors.append(anchor(pt, i, read_optional_vec2(c)))
+    return {"anchors": anchors, "closed": closed}
+
+
+def read_asset_appearances(c: Cursor, version: int) -> dict:  # v2.rs 7918-8020
+    out: dict = {}
+    for _ in range(c.read_u16()):
+        asset_id = c.read_u16()
+        m = c.read_u8()
+        if m == 0:
+            material = "Solid"
+        elif m == 1:
+            r = _f(c)
+            material = {"SoftHalo": {"opacity": _f(c), "radius": r}}
+        else:
+            raise V2Error("invalid vector material kind")
+        erase = [read_mask_path(c) for _ in range(c.read_u16())]
+        source, clip = [], []
+        if version >= Q1S_VERSION_APPEARANCE_FRAGMENTS:
+            source = [read_mask_path(c) for _ in range(c.read_u16())]
+            clip = [read_mask_path(c) for _ in range(c.read_u16())]
+        ft = read_affine(c) if version >= Q1S_VERSION_APPEARANCE_AFFINE else dict(AFFINE_IDENTITY)
+        grad = None
+        if version >= Q1S_VERSION_FILL_GRADIENTS:
+            k = c.read_u8()
+            if k in (1, 2):
+                stops = []
+                for _ in range(c.read_u16()):
+                    pos = _f(c)
+                    stops.append({"color": _rgba4(c), "position": pos})
+                grad = {"kind": "Linear" if k == 1 else "Radial", "stops": stops, "transform": read_affine(c)}
+            elif k != 0:
+                raise V2Error("invalid fill gradient kind")
+        if str(asset_id) in out:
+            raise V2Error("duplicate vector appearance entry")
+        out[str(asset_id)] = {"clip_mask": clip, "erase_mask": erase, "field_transform": ft,
+                              "fill_gradient": grad, "material": material, "material_source": source}
+    return dict(sorted(out.items()))
+
+
+def read_audio_clips(c: Cursor, version: int) -> list:  # v2.rs 8022-8080
+    clips = []
+    edit = version >= Q1S_VERSION_AUDIO_EDITING
+    for _ in range(c.read_u16()):
+        q0rg_id, layer_id, start, asset_id = c.read_u16(), c.read_u16(), c.read_u16(), c.read_u16()
+        gain = _f(c)
+        muted = c.read_bool("audio clip mute")
+        off = struct.unpack("<Q", c.read_exact(8))[0] if edit else 0
+        dur = (c.read_u16() or None) if edit else None
+        pan = _f(c) if edit else 0.0
+        fi = c.read_u32() if edit else 0
+        fo = c.read_u32() if edit else 0
+        clips.append({"asset_id": asset_id, "duration_frames": dur, "fade_in_ms": fi, "fade_out_ms": fo,
+                      "gain": gain, "layer_id": layer_id, "muted": muted, "pan": pan, "q0rg_id": q0rg_id,
+                      "source_offset_samples": off, "start_frame": start})
+    return clips
+
+
 # ---------------------------------------------------------------- body
 
 def parse_body(body: bytes, version: int) -> dict:  # v2.rs 7768
@@ -812,7 +890,12 @@ def parse_body(body: bytes, version: int) -> dict:  # v2.rs 7768
         complete.append("q0rgs")
         project["layer_metadata"] = read_layer_metadata(c, version) if version >= Q1S_VERSION_LAYER_FOLDERS else []
         complete.append("layer_metadata")
-        raise Unported("asset_appearances (v2.rs 7918-)", c.offset)
+        project["asset_appearances"] = (read_asset_appearances(c, version)
+                                        if version >= Q1S_VERSION_APPEARANCE_MASKS else {})
+        complete.append("asset_appearances")
+        project["audio_clips"] = read_audio_clips(c, version) if version >= Q1S_VERSION_AUDIO_TIMELINE_CLIPS else []
+        complete.append("audio_clips")
+        raise Unported("runtime (v2.rs 8082-)", c.offset)
     except Unported as u:
         out["stopped_at"] = {"section": u.section, "body_offset": u.pos}
         out["rest"] = body[u.pos:]
