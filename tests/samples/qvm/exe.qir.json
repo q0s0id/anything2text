@@ -1,0 +1,69 @@
+{
+  "bundle_len": 4899,
+  "checksum": "5bf9055c1c8883d2",
+  "icon_len": 70,
+  "manifest": {
+    "app": {
+      "author": "",
+      "copyright": "",
+      "description": "",
+      "id": "com.q0s.bulletbox",
+      "name": "Bullet Box",
+      "version": "1.0.0",
+      "website": ""
+    },
+    "behaviour": {
+      "all_scenes": false,
+      "cursor": "Show",
+      "escape": "Quit",
+      "fullscreen_key": true,
+      "loop_playback": true,
+      "player_hotkeys": false,
+      "single_instance": false,
+      "unfocused": "Keep"
+    },
+    "data": {
+      "folder": "",
+      "portable": false
+    },
+    "diagnostics": {
+      "console": false,
+      "debug": false,
+      "error_dialog": false,
+      "log_file": true,
+      "verify_on_start": true
+    },
+    "format": 1,
+    "render": {
+      "msaa": 4,
+      "vsync": true
+    },
+    "splash": {
+      "background": [
+        0,
+        0,
+        0
+      ],
+      "duration_ms": 1600,
+      "enabled": false,
+      "show_icon": true,
+      "skippable": true,
+      "text": "made with q0"
+    },
+    "window": {
+      "always_on_top": false,
+      "background": "Black",
+      "centered": true,
+      "decorations": true,
+      "height": 540,
+      "min_height": 180,
+      "min_width": 320,
+      "resizable": true,
+      "start": "Windowed",
+      "title": "",
+      "width": 960
+    }
+  },
+  "movie_len": 3655,
+  "problems": []
+}

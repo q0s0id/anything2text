@@ -1,0 +1,67 @@
+{
+  "code_hex": "0100000000010100000001020000000705030300000001040000000305000000010600000003070000000108000000030900000000",
+  "constants": [
+    {
+      "bits": "3ff0000000000000",
+      "kind": "number",
+      "value": 1.0
+    },
+    {
+      "bits": "4000000000000000",
+      "kind": "number",
+      "value": 2.0
+    },
+    {
+      "bits": "4008000000000000",
+      "kind": "number",
+      "value": 3.0
+    },
+    {
+      "kind": "string",
+      "value": "x"
+    },
+    {
+      "kind": "string",
+      "value": "hi"
+    },
+    {
+      "kind": "string",
+      "value": "y"
+    },
+    {
+      "kind": "bool",
+      "value": true
+    },
+    {
+      "kind": "string",
+      "value": "z"
+    },
+    {
+      "kind": "null"
+    },
+    {
+      "kind": "string",
+      "value": "w"
+    }
+  ],
+  "diagnostics": [],
+  "lines": [
+    [
+      0,
+      1
+    ],
+    [
+      22,
+      2
+    ],
+    [
+      32,
+      3
+    ],
+    [
+      42,
+      4
+    ]
+  ],
+  "source": "x = 1 + 2 * 3\ny = \"hi\"\nz = true\nw = null\n"
+}

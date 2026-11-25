@@ -1,0 +1,190 @@
+{
+  "code_hex": "130000000002010000000200000024000000190300000019040000000524010500000024140600000001070000003f00000019080000000424010900000024010a000000010b000000230c00000002030d000000020e000000010f0000001f187900000002100000002311000000010312000000178300000001130000000314000000021500000001160000001d18a8000000021700000001180000000503190000001783000000011a0000000b1b00000001031c00000000",
+  "constants": [
+    {
+      "kind": "string",
+      "value": "add"
+    },
+    {
+      "kind": "string",
+      "value": "a"
+    },
+    {
+      "kind": "string",
+      "value": "b"
+    },
+    {
+      "kind": "string",
+      "value": "a"
+    },
+    {
+      "kind": "string",
+      "value": "b"
+    },
+    {
+      "kind": "null"
+    },
+    {
+      "kind": "string",
+      "value": "neg"
+    },
+    {
+      "kind": "string",
+      "value": "x"
+    },
+    {
+      "kind": "string",
+      "value": "x"
+    },
+    {
+      "kind": "null"
+    },
+    {
+      "bits": "4000000000000000",
+      "kind": "number",
+      "value": 2.0
+    },
+    {
+      "bits": "4008000000000000",
+      "kind": "number",
+      "value": 3.0
+    },
+    {
+      "kind": "string",
+      "value": "add"
+    },
+    {
+      "kind": "string",
+      "value": "r"
+    },
+    {
+      "kind": "string",
+      "value": "r"
+    },
+    {
+      "bits": "4010000000000000",
+      "kind": "number",
+      "value": 4.0
+    },
+    {
+      "kind": "string",
+      "value": "r"
+    },
+    {
+      "kind": "string",
+      "value": "neg"
+    },
+    {
+      "kind": "string",
+      "value": "r"
+    },
+    {
+      "bits": "0000000000000000",
+      "kind": "number",
+      "value": 0.0
+    },
+    {
+      "kind": "string",
+      "value": "r"
+    },
+    {
+      "kind": "string",
+      "value": "r"
+    },
+    {
+      "bits": "4008000000000000",
+      "kind": "number",
+      "value": 3.0
+    },
+    {
+      "kind": "string",
+      "value": "r"
+    },
+    {
+      "bits": "3ff0000000000000",
+      "kind": "number",
+      "value": 1.0
+    },
+    {
+      "kind": "string",
+      "value": "r"
+    },
+    {
+      "bits": "4030000000000000",
+      "kind": "number",
+      "value": 16.0
+    },
+    {
+      "kind": "string",
+      "value": "sqrt"
+    },
+    {
+      "kind": "string",
+      "value": "s"
+    }
+  ],
+  "diagnostics": [],
+  "lines": [
+    [
+      0,
+      1
+    ],
+    [
+      18,
+      2
+    ],
+    [
+      30,
+      1
+    ],
+    [
+      36,
+      4
+    ],
+    [
+      50,
+      5
+    ],
+    [
+      57,
+      4
+    ],
+    [
+      63,
+      7
+    ],
+    [
+      84,
+      8
+    ],
+    [
+      100,
+      9
+    ],
+    [
+      116,
+      8
+    ],
+    [
+      121,
+      11
+    ],
+    [
+      131,
+      13
+    ],
+    [
+      147,
+      14
+    ],
+    [
+      163,
+      13
+    ],
+    [
+      168,
+      16
+    ]
+  ],
+  "source": "pb func add a b {\n  return a + b\n}\npr func neg x {\n  return -x\n}\nr = add(2, 3)\nif r > 4 {\n  r = neg(r)\n} else {\n  r = 0\n}\nwhile r < 3 {\n  r = r + 1\n}\ns = sqrt(16)\n"
+}

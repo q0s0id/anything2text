@@ -1,0 +1,13 @@
+[package]
+name = "q0vmgen"
+version = "0.1.0"
+edition = "2021"
+description = "anything2text bridge: write QVM bytecode and QIR bundles with q0idmation's own encoders, and decode them for cross-checks"
+
+[workspace]
+
+[dependencies]
+q0s-format = { path = "../../../q0-ref/q0s-format" }
+q0vm = { path = "../../../q0-ref/q0vm" }
+q0qir = { path = "../../../q0-ref/q0qir" }
+serde_json = "1"

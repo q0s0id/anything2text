@@ -1,0 +1,65 @@
+{
+  "code_hex": "01000000000301000000010200000001030000000104000000262705000000003900000002060000000207000000050308000000171a0000002800",
+  "constants": [
+    {
+      "bits": "0000000000000000",
+      "kind": "number",
+      "value": 0.0
+    },
+    {
+      "kind": "string",
+      "value": "total"
+    },
+    {
+      "bits": "3ff0000000000000",
+      "kind": "number",
+      "value": 1.0
+    },
+    {
+      "bits": "4018000000000000",
+      "kind": "number",
+      "value": 6.0
+    },
+    {
+      "bits": "4000000000000000",
+      "kind": "number",
+      "value": 2.0
+    },
+    {
+      "kind": "string",
+      "value": "i"
+    },
+    {
+      "kind": "string",
+      "value": "total"
+    },
+    {
+      "kind": "string",
+      "value": "i"
+    },
+    {
+      "kind": "string",
+      "value": "total"
+    }
+  ],
+  "diagnostics": [],
+  "lines": [
+    [
+      0,
+      1
+    ],
+    [
+      10,
+      2
+    ],
+    [
+      36,
+      3
+    ],
+    [
+      52,
+      2
+    ]
+  ],
+  "source": "total = 0\nfor i in range(1, 6, 2) {\n  total = total + i\n}\n"
+}
