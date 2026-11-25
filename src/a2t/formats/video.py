@@ -1111,6 +1111,17 @@ class AviConverter:
                         c["decoded"] = dec; c.pop("text", None)
                         if streams:
                             streams[-1]["odml_index"] = dec
+                    elif c["id"][:2] == "ix" and len(b) >= 24:
+                        lpe, sub, typ, n = struct.unpack_from("<HBBI", b)
+                        base = struct.unpack_from("<Q", b, 12)[0]
+                        ents = [struct.unpack_from("<II", b, 24 + 8 * i) for i in range(min(n, (len(b) - 24) // 8))]
+                        bad = sum(1 for off, sz in ents if d[base + off - 8:base + off - 4] != b[8:12])
+                        c["decoded"] = {"index_type": "standard index" if typ == 1 else typ, "longs_per_entry": lpe, "index_sub_type": sub,
+                                        "entries_in_use": n, "chunk_id": fourcc(b[8:12]), "base_offset": base,
+                                        "keyframes": sum(1 for _, sz in ents if not sz & 0x80000000),
+                                        "bytes": sum(sz & 0x7FFFFFFF for _, sz in ents), "entries_not_matching_data": bad,
+                                        "entries": [{"offset": off, "size": sz & 0x7FFFFFFF, "keyframe": not sz & 0x80000000} for off, sz in ents[:5000]]}
+                        c.pop("text", None); c.pop("data", None)
                     elif c["id"] == "idx1":
                         n = len(b) // 16
                         per = {}

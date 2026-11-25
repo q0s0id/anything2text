@@ -158,3 +158,42 @@ def test_detection_does_not_steal():
                 assert r.format_id not in VIDEO_IDS, f
     wav = b"RIFF" + struct.pack("<I", 36) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, 8000, 8000, 1, 8) + b"data" + struct.pack("<I", 0)
     assert convert_bytes(wav, "x.avi").format_id == "riff"
+
+
+def _chunk(cid, body):
+    return cid + struct.pack("<I", len(body)) + body + (b"\0" if len(body) & 1 else b"")
+
+
+def _list(typ, body):
+    return _chunk(b"LIST", typ + body)
+
+
+def test_avi_opendml_synthetic():
+    frame = b"\0\0\1\xb6" + b"x" * 12
+    avih = struct.pack("<10I", 100000, 0, 0, 0x10, 2, 0, 1, 0, 32, 24) + b"\0" * 16
+    strh = b"vids" + b"MJPG" + struct.pack("<IHHIIIIIIIIhhhh", 0, 0, 0, 0, 1, 10, 0, 2, 0, 0xFFFFFFFF, 0, 0, 0, 32, 24)
+    strf = struct.pack("<IiiHHIIiiII", 40, 32, 24, 1, 24, int.from_bytes(b"MJPG", "little"), 0, 0, 0, 0, 0)
+    # layout is fixed so the super index can point at ix00 by absolute offset; patched below
+    indx = lambda ix_off, ix_len: struct.pack("<HBBI4sIII", 4, 0, 0, 1, b"00dc", 0, 0, 0) + struct.pack("<QII", ix_off, ix_len, 2)
+    def build(ix_off, ix_len):
+        hdrl = _list(b"hdrl", _chunk(b"avih", avih) + _list(b"strl", _chunk(b"strh", strh) + _chunk(b"strf", strf) + _chunk(b"indx", indx(ix_off, ix_len)))
+                     + _list(b"odml", _chunk(b"dmlh", struct.pack("<I", 2) + b"\0" * 244)))
+        movi_start = 12 + len(hdrl)
+        f0 = movi_start + 12  # first 00dc chunk header
+        d0, d1 = f0 + 8, f0 + 8 + len(frame) + 8
+        ix = struct.pack("<HBBI4sQI", 2, 0, 1, 2, b"00dc", 0, 0) + struct.pack("<II", d0, len(frame)) + struct.pack("<II", d1, len(frame) | 0x80000000)
+        movi = _list(b"movi", _chunk(b"00dc", frame) + _chunk(b"00dc", frame) + _chunk(b"ix00", ix))
+        ixo = movi_start + 12 + 2 * (8 + len(frame))
+        body = b"AVI " + hdrl + movi
+        return b"RIFF" + struct.pack("<I", len(body)) + body, ixo, 8 + len(ix)
+    _, ixo, ixl = build(0, 0)
+    data, _, _ = build(ixo, ixl)
+    r = convert_bytes(data, "odml.avi")
+    json.dumps(r.to_json()); render(r)
+    assert r.format_id == "avi" and r.summary["openDML"] and r.data["odml"] == {"total_frames": 2}
+    st = r.data["streams"][0]
+    assert st["odml_index"]["index_type"] == "super index" and st["odml_index"]["entries"] == [{"offset": ixo, "size": ixl, "duration": 2}]
+    assert st["format"]["compression"] == "MJPG" and st["chunks_in_movi"] == {"00dc": 2}
+    movi = [c for c in r.data["chunks"] if c.get("list_type") == "movi"][0]
+    ixc = [c for c in movi["children"] if c["id"] == "ix00"][0]["decoded"]
+    assert ixc["entries_in_use"] == 2 and ixc["keyframes"] == 1 and ixc["entries_not_matching_data"] == 0 and ixc["bytes"] == 2 * len(frame)
