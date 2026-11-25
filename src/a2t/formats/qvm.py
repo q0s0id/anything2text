@@ -390,6 +390,12 @@ class QirConverter:
             return 0.9 if head[:1] == b"{" else 0.5
         return 0.0
 
+    def sniff_tail(self, tail, size, path):
+        """Registry trailer hook: only the last bytes are looked at (40-byte Q0QIR trailer)."""
+        if size >= QIR_TRAILER and len(tail) >= QIR_TRAILER and tail[-QIR_TRAILER:-QIR_TRAILER + 8] == QIR_MAGIC:
+            return 0.97
+        return 0.0
+
     def convert(self, data, path, opts) -> Report:
         from .containers import convert_child
         rep = Report(self.id, self.name)

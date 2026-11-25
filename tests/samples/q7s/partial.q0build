@@ -1,0 +1,19 @@
+{
+  "movie": "grunt.q1s",
+  "targets": {
+    "android_apk": true
+  },
+  "output": {
+    "zip": "yes"
+  },
+  "manifest": {
+    "app": {
+      "name": "",
+      "id": "bad id"
+    },
+    "render": {
+      "msaa": 3
+    }
+  },
+  "extra": 1
+}

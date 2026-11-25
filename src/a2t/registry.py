@@ -28,6 +28,7 @@ FORMAT_MODULES = [
     "a2t.formats.q0v",
     "a2t.formats.qvs",
     "a2t.formats.qvm",
+    "a2t.formats.q7s",
     "a2t.formats.containers",
     "a2t.formats.audio",
     "a2t.formats.structured",
@@ -66,11 +67,14 @@ def pick(data: bytes, path: str, forced: str | None = None):
     if forced:
         return get(forced)
     head = data[:65536]
+    tail = data[-64:] if len(data) > 65536 else b""  # cheap trailer hook (e.g. Q0QIR at the end of an exe/AppImage)
     ext = os.path.splitext(path)[1].lower()
     best, best_score = None, 0.0
     for c in all_converters():
         try:
             score = float(c.sniff(head, path))
+            if hasattr(c, "sniff_tail"):
+                score = max(score, float(c.sniff_tail(tail or data[-64:], len(data), path)))
         except Exception:
             score = 0.0
         if ext and ext in getattr(c, "extensions", ()):  # extension is a hint

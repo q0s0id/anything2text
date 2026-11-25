@@ -1,0 +1,51 @@
+{
+  "movie": "/home/q0s/games/bullet.q1s",
+  "icon": null,
+  "repack": true,
+  "manifest": {
+    "format": 1,
+    "app": {
+      "name": "Bullet Box",
+      "id": "com.q0s.bulletbox",
+      "version": "1.2.0",
+      "author": "q0s",
+      "description": "",
+      "copyright": "",
+      "website": ""
+    },
+    "window": {
+      "title": "Bullet Box",
+      "width": 960,
+      "height": 540,
+      "min_width": 320,
+      "min_height": 180
+    },
+    "render": {
+      "msaa": 4
+    }
+  },
+  "targets": {
+    "windows_x64": true,
+    "windows_arm64": false,
+    "linux_appimage": true,
+    "android_apk": false
+  },
+  "windows": {
+    "file_info": true
+  },
+  "linux": {
+    "category": "Game"
+  },
+  "android": {
+    "drop_open_with": true
+  },
+  "output": {
+    "folder": null,
+    "pattern": "{name}-{version}-{target}",
+    "zip": false,
+    "checksums": true,
+    "verify": true,
+    "open_folder": true,
+    "keep_log": true
+  }
+}
