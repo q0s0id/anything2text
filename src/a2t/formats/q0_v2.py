@@ -495,6 +495,281 @@ def parse_asset(c: Cursor, version: int, packed: bool, earlier: list, media: dic
     return asset, asset_name
 
 
+# ---------------------------------------------------------------- q0rgs (stage 2)
+
+Q1S_VERSION_SKEW = 3
+Q1S_VERSION_KEYFRAMES = 4
+Q1S_VERSION_LAYER_FOLDERS = 6
+Q1S_VERSION_EASING = 8
+Q1S_VERSION_APPEARANCE_MASKS = 9
+Q1S_VERSION_LAYER_STATE = 12
+Q1S_VERSION_PLACEMENT_FX = 14
+Q1S_VERSION_AUDIO_CLIP_FX = 19
+Q1S_VERSION_Q0RG_PLAYBACK = 25
+Q1S_VERSION_ANISOTROPIC_FX = 27
+Q1S_VERSION_MANUAL_Q0RG_PLAYBACK = 28
+Q1S_VERSION_TIMELINE_MASKS = 31
+Q1S_VERSION_LAYER_FRAME_COUNTS = 32
+Q1S_VERSION_TINT = 34
+Q1S_VERSION_Q0RG_CLOCK = 36
+Q1S_VERSION_Q0RG_SPEED = 37
+Q1S_VERSION_SHAPE_TWEENS = 39
+Q1S_VERSION_TRANSFORM_PIVOTS = 42
+Q1S_VERSION_SHADOW_QUALITY = 43
+Q1S_VERSION_MASK_PREVIEW = 46
+Q1S_VERSION_LAYER_FX = 50
+Q1S_VERSION_OUTLINE_FX = 51
+
+EASING_FAMILIES = ["Quad", "Cubic", "Quart", "Quint", "Sine", "Expo", "Circ", "Back", "Elastic", "Bounce"]
+EASING_MODES = ["In", "Out", "InOut"]
+BLEND_MODES = {0: "Normal", 1: "Multiply", 2: "Screen", 3: "Add", 4: "Overlay"}
+PLAYBACK_MODES = {0: "Loop", 1: "PlayOnce", 2: "LoopReversed", 3: "PlayReversedOnce", 4: "SingleFrame",
+                  5: "Manual"}
+FX_OPACITY, FX_BLEND, FX_BLUR, FX_GLOW, FX_SHADOW = 1, 2, 4, 8, 16
+FX_AUDIO_GAIN, FX_AUDIO_MUTED, FX_Q0RG_PLAYBACK = 32, 64, 128
+
+
+def _f(c: Cursor):
+    return json_f32(c.read_f32())
+
+
+def _rgba4(c: Cursor) -> dict:
+    return rgba(c.read_exact(4))
+
+
+def read_easing(c: Cursor):  # v2.rs 8891
+    k = c.read_u8()
+    if k == 0:
+        return "Linear"
+    if k == 3:
+        return "Hold"
+    if k == 1:
+        fam, mode = c.read_u8(), c.read_u8()
+        if fam >= len(EASING_FAMILIES):
+            raise V2Error("invalid easing family")
+        if mode >= len(EASING_MODES):
+            raise V2Error("invalid easing mode")
+        return {"Preset": {"family": EASING_FAMILIES[fam], "mode": EASING_MODES[mode]}}
+    if k == 2:
+        x1, y1, x2, y2 = (_f(c) for _ in range(4))
+        return {"CubicBezier": {"x1": x1, "x2": x2, "y1": y1, "y2": y2}}
+    raise V2Error("invalid easing kind")
+
+
+def read_space(c: Cursor):  # three/wire.rs 620
+    flag = c.read_u8()
+    if flag == 0:
+        return None
+    if flag != 1:
+        raise V2Error("invalid 3D placement flag")
+    z, tx, ty = c.read_f32(), c.read_f32(), c.read_f32()
+    clip = c.read_u16()
+    ct, cs = c.read_f32(), c.read_f32()
+    flags = c.read_u8()
+    if flags & ~3:
+        raise V2Error("invalid 3D placement flags")
+    fin = lambda v, d: v if math.isfinite(v) else d  # Space3d::sanitize
+    return {"clip": clip, "clip_loop": bool(flags & 1), "clip_speed": fin(cs, 1.0), "clip_time": fin(ct, 0.0),
+            "lit": bool(flags & 2), "tilt_x": fin(tx, 0.0), "tilt_y": fin(ty, 0.0), "z": fin(z, 0.0)}
+
+
+def read_outline_opt(c: Cursor, what: str):
+    flag = c.read_u8()
+    if flag == 0:
+        return None
+    if flag != 1:
+        raise V2Error(f"invalid {what} outline flag")
+    w = c.read_f32()
+    if not math.isfinite(w) or not (0.0 <= w <= 64.0):
+        raise V2Error(f"invalid {what} outline width")
+    return {"color": _rgba4(c), "width": w}
+
+
+def default_playback() -> dict:
+    return {"first_frame": 0, "last_frame": None, "mode": "Loop", "placement_relative": False,
+            "single_frame": 0, "speed_percent": 100}
+
+
+def read_placement_fx(c: Cursor, version: int) -> dict:  # v2.rs 7360-7571
+    flags = c.read_u8()
+    allowed = FX_OPACITY | FX_BLEND | FX_BLUR | FX_GLOW | FX_SHADOW
+    if version >= Q1S_VERSION_AUDIO_CLIP_FX:
+        allowed |= FX_AUDIO_GAIN | FX_AUDIO_MUTED
+    if version >= Q1S_VERSION_Q0RG_PLAYBACK:
+        allowed |= FX_Q0RG_PLAYBACK
+    if flags & ~allowed:
+        raise V2Error("invalid placement fx flags")
+    aniso = version >= Q1S_VERSION_ANISOTROPIC_FX
+    opacity = _f(c) if flags & FX_OPACITY else 1.0
+    blend = "Normal"
+    if flags & FX_BLEND:
+        b = c.read_u8()
+        if b not in BLEND_MODES:
+            raise V2Error("invalid placement blend mode")
+        blend = BLEND_MODES[b]
+    blur = None
+    if flags & FX_BLUR:
+        rx = _f(c)
+        ry, q = (_f(c), c.read_u8()) if aniso else (rx, 3)
+        blur = {"quality": q, "radius_x": rx, "radius_y": ry}
+    glow = None
+    if flags & FX_GLOW:
+        col = _rgba4(c)
+        rx = _f(c)
+        ry = _f(c) if aniso else rx
+        st = _f(c)
+        q = c.read_u8() if aniso else 3
+        glow = {"color": col, "quality": q, "radius_x": rx, "radius_y": ry, "strength": st}
+    gain = _f(c) if flags & FX_AUDIO_GAIN else 1.0
+    muted = bool(flags & FX_AUDIO_MUTED)
+    shadow = None
+    if flags & FX_SHADOW:
+        col = _rgba4(c)
+        br, ox, oy, st = _f(c), _f(c), _f(c), _f(c)
+        q = c.read_u8() if version >= Q1S_VERSION_SHADOW_QUALITY else 3
+        shadow = {"blur_radius": br, "color": col, "offset_x": ox, "offset_y": oy, "quality": q, "strength": st}
+    playback = default_playback()
+    if flags & FX_Q0RG_PLAYBACK:
+        m = c.read_u8()
+        if m not in PLAYBACK_MODES or (m == 5 and version < Q1S_VERSION_MANUAL_Q0RG_PLAYBACK):
+            raise V2Error("invalid q0rg playback mode")
+        first = c.read_u16()
+        lf = c.read_u8()
+        if lf not in (0, 1):
+            raise V2Error("invalid q0rg playback last-frame flag")
+        last = c.read_u16() if lf else None
+        single = c.read_u16()
+        rel = c.read_bool("q0rg playback clock") if version >= Q1S_VERSION_Q0RG_CLOCK else False
+        speed = 100
+        if version >= Q1S_VERSION_Q0RG_SPEED:
+            speed = c.read_u16()
+            if not 1 <= speed <= 10000:
+                raise V2Error("invalid q0rg playback speed")
+        playback = {"first_frame": first, "last_frame": last, "mode": PLAYBACK_MODES[m],
+                    "placement_relative": rel, "single_frame": single, "speed_percent": speed}
+    tint = None
+    if version >= Q1S_VERSION_TINT:
+        t = c.read_u8()
+        if t == 1:
+            r, g, b_ = c.read_u8(), c.read_u8(), c.read_u8()
+            tint = {"amount": _f(c), "color": {"a": 255, "b": b_, "g": g, "r": r}}
+        elif t != 0:
+            raise V2Error("invalid placement tint flag")
+    three = read_space(c) if version >= Q1S_VERSION_THREE_D else None
+    outline = read_outline_opt(c, "instance") if version >= Q1S_VERSION_OUTLINE_FX else None
+    return {"audio_gain": gain, "audio_muted": muted, "blend_mode": blend, "blur": blur, "glow": glow,
+            "opacity": opacity, "outline": outline, "q0rg_playback": playback, "shadow": shadow,
+            "three": three, "tint": tint}
+
+
+def default_placement_fx() -> dict:
+    return {"audio_gain": 1.0, "audio_muted": False, "blend_mode": "Normal", "blur": None, "glow": None,
+            "opacity": 1.0, "outline": None, "q0rg_playback": default_playback(), "shadow": None,
+            "three": None, "tint": None}
+
+
+def parse_q0rg(c: Cursor, version: int) -> dict:  # v2.rs 8912
+    q0rg_id = c.read_u16()
+    name = c.read_string_u16()
+    frame_count = c.read_u16()
+    script = c.read_string_u16()
+    layers = []
+    for _ in range(c.read_u16()):
+        layer_id = c.read_u16()
+        layer_name = c.read_string_u16()
+        placements = []
+        for _ in range(c.read_u16()):
+            instance_id = c.read_u32() if version >= Q1S_VERSION_RIGGING else 0
+            frame = c.read_u16()
+            tk, tid = c.read_u8(), c.read_u16()
+            if tk == 1:
+                target = {"Asset": tid}
+            elif tk == 2:
+                target = {"Q0rg": tid}
+            else:
+                raise V2Error("invalid target kind")
+            tx, ty, sx, sy, rot = (_f(c) for _ in range(5))
+            skx, sky = (_f(c), _f(c)) if version >= Q1S_VERSION_SKEW else (0.0, 0.0)
+            transform = {"rotation": rot, "skew_x": skx, "skew_y": sky, "sx": sx, "sy": sy, "tx": tx, "ty": ty}
+            tw = c.read_u8()
+            if tw == 0:
+                tween = "None"
+            elif tw == 1:
+                tween = {"Linear": {"to_frame": c.read_u16()}}
+            elif tw == 2 and version >= Q1S_VERSION_EASING:
+                to = c.read_u16()
+                tween = {"Eased": {"easing": read_easing(c), "to_frame": to}}
+            elif tw == 3 and version >= Q1S_VERSION_SHAPE_TWEENS:
+                to = c.read_u16()
+                tween = {"Shape": {"easing": read_easing(c), "to_frame": to}}
+            else:
+                raise V2Error("invalid tween kind")
+            fx = read_placement_fx(c, version) if version >= Q1S_VERSION_PLACEMENT_FX else default_placement_fx()
+            pivot = None
+            if version >= Q1S_VERSION_TRANSFORM_PIVOTS:
+                pf = c.read_u8()
+                if pf == 1:
+                    x = _f(c)
+                    pivot = vec2(x, _f(c))
+                elif pf != 0:
+                    raise V2Error("invalid transform anchor flag")
+            placements.append({"frame": frame, "fx": fx, "instance_id": instance_id, "pivot": pivot,
+                               "target": target, "transform": transform, "tween": tween})
+        keys = [c.read_u16() for _ in range(c.read_u16())] if version >= Q1S_VERSION_KEYFRAMES else []
+        tfc = None
+        if version >= Q1S_VERSION_LAYER_FRAME_COUNTS:
+            lfc = c.read_u16()
+            tfc = lfc if lfc != frame_count else None
+        layers.append({"explicit_keyframes": keys, "layer_id": layer_id, "name": layer_name,
+                       "placements": placements, "timeline_frame_count": tfc})
+    return {"frame_count": frame_count, "layers": layers, "name": name, "q0rg_id": q0rg_id, "script": script}
+
+
+def read_layer_metadata(c: Cursor, version: int) -> list:  # v2.rs 7815-7916
+    out, seen = [], set()
+    for _ in range(c.read_u16()):
+        q0rg_id, layer_id = c.read_u16(), c.read_u16()
+        k = c.read_u8()
+        if k == 0:
+            kind = "Normal"
+        elif k == 1:
+            kind = "Folder"
+        elif k == 2 and version >= Q1S_VERSION_TIMELINE_MASKS:
+            kind = "Mask"
+        else:
+            raise V2Error("invalid layer metadata kind")
+        pf = c.read_u8()
+        if pf not in (0, 1):
+            raise V2Error("invalid layer parent flag")
+        parent = c.read_u16() if pf else None
+        collapsed = c.read_bool("layer collapsed")
+        hidden = locked = False
+        if version >= Q1S_VERSION_LAYER_STATE:
+            hidden = c.read_bool("layer hidden")
+            locked = c.read_bool("layer locked")
+        mask = None
+        if version >= Q1S_VERSION_TIMELINE_MASKS:
+            mf = c.read_u8()
+            if mf not in (0, 1):
+                raise V2Error("invalid layer mask flag")
+            mask = c.read_u16() if mf else None
+        preview = c.read_bool("layer mask preview") if version >= Q1S_VERSION_MASK_PREVIEW else False
+        raster = c.read_bool("layer graphics type") if version >= Q1S_VERSION_RASTER else False
+        if version >= Q1S_VERSION_LAYER_FX:
+            filters = read_placement_fx(c, version)
+            fx = {"filters": filters, "outline": read_outline_opt(c, "layer")}
+        else:
+            fx = {"filters": default_placement_fx(), "outline": None}
+        if (q0rg_id, layer_id) in seen:
+            raise V2Error("duplicate layer metadata entry")
+        seen.add((q0rg_id, layer_id))
+        out.append([{"layer_id": layer_id, "q0rg_id": q0rg_id},
+                    {"collapsed": collapsed, "fx": fx, "hidden": hidden, "kind": kind, "locked": locked,
+                     "mask_layer_id": mask, "mask_preview": preview, "parent_folder_id": parent,
+                     "raster": raster}])
+    return out
+
+
 # ---------------------------------------------------------------- body
 
 def parse_body(body: bytes, version: int) -> dict:  # v2.rs 7768
@@ -533,7 +808,11 @@ def parse_body(body: bytes, version: int) -> dict:  # v2.rs 7768
         complete.append("assets")
         project["asset_names"] = dict(sorted(names.items()))  # Value map: string-key order
         complete.append("asset_names")
-        raise Unported("q0rgs (parse_q0rg v2.rs 8912-)", c.offset)
+        project["q0rgs"] = [parse_q0rg(c, version) for _ in range(q0rg_count)]
+        complete.append("q0rgs")
+        project["layer_metadata"] = read_layer_metadata(c, version) if version >= Q1S_VERSION_LAYER_FOLDERS else []
+        complete.append("layer_metadata")
+        raise Unported("asset_appearances (v2.rs 7918-)", c.offset)
     except Unported as u:
         out["stopped_at"] = {"section": u.section, "body_offset": u.pos}
         out["rest"] = body[u.pos:]

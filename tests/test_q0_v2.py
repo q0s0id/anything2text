@@ -54,6 +54,15 @@ def exact(path):
     return d["project"]
 
 
+UNORDERED = {"layer_metadata"}  # HashMap serialized as pairs (serde_support::pairs): order is arbitrary
+
+
+def canon(key, value):
+    if key in UNORDERED:
+        return sorted(value, key=lambda x: json.dumps(x, sort_keys=True))
+    return value
+
+
 def compare(path):
     n, e = native(path), exact(path)
     np_ = n["project"]
@@ -61,7 +70,7 @@ def compare(path):
     for k in n["complete_keys"]:
         if k == "assets":
             continue
-        (same if norm(np_[k]) == norm(e[k]) else diff).append(k)
+        (same if canon(k, norm(np_[k])) == canon(k, norm(e[k])) else diff).append(k)
     for i, a in enumerate(np_["assets"]):
         (same if norm(a) == norm(e["assets"][i]) else diff).append(f"assets[{i}]")
     if "assets" not in n["complete_keys"]:
@@ -81,19 +90,26 @@ def test_differential_vs_q0dump(path):
     assert "meta" in same
     assert n["assets_decoded"] <= len(e["assets"])
     # the stop point is a real section boundary: rest + decoded prefix == body
-    assert n["stopped_at"] is not None and len(n["rest"]) > 0
+    assert n["stopped_at"] is not None
+    assert len(n["rest"]) == len(open_container(open(path, "rb").read())["body"]) - n["stopped_at"]["body_offset"]
     print(os.path.basename(path), "identical:", same, "skipped:", skipped)
 
 
 @pytest.mark.skipif(BRIDGE is None, reason="q0dump not built (tools/build_q0dump.sh)")
 def test_differential_summary(capsys):
     total = ok = 0
+    keys: dict = {}
     for p in V2:
         n, e, same, diff, skipped = compare(p)
         total += len(e["assets"])
         ok += sum(1 for s in same if s.startswith("assets["))
+        for k in e:
+            t = keys.setdefault(k, [0, 0])
+            t[1] += 1
+            t[0] += k in same or (k == "assets" and "assets" in n["complete_keys"] and not diff)
     with capsys.disabled():
         print(f"\nq0_v2 differential: {ok}/{total} assets identical (rest unported)")
+        print("per key:", ", ".join(f"{k} {a}/{b}" for k, (a, b) in sorted(keys.items())))
     assert ok > 0
 
 
