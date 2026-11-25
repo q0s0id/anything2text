@@ -1,6 +1,6 @@
 # anything2text — progress log
 
-Last updated: 2026-11-25 (session 1). Test suite: `python3 -m pytest -q tests/` → **125 passed**.
+Last updated: 2026-11-25 21:45 MSK (session 1). Test suite: `python3 -m pytest -q tests/` → **151 passed**.
 
 ## Done
 
@@ -20,20 +20,27 @@ Last updated: 2026-11-25 (session 1). Test suite: `python3 -m pytest -q tests/` 
 | .flp | event stream complete & lossless; semantic model matches PyFLP's test expectations (and is a superset: PyFLP drops some slots) | 19 tests on PyFLP's real sample files; `tools/crosscheck_flp.py` |
 | .fla (XFL) | complete DOM model; every element/attribute carried (generic fallback for unknown tags) | 17 FLA tests on real Ruffle FLAs; 289 corpus XFLs convert without error, script count == XML `<script>` count |
 | .fla (binary OLE2) | streams + raw bytes complete; object trees via fla-decoder (100% bytes consumed on corpus), library/publish settings/scripts; frame semantics partial | tests on Flash MX/MX2004/8/CS4 files; 51 corpus files convert without error |
-| .qvs | complete parser for Qlik script syntax used in practice | 6 tests (feature script + 3 real QDF scripts); 195-file corpus: 0 crashes, ~0.1% statements unclassified (all invalid/odd script text) |
+| .q0v / .qvs | complete: 80-byte header, frame index (pts, shared payloads), every frame PNG decoded (colours, transparency, change vs previous, ASCII previews), audio PCM16 / deflate blocks / source bitstream with levels; every `parse_layout` check re-implemented without stopping at the first error | 7 tests on files written by q0idmation's own `Q0vWriter` (`q0vsamplegen`), 13 damaged variants; validity + error text cross-checked against the crate's `validate_bytes` (`bin/q0vcheck`) |
+| .qvs (Qlik text, fallback) | complete parser for Qlik script syntax; only used when a .qvs is clearly Qlik text, never for Q0V magic or binary data | 6 tests (`test_qlik.py`); 195-file corpus: 0 crashes |
+| .swf | complete tag walk (FWS/CWS/ZWS); shapes → SVG, morph shapes, fonts (code tables, layout, kerning), static text recovered as characters, edit text (HTML, layout), lossless bitmaps decoded, JPEG/PNG/binary data/MP3 handed to child converters, sounds, video streams, buttons, PlaceObject1–4 with filters/blend/clip actions, AVM1 disassembly, AVM2 ABC (classes, traits, signatures, full bytecode listing), frame-by-frame display list | 9 tests on 10 real Ruffle/Shumway movies; 398-file Ruffle corpus: 0 crashes, 0 tags left raw |
+| archives & media | ZIP (recursive children), gzip/bz2/xz, tar (pax/GNU), generic OLE2, PNG (all modes, pixel-exact vs Pillow), GIF (LZW), JPEG (segments, Exif), RIFF/WAV (format, peak/RMS, envelope), AVI/WEBP basics | 10 tests (`test_containers.py`) on Pillow/stdlib-generated samples |
 
 ## Where the q0/q1/qv formats came from
 
 - `.q0s`, `.q1s`: github.com/q0s0id/q0idmation, crate `q0s-format` at tag v0.1.0-beta.7 (commit 28eff08):
   `q0s-format/src/parser.rs` (q0s v1 records), `model.rs`, `q1s.rs` (q1s v1, containers, versions),
   `q0s_v2.rs`, `v2.rs` (v2 body model). Local worktree: `/workspace/q0-ref`.
-- `.qvs`: **not in q0idmation** (all branches/tags/history searched; the GitHub user has a single repo).
-  Implemented as the Qlik load script (the established public meaning). q0 magic in a .qvs still routes to q0.
+- `.q0v` / `.qvs`: `.qvs` is the early name of q0idmation's `.q0v` (confirmed by the author). Layout from
+  `q0video/src/q0v.rs` at beta.7 (`Q0vWriter::finish`, `parse_layout`, `validate_audio_blocks`; identical in
+  `/workspace/q0-ref` HEAD 28eff08 and `/workspace/q0-b7`). The magic has always been `Q0V\0` in the git history
+  (no separate "QVS" magic exists), so `.qvs` files are parsed exactly like `.q0v`.
 
 ## Known gaps
 
 - q0: native (bridge-free) decoding of the q1s v2+ body is not ported; without `bin/q0dump` the body is a raw blob.
-  `.q0v`, `.q0l`, QVM and other q0idmation formats are not handled.
+  `.q0l`, QVM and other q0idmation formats are not handled; q0v payloads embedded in q0s/q1s (Q0V_ASSETS) are not yet handed to the q0v converter.
+- q0v: frame pixels are decoded within a 12 Mpixel budget per file (beyond that: offset, length, sha256 only).
+- SWF: glyph outlines of fonts are not turned into SVG; DefineFont4 CFF and video frames are kept as bytes; no MP3 frame decoder yet (MP3 children use generic).
 - FLP: event ids 31, 35–40, 157, 158 have no known meaning (kept raw with id); FL 21+ playlist/automation
   details beyond PyFLP knowledge; plugin state of 3rd-party VSTs is a raw blob (by nature).
 - FLA binary: frame duration/tween/label semantics only partially decoded (upstream decoder limitation);
@@ -42,13 +49,12 @@ Last updated: 2026-11-25 (session 1). Test suite: `python3 -m pytest -q tests/` 
 - FLA XFL: `cubics` edge attribute kept raw (not decoded); bin/*.dat sound data not parsed;
   embedded SWFs (bin/*.swf) only sniffed.
 - QVS: expressions are kept as text (no expression AST); WHEN/UNLESS conditional prefixes kept raw.
-- Generic: containers.py is a stub — archives (zip/tar/gz), images, audio are only sniffed by generic.
 
 ## Prioritized TODO (next sessions)
 
-1. `containers.py`: ZIP/JAR/DOCX (recursive children via zipread), gzip/bz2/xz, tar, PNG/JPEG/GIF (chunks + ASCII preview), RIFF/WAV/AVI, generic CFB (.doc/.xls/.msi/.msg).
-2. SWF converter (tags, shapes, ActionScript bytecode listing) — pairs naturally with FLA.
-3. QVD converter (QlikView data: XML header + bit-stuffed symbol tables) — pairs with QVS; corpus in /workspace/qvs-corpus.
+1. Hand embedded q0v assets inside q0s/q1s to the q0v converter (children), plus .q0l and other q0idmation formats.
+2. MP3/Ogg/FLAC frame-level converters (used by q0v source audio, SWF sounds, FLA media).
+3. SWF polish: font glyph SVGs, AVM1 decompile-to-pseudocode, cross-check against FLA scenes/labels.
 4. Native Python port of q1s v2 body decoding, differential-tested against q0dump on every gen/ sample.
 5. FLA binary: decode CPicFrame tails (durations, labels, tweens) using fla-decoder docs; Media sound → WAV info.
 6. JSON/XML/CSV/INI/YAML structured text converters; SQLite; ELF/PE headers.

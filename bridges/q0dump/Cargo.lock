@@ -210,6 +210,7 @@ name = "q0dump"
 version = "0.1.0"
 dependencies = [
  "q0s-format",
+ "q0video",
  "serde",
  "serde_json",
 ]

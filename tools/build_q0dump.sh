@@ -11,7 +11,7 @@ fi
 repo="$(cd "$repo" && pwd)"
 cd "$here/bridges/q0dump"
 sed -i "s#^q0s-format = { path = \"[^\"]*\"#q0s-format = { path = \"$repo/q0s-format\"#" Cargo.toml
-cargo build --release
+cargo build --release --bins
 mkdir -p "$here/bin"
-cp target/release/q0dump target/release/q0samplegen "$here/bin/"
+cp target/release/q0dump target/release/q0samplegen target/release/q0vsamplegen target/release/q0vcheck "$here/bin/"
 echo "built $here/bin/q0dump"

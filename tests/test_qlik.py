@@ -7,7 +7,7 @@ from a2t.markdown import render
 from a2t.registry import convert_bytes, convert_file, pick
 from conftest import SAMPLES
 
-D = os.path.join(SAMPLES, "qvs")
+D = os.path.join(SAMPLES, "qlik")
 
 
 def conv(name):
@@ -22,7 +22,7 @@ def by_kind(r, kind):
 
 def test_features_structure():
     r, md = conv("features.qvs")
-    assert r.format_id == "qvs" and not r.errors
+    assert r.format_id == "qlik" and not r.errors
     d = r.data
     assert d["encoding"] == "utf-8-sig"
     assert [t["name"] for t in d["tabs"]] == ["Main", "Load", "Control"]
@@ -86,7 +86,7 @@ def test_features_variables_control_lineage():
 def test_real_qdf_scripts():
     for n in ("qdf_1.Init.qvs", "qdf_5.DoDir.qvs", "qdf_7.CalendarGen.qvs"):
         r, md = conv(n)
-        assert r.format_id == "qvs" and not r.errors
+        assert r.format_id == "qlik" and not r.errors
         assert not [s for s in r.data["statements"] if s.get("kind") == "unknown"], n
         assert not [w for w in r.warnings if "imbalance" in w], n
         text = open(os.path.join(D, n), "rb").read()
@@ -110,10 +110,10 @@ def test_splitter_edge_cases():
 def test_utf16_and_sniff():
     src = "///$tab Main\r\nSET A=1;\r\nLOAD x INLINE [x\r\n1\r\n];\r\n"
     data = b"\xff\xfe" + src.encode("utf-16-le")
-    assert pick(data, "script.txt").id == "qvs"
+    assert pick(data, "script.txt").id == "qlik"
     r = convert_bytes(data, "script.qvs")
     assert r.data["encoding"].startswith("utf-16") and r.data["line_ending"] == "CRLF"
     assert r.data["statements"][1]["source"]["data"]["rows"] == [["1"]]
     # q0 binary wearing a .qvs extension is not taken by the qvs converter
     q0 = open(os.path.join(SAMPLES, "q0", "one_sprite.q0s"), "rb").read()
-    assert pick(q0, "x.qvs").id != "qvs"
+    assert pick(q0, "x.qvs").id != "qlik"

@@ -26,7 +26,10 @@ Options: `--blob-mode base64|hex|summary` (summary is NOT lossless), `--max-blob
 | midi | .mid .midi .smf .kar .rmi | header, every chunk & event (delta/abs ticks, seconds via tempo map, raw bytes), meta/sysex decoding, paired notes, bar:beat:tick, per-track/channel stats |
 | flp | .flp .fst .fsc .fpc .fnv | FL Studio: full FLhd/FLdt event stream (every event, unknown ids kept raw), project/channels/patterns+notes/arrangements/playlist/time markers/mixer/slots/plugins (native plugin structs, VST wrapper, NoteBook) |
 | fla | .fla .xfl (+ unpacked XFL folders) | XFL zip/folder: full DOM (timelines, layers, frames, elements, shapes with decoded edges, text, symbols, media, fonts, filters, tweens), ActionScript, settings, XMP, bin/*.dat bitmaps decoded (ASCII preview). Legacy OLE2 binary FLA: own CFB reader, streams, MFC object trees (vendored fla-decoder), library, publish settings, all strings & scripts |
-| qvs | .qvs | Qlik load script: tabs, every statement classified, LOAD fields/sources/clauses, SQL tables, variables, subs/calls, includes, connections, tables & lineage, full numbered text |
+| q0v | .q0v .qvs | q0idmation video/audio container (.qvs is its early name): header, frame index with shared payloads, decoded frame PNGs (colours, changes, ASCII previews), PCM/deflate/source audio with levels, full q0video validation |
+| swf | .swf | Flash movies: every tag, shapes as SVG, text, fonts, bitmaps, sounds, buttons, filters, AVM1 + AVM2 disassembly, per-frame display list |
+| zip, compressed, tar, cfb, png, gif, jpeg, riff | archives & media | recursive archive members, image chunks/pixels/previews, WAV levels |
+| qlik | .qlik (and text .qvs that is clearly Qlik) | fallback Qlik load script: tabs, every statement classified, LOAD fields/sources/clauses, SQL tables, variables, subs/calls, includes, connections, tables & lineage, full numbered text |
 | generic | anything | magic sniffing, entropy, text decoding, strings, full content blob |
 
 ## Layout

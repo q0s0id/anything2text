@@ -9,5 +9,6 @@ description = "anything2text bridge: parse q0idmation .q0s/.q1s with the real q0
 [dependencies]
 # Point at a q0idmation checkout. Override with a [patch] or by editing this path.
 q0s-format = { path = "../../../q0-ref/q0s-format", features = ["serde"] }
+q0video = { path = "../../../q0-ref/q0video" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }

@@ -1,8 +1,8 @@
-"""QlikView / Qlik Sense load script (.qvs, also scripts exported as .txt/.qlik).
+"""Fallback: QlikView / Qlik Sense load script (text .qvs that is clearly not a q0v, also .qlik).
 
-NOTE: `.qvs` does not exist in the q0idmation code base (checked every branch, tag and
-history of github.com/q0s0id/q0idmation); the established public meaning is the Qlik load
-script. If a `.qvs` file actually starts with a q0 magic, the q0 converters win by sniffing.
+`.qvs` is primarily the early name of q0idmation's `.q0v` media container, handled by
+`formats/q0v.py`. This parser only takes a `.qvs` whose content is plain text with Qlik
+script syntax (never anything starting with the Q0V magic or containing binary data).
 
 The parser is a real tokenizer (quotes '…' "…" […] `…`, comments // /* */ REM, dollar
 expansions $(…), INLINE blocks) + a statement splitter that knows Qlik's rules (control
@@ -748,13 +748,13 @@ QLIK_HINTS = re.compile(r"(?im)^\s*(///\$tab\b|SET\s+(ThousandSep|DecimalSep|Dat
 
 @register
 class QvsConverter:
-    id = "qvs"
-    name = "QlikView / Qlik Sense load script"
-    extensions = (".qvs",)
+    id = "qlik"
+    name = "QlikView / Qlik Sense load script (fallback for text .qvs)"
+    extensions = (".qlik",)
     description = "Qlik script: tabs, statements, LOAD fields/sources, SQL, variables, subs, includes, tables & lineage."
 
     def sniff(self, head, path):
-        if head[:4] in (b"Q0S\x00",) or head[:3] in (b"Q0S", b"Q1S"):
+        if head[:3].upper() in (b"Q0S", b"Q1S", b"Q0V"):
             return 0.0
         if b"\x00" in head[:2000] and not (head[:2] in (b"\xff\xfe", b"\xfe\xff")):
             return 0.0
@@ -767,7 +767,7 @@ class QvsConverter:
             return 0.8
         if hits and path.lower().endswith(".qvs"):
             return 0.6
-        return 0.1 if path.lower().endswith(".qvs") else 0.0
+        return 0.0
 
     def convert(self, data, path, opts) -> Report:
         rep = Report(self.id, self.name)
