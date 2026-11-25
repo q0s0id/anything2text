@@ -19,6 +19,16 @@ from ..imaging import stats_and_preview
 from ..markdown import esc, table
 from ..registry import register
 from .swf_avm import Abc, avm1_disassemble
+from .swf_avm1_decompile import decompile as avm1_decompile
+
+
+def _dis(code: bytes, base: int, enc: str) -> dict:
+    """Disassemble AVM1 bytecode and attach the rebuilt pseudocode (raw listing kept)."""
+    d = avm1_disassemble(code, base, enc)
+    dc = avm1_decompile(d)
+    d.update(pseudocode=dc["pseudocode"], pseudocode_unhandled=dc["unhandled"])
+    return d
+
 
 TAG_NAMES = {
     0: "End", 1: "ShowFrame", 2: "DefineShape", 4: "PlaceObject", 5: "RemoveObject", 6: "DefineBits", 7: "DefineButton",
@@ -261,7 +271,7 @@ def read_fill_styles_single(r: Rd, ver, morph):
     return f
 
 
-def read_shape_records(r: Rd, ver: int, fills: list, lines: list, num_fill_bits=None, num_line_bits=None):
+def read_shape_records(r: Rd, ver: int, fills: list, lines: list, num_fill_bits=None, num_line_bits=None, unit: float = 20):
     """Return list of paths: {fill0, fill1, line, d (SVG, px), edges}, plus new style tables."""
     bt = r.bits()
     if num_fill_bits is None:
@@ -275,7 +285,7 @@ def read_shape_records(r: Rd, ver: int, fills: list, lines: list, num_fill_bits=
 
     def start():
         nonlocal cur
-        cur = {"table": len(style_tables) - 1, "fill0": f0, "fill1": f1, "line": ln, "d": [f"M{x / 20:g} {y / 20:g}"], "edges": 0}
+        cur = {"table": len(style_tables) - 1, "fill0": f0, "fill1": f1, "line": ln, "d": [f"M{x / unit:g} {y / unit:g}"], "edges": 0}
         paths.append(cur)
 
     while True:
@@ -315,13 +325,13 @@ def read_shape_records(r: Rd, ver: int, fills: list, lines: list, num_fill_bits=
                 else:
                     dx, dy = bt.sb(n), 0
                 x, y = x + dx, y + dy
-                cur["d"].append(f"L{x / 20:g} {y / 20:g}")
+                cur["d"].append(f"L{x / unit:g} {y / unit:g}")
                 counts["lines"] += 1
             else:
                 cdx, cdy, adx, ady = bt.sb(n), bt.sb(n), bt.sb(n), bt.sb(n)
                 cx, cy = x + cdx, y + cdy
                 x, y = cx + adx, cy + ady
-                cur["d"].append(f"Q{cx / 20:g} {cy / 20:g} {x / 20:g} {y / 20:g}")
+                cur["d"].append(f"Q{cx / unit:g} {cy / unit:g} {x / unit:g} {y / unit:g}")
                 counts["curves"] += 1
             cur["edges"] += 1
     r.p = bt.align()
@@ -446,6 +456,41 @@ def sniff_image(b: bytes) -> str:
 
 # ------------------------------------------------------------------ text & fonts
 
+def read_glyph_shapes(r: Rd, base: int, offs: list, end: int, unit: float) -> list:
+    """Glyph outlines (SHAPE records without styles) as SVG path strings; "" for empty glyphs, None on error."""
+    out = []
+    for i, o in enumerate(offs):
+        try:
+            r.p = base + o
+            paths, _, _ = read_shape_records(r, 1, [], [], unit=unit)
+            out.append(" ".join(p["d"] for p in paths))
+        except Exception:
+            out.append(None)
+    return out
+
+
+def build_glyphs(d: dict) -> None:
+    """Merge outlines, code table and metrics into d["glyphs"] (one record per glyph)."""
+    paths = d.get("glyph_paths")
+    if not paths:
+        return
+    codes, adv, bounds = d.get("code_table") or [], d.get("advances") or [], d.get("glyph_bounds") or []
+    gl = []
+    for i, pth in enumerate(paths):
+        g = {"index": i}
+        if i < len(codes):
+            g["code"] = codes[i]
+            g["char"] = chr(codes[i]) if codes[i] >= 32 else f"\\x{codes[i]:02x}"
+        if i < len(adv):
+            g["advance"] = adv[i]
+        if i < len(bounds):
+            g["bounds"] = bounds[i]
+        g["path"] = pth
+        gl.append(g)
+    d["glyphs"] = gl
+    d["glyph_units"] = {"em_square": 1024, "note": "path coordinates in EM units (1024 per EM; DefineFont3 stored 20x finer, divided by 20), y down, baseline y=0; advances/ascent/descent/kerning/bounds in the same EM units"}
+
+
 def decode_font2(code: int, r: Rd) -> dict:
     cid = r.u16()
     fl = r.u8()
@@ -463,17 +508,22 @@ def decode_font2(code: int, r: Rd) -> dict:
     if n or (not fl & 0x80 and r.left() == (4 if wide_off else 2)):
         code_off = r.u32() if wide_off else r.u16()
         r.p = base + code_off
+    after_codes = None
     codes = [r.u16() if fl & 0x04 else r.u8() for _ in range(n)]
+    after_codes = r.p
     d["characters"] = "".join(chr(c) if c >= 32 else f"\\x{c:02x}" for c in codes)
     d["code_table"] = codes
     if fl & 0x80 and r.left() >= 6:
-        d["ascent"], d["descent"], d["leading"] = r.u16() / 20, r.u16() / 20, r.s16() / 20
-        d["advances"] = [r.s16() / 20 for _ in range(n)]
-        d["glyph_bounds"] = [r.rect() for _ in range(n)]
+        sc = 20 if code == 75 else 1  # metrics are in EM units (1024/EM; DefineFont3 stores 20480/EM)
+        d["ascent"], d["descent"], d["leading"] = r.u16() / sc, r.u16() / sc, r.s16() / sc
+        d["advances"] = [r.s16() / sc for _ in range(n)]
+        d["glyph_bounds"] = [{k: v * 20 / sc for k, v in r.rect().items()} for _ in range(n)]
         if r.left() >= 2:
             k = r.u16()
-            d["kerning"] = [{"left": r.u16() if fl & 4 else r.u8(), "right": r.u16() if fl & 4 else r.u8(), "adjust": r.s16() / 20} for _ in range(k)]
-    del offs
+            d["kerning"] = [{"left": r.u16() if fl & 4 else r.u8(), "right": r.u16() if fl & 4 else r.u8(), "adjust": r.s16() / sc} for _ in range(k)]
+    if n and offs:
+        d["glyph_paths"] = read_glyph_shapes(r, base, offs, len(r.b), 20 if code == 75 else 1)
+        build_glyphs(d)
     return d
 
 
@@ -609,7 +659,7 @@ def read_clip_actions(r: Rd, version: int, enc: str) -> list:
             rec["key_code"] = r.u8()
         code = r.b[r.p:start + size]
         r.p = start + size
-        rec["actions"] = avm1_disassemble(code, 0, enc)
+        rec["actions"] = _dis(code, 0, enc)
         out.append(rec)
     return out
 
@@ -675,7 +725,7 @@ def decode_button(code: int, r: Rd, version: int) -> dict:
         recs.append(rec)
     d["records"] = recs
     if code == 7:
-        d["actions"] = avm1_disassemble(r.bytes(), 0, r.enc)
+        d["actions"] = _dis(r.bytes(), 0, r.enc)
     elif act_start:
         r.p = act_start
         conds = []
@@ -691,7 +741,7 @@ def decode_button(code: int, r: Rd, version: int) -> dict:
                 c["key_press"] = key
             if cond & 1:
                 c["conditions"].append("over_down_to_idle")
-            c["actions"] = avm1_disassemble(r.b[r.p:end], 0, r.enc)
+            c["actions"] = _dis(r.b[r.p:end], 0, r.enc)
             conds.append(c)
             r.p = end
             if not size:
@@ -771,9 +821,9 @@ class SwfParser:
         elif code in (12, 59):
             if code == 59:
                 t["sprite_id"] = r.u16()
-            dis = avm1_disassemble(body[r.p:], base + r.p, self.enc)
+            dis = _dis(body[r.p:], base + r.p, self.enc)
             t["actions"] = dis
-            self.scripts.append({"where": where, "tag": t["name"], "offset": t["offset"], **({"sprite_id": t["sprite_id"]} if code == 59 else {}), "listing": dis["listing"]})
+            self.scripts.append({"where": where, "tag": t["name"], "offset": t["offset"], **({"sprite_id": t["sprite_id"]} if code == 59 else {}), "pseudocode": dis["pseudocode"], "unhandled": dis["pseudocode_unhandled"], "listing": dis["listing"]})
         elif code in (72, 82):
             if code == 82:
                 t["flags"] = r.u32()
@@ -857,6 +907,11 @@ class SwfParser:
             cid = r.u16()
             first = struct.unpack_from("<H", body, 2)[0] if len(body) >= 4 else 0
             d = {"id": cid, "glyph_count": first // 2}
+            if first >= 2 and first % 2 == 0:
+                base = r.p
+                offs = [r.u16() for _ in range(first // 2)]
+                d["glyph_paths"] = read_glyph_shapes(r, base, offs, len(body), 1)
+                build_glyphs(d)
             t.update(id=cid)
             self.fonts[cid] = d
             self.define(cid, "font", d)
@@ -871,6 +926,8 @@ class SwfParser:
             f = self.fonts.setdefault(fid, {"id": fid})
             f.update(name=name, code_table=codes, characters="".join(chr(c) for c in codes if c >= 32),
                      bold=bool(fl & 2), italic=bool(fl & 4), small_text=bool(fl & 0x20))
+            if f.get("glyph_paths") and len(codes) == len(f["glyph_paths"]):
+                build_glyphs(f)
             t.update(font_id=fid, font_name=name)
         elif code in (48, 75):
             d = decode_font2(code, r)
@@ -981,7 +1038,7 @@ class SwfParser:
             t.update(id=d["id"], records=len(d["records"]))
             self.define(d["id"], "button", d)
             for c in d.get("cond_actions", []) + ([{"actions": d["actions"], "conditions": ["release"]}] if "actions" in d else []):
-                self.scripts.append({"where": where, "tag": t["name"], "offset": t["offset"], "button_id": d["id"], "conditions": c["conditions"], "listing": c["actions"]["listing"]})
+                self.scripts.append({"where": where, "tag": t["name"], "offset": t["offset"], "button_id": d["id"], "conditions": c["conditions"], "pseudocode": c["actions"]["pseudocode"], "unhandled": c["actions"]["pseudocode_unhandled"], "listing": c["actions"]["listing"]})
         elif code == 17:
             t["button_id"] = r.u16()
             t["sounds"] = []
@@ -1231,7 +1288,7 @@ class SwfConverter:
         rep.data = {"header": hdr, "file_attributes": fa, "background": bg,
                     "metadata_xml": next((t["xml"] for t in tags if t["code"] == 77), None),
                     "characters": {str(k): v for k, v in sorted(P.chars.items())},
-                    "fonts": {str(k): {kk: vv for kk, vv in v.items() if kk not in ("code_table", "advances")} for k, v in P.fonts.items()},
+                    "fonts": {str(k): {kk: vv for kk, vv in v.items() if kk not in ("code_table", "advances", "glyphs", "glyph_paths", "glyph_bounds")} for k, v in P.fonts.items()},
                     "exports": {str(k): v for k, v in P.exports.items()}, "symbol_classes": {str(k): v for k, v in P.classes.items()},
                     "texts": P.texts, "avm1_scripts": P.scripts, "abc": P.abcs, "timeline": tl, "misc": P.misc, "tags": tags}
         from collections import Counter
@@ -1259,6 +1316,9 @@ class SwfConverter:
         S.append(("Library (characters)", table(lib, opts)))
         if P.texts:
             S.append(("Text", "\n".join(f"- #{t['id']} ({t['kind']}{', var ' + repr(t['variable']) if t.get('variable') else ''}): `{esc((t.get('text') or '').replace(chr(10), ' ⏎ ').replace(chr(13), ' ⏎ '))}`" for t in P.texts)))
+        fsec = _fonts_md(P.fonts)
+        if fsec:
+            S.append(("Fonts (glyph outlines)", fsec))
         S.append(("Timeline (root)", _timeline_md(tl)))
         for cid, ch in sorted(P.chars.items()):
             if ch["kind"] == "sprite":
@@ -1275,10 +1335,10 @@ class SwfConverter:
                           "Top colours: " + ", ".join(f"{c['rgba']} ({c['share']:.0%})" for c in im["top_colors"][:5]) + f"\n\n```text\n{im["ascii_preview"]}\n```"))
         for s in P.scripts:
             title = f"AVM1 {s['tag']} @{s['offset']} ({s['where']}" + (f", sprite {s['sprite_id']}" if "sprite_id" in s else "") + (f", button {s['button_id']} on {', '.join(s['conditions'])}" if "button_id" in s else "") + ")"
-            S.append((title, f"```text\n{s['listing']}\n```"))
+            S.append((title, _script_md(s)))
         for t in _walk_tags(tags):
             for ca in t.get("clip_actions", []) or []:
-                S.append((f"Clip actions on depth {t['depth']} ({', '.join(ca['events'])})", f"```text\n{ca['actions']['listing']}\n```"))
+                S.append((f"Clip actions on depth {t['depth']} ({', '.join(ca['events'])})", _script_md(ca["actions"])))
         for a in P.abcs:
             lines = [f"ABC {a['abc_version']}, {len(a['classes'])} classes, {len(a['methods'])} methods, {len(a['constant_pool']['strings'])} strings"]
             for c in a["classes"]:
@@ -1298,6 +1358,44 @@ class SwfConverter:
             S.append((f"ActionScript 3 — {a.get('name') or 'DoABC'} @{a['offset']}", "\n".join(lines) + ("\n\n```text\n" + "\n".join(code) + "\n```" if code else "")))
         S.append(("Tags", table([{k: (esc(str(v))[:120] if not isinstance(v, (int, float)) else v) for k, v in t.items() if k in ("offset", "name", "length", "id", "depth", "character_id", "instance_name", "name_arg", "label", "text", "font", "font_name", "color", "frame_count", "format")} for t in tags], opts)))
         rep._md_skip_full = True
+
+
+def _script_md(s: dict) -> str:
+    """Pseudocode first (with a note when parts could not be rebuilt), then the raw disassembly."""
+    un = s.get("unhandled", s.get("pseudocode_unhandled")) or []
+    pc = s.get("pseudocode")
+    head = ""
+    if pc is not None:
+        head = "Pseudocode" + (f" (partial — {len(un)} unhandled: " + "; ".join(un[:5]) + (" …" if len(un) > 5 else "") + ")" if un else "") + f":\n\n```actionscript\n{pc}\n```\n\nDisassembly:\n\n"
+    return head + f"```text\n{s['listing']}\n```"
+
+
+def _fonts_md(fonts: dict, budget: int = 3000) -> str:
+    """Compact glyph-outline summary: metrics line per font + first glyph paths up to `budget` chars (full paths: JSON fonts' glyphs[].path)."""
+    out = []
+    for fid, f in sorted(fonts.items()):
+        gl = f.get("glyphs")
+        if not gl:
+            continue
+        has = [g for g in gl if g.get("path")]
+        head = f"**Font #{fid} `{esc(str(f.get('name') or f.get('display_name') or ''))}`** — {len(gl)} glyphs ({len(has)} with outlines), EM 1024"
+        if "ascent" in f:
+            head += f", ascent {f['ascent']:g}, descent {f['descent']:g}, leading {f['leading']:g}"
+        if f.get("kerning"):
+            head += f", {len(f['kerning'])} kerning pairs"
+        lines, used, shown = [], 0, 0
+        for g in has:
+            ch = g.get("char", "?")
+            ln = f"{g['index']:4d} U+{g['code']:04X} {ch!r} adv={g.get('advance', '?')}  {g['path']}" if "code" in g else f"{g['index']:4d} adv={g.get('advance', '?')}  {g['path']}"
+            if used + len(ln) > budget and shown:
+                break
+            lines.append(ln)
+            used += len(ln)
+            shown += 1
+        if shown < len(has):
+            lines.append(f"... {len(has) - shown} more glyph paths omitted (full outlines in JSON: fonts/characters -> glyphs[].path)")
+        out.append(head + "\n\n```text\n" + "\n".join(lines) + "\n```")
+    return "\n\n".join(out)
 
 
 def _walk_tags(tags):
