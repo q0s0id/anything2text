@@ -13,10 +13,18 @@ python3 -m a2t.cli convert some_dir/ -o out/           # one report per file (un
 python3 -m a2t.cli convert some_dir/ --bundle -o out/  # one report for the whole folder
 python3 -m a2t.cli formats                             # list converters
 python3 -m a2t.cli sniff file.bin                      # which converter would be used
+python3 -m a2t convert x.swf -f html -o out/           # self-contained collapsible HTML (-f all = json+md+html)
+python3 -m a2t convert x.flp --summary-only            # just identification + summary
+python3 -m a2t convert x.fla --max-md-bytes 200000     # cap Markdown (marked truncation; JSON stays complete)
+python3 -m a2t --list-formats                          # converters with extensions + descriptions
+python3 -m a2t serve [--host 127.0.0.1] [--port 8765]  # local web UI: drop a file, get MD/JSON/HTML
 ```
 
 Options: `--blob-mode base64|hex|summary` (summary is NOT lossless), `--max-blob N`, `--md-preview N`,
 `--md-max-rows N`, `--pretty`, `-c <converter-id>` (force), `--no-bridge` (don't call q0dump).
+`--progress` (per-file progress on stderr; automatic when stderr is a TTY). Exit codes: 0 ok, 1 some file
+had conversion errors, 2 usage error / missing input, 3 unexpected failure. The web UI uses only the stdlib,
+binds to localhost by default, limits uploads (`--max-bytes`, default 64 MiB) and deletes them after conversion.
 
 ## Formats
 

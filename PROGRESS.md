@@ -1,6 +1,6 @@
 # anything2text — progress log
 
-Last updated: 2026-11-25 21:40 MSK (session 1). Test suite: `python3 -m pytest -q tests/` → **179 passed**.
+Last updated: 2026-11-25 22:08 MSK (session 1). Test suite: `python3 -m pytest -q tests/` → **187 passed**.
 
 ## Done
 
@@ -60,4 +60,4 @@ Last updated: 2026-11-25 21:40 MSK (session 1). Test suite: `python3 -m pytest -
 4. Native Python port of q1s v2 body decoding, differential-tested against q0dump on every gen/ sample.
 5. FLA binary: decode CPicFrame tails (durations, labels, tweens) using fla-decoder docs; Media sound → WAV info.
 6. (done: JSON/JSONL/XML/CSV/TSV/INI/TOML/YAML structured text) — next: SQLite; ELF/PE headers.
-7. CLI polish: `--summary-only`, `--max-md-bytes`, HTML output, progress for directories.
+7. (done: `--summary-only`, `--max-md-bytes`, `-f html|all` (src/a2t/html.py), `--progress`, `--list-formats`, exit codes 0/1/2/3; stdlib web UI `python3 -m a2t serve` in src/a2t/web.py; tests/test_cli.py + tests/test_web.py — suite 187 passed).
