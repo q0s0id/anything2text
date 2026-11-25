@@ -805,15 +805,106 @@ class JpegConverter:
 
 # ------------------------------------------------------------------ RIFF
 
-WAVE_FORMATS = {1: "PCM", 2: "MS ADPCM", 3: "IEEE float", 6: "A-law", 7: "µ-law", 0x11: "IMA ADPCM", 0x55: "MP3", 0xFFFE: "extensible"}
+WAVE_FORMATS = {1: "PCM", 2: "MS ADPCM", 3: "IEEE float", 6: "A-law", 7: "µ-law", 0x11: "IMA ADPCM", 0x55: "MP3",
+                0x0270: "ATRAC3", 0xFFFE: "extensible"}
+# WAVEFORMATEXTENSIBLE SubFormat: on-disk GUID is Data1/Data2/Data3 little-endian, Data4 raw.
+_MS_GUID_TAIL = bytes.fromhex("00001000800000aa00389b71")  # {xxxxxxxx-0000-0010-8000-00AA00389B71}
+WAVE_SUBFORMATS = {
+    bytes.fromhex("01000000") + _MS_GUID_TAIL: "PCM",
+    bytes.fromhex("03000000") + _MS_GUID_TAIL: "IEEE float",
+    bytes.fromhex("06000000") + _MS_GUID_TAIL: "A-law",
+    bytes.fromhex("07000000") + _MS_GUID_TAIL: "µ-law",
+    bytes.fromhex("70020000") + _MS_GUID_TAIL: "ATRAC3",
+    # Sony ATRAC3plus {E923AABF-CB58-4471-A119-FFFA01E4CE62}
+    bytes.fromhex("bfaa23e958cb7144a119fffa01e4ce62"): "ATRAC3plus",
+}
 INFO_TAGS = {"INAM": "title", "IART": "artist", "IPRD": "album", "ICMT": "comment", "ICRD": "date", "IGNR": "genre", "ISFT": "software",
              "ICOP": "copyright", "ITRK": "track", "IENG": "engineer", "ISBJ": "subject", "IKEY": "keywords"}
+
+
+def guid_string(g: bytes) -> str:
+    d1, d2, d3 = struct.unpack_from("<IHH", g)
+    return f"{{{d1:08X}-{d2:04X}-{d3:04X}-{g[8:10].hex().upper()}-{g[10:16].hex().upper()}}}"
+
+
+def decode_extensible_fmt(body: bytes) -> dict:
+    """WAVEFORMATEXTENSIBLE starting at the 18-byte WAVEFORMATEX (body[16] is already bits; extra at 18)."""
+    union, mask = struct.unpack_from("<HI", body, 18)
+    guid = body[24:40]
+    name = WAVE_SUBFORMATS.get(guid)
+    out = {"channel_mask": f"{mask:#x}", "subformat_guid": guid_string(guid)}
+    if name:
+        out["subformat"] = name
+    if guid[4:] == _MS_GUID_TAIL:
+        tag = struct.unpack_from("<I", guid)[0]
+        out["subformat_ms_tag"] = tag
+        out["subformat"] = out.get("subformat") or WAVE_FORMATS.get(tag, f"0x{tag:04x}")
+    codec = out.get("subformat")
+    bits = struct.unpack_from("<H", body, 14)[0]
+    # The union is wValidBitsPerSample for PCM, wSamplesPerBlock for compressed (ATRAC3/plus uses 1024 or 2048).
+    if codec in ("ATRAC3", "ATRAC3plus") or (bits == 0 and union >= 256):
+        out["samples_per_block"] = union
+    else:
+        out["valid_bits"] = union
+    extra = body[40:]
+    if extra:
+        if codec == "ATRAC3plus" and len(extra) >= 4:
+            unk, cfg = struct.unpack_from("<HH", extra)
+            tail = {"unknown": unk, "config": f"0x{cfg:04x}"}
+            if extra[4:]:
+                tail["reserved"] = extra[4:].hex() if extra[4:].strip(b"\0") else "0" * (len(extra) - 4) * 2
+                if not extra[4:].strip(b"\0"):
+                    tail["reserved_bytes"] = len(extra) - 4
+            out["atrac3plus"] = tail
+        else:
+            out["fmt_extra"] = extra.hex()
+    return out
+
+
+def wav_audio_label(fmt: dict) -> str:
+    """Keep PCM labels stable ('PCM 8000 Hz, 16-bit, 2 ch'); omit '0-bit' for compressed codecs."""
+    name = fmt.get("subformat") or fmt["format"]
+    bits = fmt.get("bits_per_sample") or 0
+    parts = [f"{name} {fmt['sample_rate']} Hz"]
+    if bits:
+        parts.append(f"{bits}-bit")
+    parts.append(f"{fmt['channels']} ch")
+    if fmt.get("samples_per_block"):
+        parts.append(f"{fmt['samples_per_block']} samples/block")
+    return parts[0] + (", " + ", ".join(parts[1:]) if parts[1:] else "")
+
+
+def wav_duration(fmt: dict, data_len: int, fact: dict | None) -> dict:
+    sr = fmt.get("sample_rate") or 0
+    br = fmt.get("byte_rate") or 0
+    align = fmt.get("block_align") or 0
+    spb = fmt.get("samples_per_block")
+    out = {}
+    if br:
+        out["duration_from_byte_rate_s"] = round(data_len / br, 6)
+    if spb and align and sr:
+        blocks = data_len // align
+        out["data_blocks"] = blocks
+        out["samples_from_blocks"] = blocks * spb
+        out["duration_from_blocks_s"] = round(blocks * spb / sr, 6)
+        if data_len % align:
+            out["data_trailing_bytes"] = data_len % align
+    if fact and fact.get("sample_frames") and sr:
+        out["duration_s"] = round(fact["sample_frames"] / sr, 6)
+        if fact.get("skip_samples"):
+            out["skip_samples"] = fact["skip_samples"]
+            out["duration_after_skip_s"] = round(max(fact["sample_frames"] - fact["skip_samples"], 0) / sr, 6)
+    elif "duration_from_blocks_s" in out:
+        out["duration_s"] = out["duration_from_blocks_s"]
+    elif "duration_from_byte_rate_s" in out:
+        out["duration_s"] = out["duration_from_byte_rate_s"]
+    return out
 
 
 def pcm_stats(fmt: dict, data: bytes) -> dict:
     ch, bits, tag = fmt["channels"], fmt["bits_per_sample"], fmt["format_tag"]
     if tag == 0xFFFE:
-        tag = fmt.get("subformat_tag", 1)
+        tag = fmt.get("subformat_ms_tag") or 0
     if tag not in (1, 3) or bits not in (8, 16, 24, 32) or not ch:
         return {}
     bps = bits // 8
@@ -871,8 +962,8 @@ def pcm_stats(fmt: dict, data: bytes) -> dict:
 class RiffConverter:
     id = "riff"
     name = "RIFF container (WAV / AVI / WEBP / other)"
-    extensions = (".wav", ".wave", ".avi", ".webp", ".ani", ".rmi", ".sf2", ".dls")
-    description = "Chunk tree with offsets; WAV fmt/fact/cue/smpl/LIST INFO decoded, duration, per-channel peak/RMS, loudness sparkline."
+    extensions = (".wav", ".wave", ".at3", ".avi", ".webp", ".ani", ".rmi", ".sf2", ".dls")
+    description = "Chunk tree with offsets; WAV fmt/fact/cue/smpl/LIST INFO decoded (incl. WAVEFORMATEXTENSIBLE + ATRAC3/ATRAC3plus), duration, per-channel peak/RMS, loudness sparkline."
 
     def sniff(self, head, path):
         if head[:4] in (b"RIFF", b"RIFX", b"RF64") and head[8:12] != b"RMID":
@@ -885,9 +976,10 @@ class RiffConverter:
         info: dict = {}
         fmt = None
         audio = None
+        fact = None
 
         def walk(start, end, depth=0):
-            nonlocal fmt, audio
+            nonlocal fmt, audio, fact
             out, p = [], start
             while p + 8 <= end:
                 cid = data[p:p + 4].decode("latin-1")
@@ -907,17 +999,31 @@ class RiffConverter:
                     fmt = {"format_tag": tag, "format": WAVE_FORMATS.get(tag, f"0x{tag:04x}"), "channels": chn, "sample_rate": sr,
                            "byte_rate": br, "block_align": align, "bits_per_sample": bits}
                     if tag == 0xFFFE and len(body) >= 40:
-                        vb, mask = struct.unpack_from("<HI", body, 18)
-                        fmt.update(valid_bits=vb, channel_mask=f"{mask:#x}", subformat_tag=struct.unpack_from("<H", body, 24)[0],
-                                   subformat_guid=body[24:40].hex())
+                        fmt.update(decode_extensible_fmt(body))
+                        if fmt.get("subformat"):
+                            fmt["format"] = fmt["subformat"]
+                    elif tag == 0x0270 and len(body) > 16:
+                        fmt["samples_per_block"] = 1024
+                        if len(body) > 18:
+                            fmt["fmt_extra"] = body[18:].hex()
                     c["decoded"] = fmt
                 elif cid == "data":
                     c["data"] = Blob(body, p + 8, "sample data")
                     if fmt:
-                        audio = {"duration_s": round(len(body) / fmt["byte_rate"], 6) if fmt["byte_rate"] else None, **pcm_stats(fmt, body)}
+                        audio = {**wav_duration(fmt, len(body), fact), **pcm_stats(fmt, body)}
                         c["decoded"] = audio
                 elif cid == "fact" and len(body) >= 4:
-                    c["decoded"] = {"sample_frames": struct.unpack_from("<I", body)[0]}
+                    fact = {"sample_frames": struct.unpack_from("<I", body)[0]}
+                    if len(body) >= 8:
+                        # 8-byte ATRAC fact (typical PSP): sample count + skip/delay (often 1024 or 2048).
+                        fact["skip_samples"] = struct.unpack_from("<I", body, 4)[0]
+                    if len(body) >= 12:
+                        # 12-byte late ATRAC fact: sample count, unused/base skip, skip with implicit 184.
+                        fact["base_skip_samples"] = fact["skip_samples"]
+                        fact["skip_samples"] = struct.unpack_from("<I", body, 8)[0]
+                    if len(body) > 12:
+                        fact["trailing"] = body[12:].hex()
+                    c["decoded"] = fact
                 elif cid == "cue " and len(body) >= 4:
                     n = struct.unpack_from("<I", body)[0]
                     c["decoded"] = {"cues": [dict(zip(("id", "position", "chunk", "chunk_start", "block_start", "sample_offset"),
@@ -966,10 +1072,20 @@ class RiffConverter:
             rep.warn(f"{len(data) - end} bytes after the RIFF chunk")
         rep.data = {"form": form, "riff_length": riff_len, "chunks": chunks, "info": info}
         rep.summary = {"form": form, "chunks": [c["id"] for c in chunks], **({"title": info["title"]} if info.get("title") else {})}
+        # If 'fact' followed 'data', recompute duration now that fact is known.
+        if fmt and fact and audio is not None:
+            data_len = next((c["length"] for c in chunks if c["id"] == "data"), 0)
+            audio.update(wav_duration(fmt, data_len, fact))
+            for c in chunks:
+                if c["id"] == "data" and isinstance(c.get("decoded"), dict):
+                    c["decoded"].update({k: audio[k] for k in audio if k != "envelope_sparkline"})
+                    break
         if fmt:
-            rep.summary.update({"audio": f"{fmt['format']} {fmt['sample_rate']} Hz, {fmt['bits_per_sample']}-bit, {fmt['channels']} ch"})
+            rep.summary.update({"audio": wav_audio_label(fmt)})
         if audio:
-            rep.summary.update({k: audio[k] for k in ("duration_s", "peak_dbfs", "rms_dbfs") if k in audio})
+            keep = ("duration_s", "duration_from_blocks_s", "duration_after_skip_s", "data_blocks",
+                    "skip_samples", "peak_dbfs", "rms_dbfs")
+            rep.summary.update({k: audio[k] for k in keep if k in audio})
         def rows(cs, d=0):
             for c in cs:
                 yield {"offset": c["offset"], "chunk": "  " * d + c["id"] + (f" ({c['list_type']})" if "list_type" in c else ""), "length": c["length"],

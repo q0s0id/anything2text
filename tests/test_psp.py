@@ -185,6 +185,20 @@ def test_cso_zso_decompress_to_original_iso():
     assert first["offset"] == 24 + 4 * 55 and first["flag"] is False
 
 
+def test_cso_header_size_zero_is_accepted():
+    """Some CISO tools (including a real 403 MiB PSP UMD CSO) write header_size 0, not 0x18."""
+    d = bytearray(load("game.cso"))
+    assert struct.unpack_from("<I", d, 4)[0] == 0x18
+    struct.pack_into("<I", d, 4, 0)
+    iso = load("game.iso")
+    sha = hashlib.sha256(iso).hexdigest()
+    rep = convert_bytes(bytes(d), "game.cso")
+    assert rep.format_id == "cso" and not rep.errors and not rep.warnings
+    assert rep.data["header"]["header_size"] == 0
+    assert rep.summary["decompressed_sha256"] == sha and rep.summary["index_consistent"]
+    assert rep.summary["psp"]["title"] == "A2T Test Game"
+
+
 def test_zso_with_alignment_and_pure_lz4(monkeypatch):
     monkeypatch.setattr(psp, "_lz4block", None)
     iso = load("game.iso")

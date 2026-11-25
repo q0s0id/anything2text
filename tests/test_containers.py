@@ -120,3 +120,53 @@ def test_corrupted_media_does_not_crash():
             r = convert_bytes(b[:cut], n)
             json.dumps(r.to_json())
             render(r)
+
+
+def _atrac3plus_wav(frames=2, sample_rate=44100, sample_frames=3000, skip=2048, block_align=744):
+    """Minimal synthetic ATRAC3plus WAV (WAVEFORMATEXTENSIBLE). Payload is dummy bytes, not real audio."""
+    guid = bytes.fromhex("bfaa23e958cb7144a119fffa01e4ce62")
+    samples_per_block = 2048
+    byte_rate = int(block_align * sample_rate / samples_per_block)
+    fmt = struct.pack("<HHIIHHHHI", 0xFFFE, 2, sample_rate, byte_rate, block_align, 0, 34, samples_per_block, 3)
+    fmt += guid + struct.pack("<HHII", 1, 0x5C28, 0, 0)
+    assert len(fmt) == 52
+    fact = struct.pack("<II", sample_frames, skip)
+    payload = bytes((i * 17) & 0xFF for i in range(block_align * frames))
+    chunks = (b"fmt " + struct.pack("<I", len(fmt)) + fmt
+              + b"fact" + struct.pack("<I", 8) + fact
+              + b"data" + struct.pack("<I", len(payload)) + payload)
+    return b"RIFF" + struct.pack("<I", 4 + len(chunks)) + b"WAVE" + chunks
+
+
+def test_wav_atrac3plus_extensible():
+    # Reproduces the SND0.AT3 layout from a real PSP UMD (fmt 52, GUID, fact 8) without any game audio.
+    data = _atrac3plus_wav()
+    r = convert_bytes(data, "SND0.AT3")
+    assert r.format_id == "riff" and not r.errors
+    fmt = next(c["decoded"] for c in r.data["chunks"] if c["id"] == "fmt ")
+    fact = next(c["decoded"] for c in r.data["chunks"] if c["id"] == "fact")
+    audio = next(c["decoded"] for c in r.data["chunks"] if c["id"] == "data")
+    assert fmt["format"] == "ATRAC3plus" and fmt["subformat"] == "ATRAC3plus"
+    assert fmt["format_tag"] == 0xFFFE and fmt["bits_per_sample"] == 0
+    assert fmt["samples_per_block"] == 2048 and "valid_bits" not in fmt
+    assert fmt["subformat_guid"] == "{E923AABF-CB58-4471-A119-FFFA01E4CE62}"
+    assert "subformat_tag" not in fmt  # must not treat the GUID's first words as a format tag
+    assert fmt["channel_mask"] == "0x3"
+    assert fmt["atrac3plus"]["unknown"] == 1 and fmt["atrac3plus"]["config"] == "0x5c28"
+    assert fact["sample_frames"] == 3000 and fact["skip_samples"] == 2048
+    assert audio["data_blocks"] == 2 and audio["samples_from_blocks"] == 4096
+    assert r.summary["audio"] == "ATRAC3plus 44100 Hz, 2 ch, 2048 samples/block"
+    assert "0-bit" not in r.summary["audio"] and "extensible" not in r.summary["audio"]
+    assert r.summary["duration_s"] == round(3000 / 44100, 6)
+    assert r.summary["duration_from_blocks_s"] == round(4096 / 44100, 6)
+    assert r.summary["skip_samples"] == 2048
+    assert r.summary["duration_after_skip_s"] == round((3000 - 2048) / 44100, 6)
+    # classic ATRAC3 (format tag 0x0270) is named too
+    body = struct.pack("<HHIIHH", 0x0270, 2, 44100, 16537, 384, 0) + b"\x0e\x00" + b"\x00" * 14
+    payload = bytes(384)
+    chunks = b"fmt " + struct.pack("<I", len(body)) + body + b"data" + struct.pack("<I", 384) + payload
+    at3 = b"RIFF" + struct.pack("<I", 4 + len(chunks)) + b"WAVE" + chunks
+    r2 = convert_bytes(at3, "x.wav")
+    fmt2 = next(c["decoded"] for c in r2.data["chunks"] if c["id"] == "fmt ")
+    assert fmt2["format"] == "ATRAC3" and fmt2["samples_per_block"] == 1024
+    assert "0-bit" not in r2.summary["audio"]

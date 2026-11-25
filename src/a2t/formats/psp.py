@@ -1128,7 +1128,8 @@ def psp_disc_info(pvd: dict, listing: list, bodies: dict, dirs: list) -> dict | 
     cat = sfo.get("category")
     kind = "UMD video" if "UMD_VIDEO/" in by or cat == "UV" else "UMD audio" if cat == "UA" else "UMD game"
     info["summary"] = {k: v for k, v in (("platform", f"Sony PSP ({kind})"), ("title", sfo.get("title")), ("disc_id", disc_id),
-                                         ("disc_version", sfo.get("disc_version")), ("category", cat),
+                                         ("disc_version", sfo.get("disc_version")), ("app_version", sfo.get("app_version")),
+                                         ("category", cat),
                                          ("region", sfo.get("region")), ("firmware_required", sfo.get("firmware_required")),
                                          ("parental_level", sfo.get("parental_level")),
                                          ("umd_content_type", umd.get("content_type")), ("disc_number", umd.get("disc_number")))
