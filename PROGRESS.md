@@ -49,8 +49,8 @@ Last updated: 2026-11-25 22:08 MSK (session 1). Test suite: `python3 -m pytest -
 
 - q0: native (bridge-free) decoding of the q1s v2+ body is not ported; without `bin/q0dump` the body is a raw blob.
   `.q7s` themes and `.q0build` profiles: done in src/a2t/formats/q7s.py (2026-11-25), see TODO #1.
-  `.qx`/`.q0ex` plugins are q0ex source text (like .q0l: no converter). QIR is only auto-detected for `.qir`
-  names (trailer is at the end); a bundle appended to an exe/AppImage is now detected by its trailer (no `-f qir` needed).
+  `.qx`/`.q0ex` plugins are q0ex source text (like .q0l: no converter). QIR: `.qir` files by name; any other
+  file (e.g. a bundle appended to an exe/AppImage) is detected by its trailer (no `-f qir` needed).
 - QVM: disassembly is a linear sweep (correct for compiler output; hand-crafted data hidden behind jumps is shown as
   instructions anyway).
 - q0v: frame pixels are decoded within a 12 Mpixel budget per file (beyond that: offset, length, sha256 only).
