@@ -197,3 +197,19 @@ def test_converter_attaches_native_v2_without_bridge(path):
     q0v = [a for a in d["project"]["assets"] if "Q0v" in a]
     assert len(rep.children) == len(q0v)
     assert render(rep)
+
+
+def test_rig_pose_drivers_mirror_pairs_variants_native():
+    # tools/gen_q0_rig_tail.py: read_rig_asset tail (pose drivers, mirror pairs, variant sets) — no bridge needed
+    p = os.path.join(SAMPLES, "q0", "gen", "rig_tail.q1s")
+    proj = native(p)["project"]
+    rig = next(a["Rig"] for a in proj["assets"] if "Rig" in a)
+    assert [d["mode"] for d in rig["pose_drivers"]] == ["Override", "Additive"]
+    assert rig["pose_drivers"][1]["weight_min"] == 0.25
+    assert rig["mirror_pairs"][1] == {"left": {"NodeRotation": 2}, "right": {"NodeRotation": 3}, "multiplier": -1.0, "offset": 0.125}
+    assert rig["variants"][0]["choices"] == [{"name": "plain", "target": {"Asset": 1}}, {"name": "fancy", "target": {"Q0rg": 2}}]
+    assert rig["variants"][1]["instance_id"] == 102
+    kinds = [next(iter(d)) for d in rig["deformers"]]
+    assert kinds == ["Skin", "Bend", "Cage"]
+    assert rig["deformers"][1]["Bend"]["axis_end"] == {"x": 10.0, "y": 2.5}
+    assert rig["deformers"][2]["Cage"]["controls"] == [1, 5, 7, 8]

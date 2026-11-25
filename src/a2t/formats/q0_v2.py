@@ -1537,13 +1537,11 @@ def read_rig_property_ref(c: Cursor) -> dict:  # v2.rs 8804
 
 
 def read_rig_asset(c: Cursor, asset_id: int, version: int, start: int) -> dict:  # v2.rs 8483 (partial)
-    """Header, nodes, controls, constraints, channels, drivers, poses, deformers ported; any other rig section still raises Unported at the asset start."""
+    """Full port: header, nodes, controls, constraints, channels, drivers, poses, deformers, pose drivers, mirror pairs, variants."""
     owner = c.read_u16()
     counts = [c.read_u16() for _ in range(6)]  # nodes, controls, constraints, channels, drivers, poses
     counts.append(c.read_u16() if version >= 17 else 0)  # Q1S_VERSION_RIG_DEFORMERS
     counts += [c.read_u16() for _ in range(3)] if version >= 18 else [0, 0, 0]  # RIG_POSE_VARIANTS
-    if any(counts[7:]):
-        raise Unported("asset:Rig sections after deformers (read_rig_asset v2.rs 8731-8803)", start)
     nodes = []
     for _ in range(counts[0]):
         nid, name = c.read_u16(), c.read_string_u16()
@@ -1656,8 +1654,38 @@ def read_rig_asset(c: Cursor, asset_id: int, version: int, start: int) -> dict: 
         else:
             raise V2Error("invalid rig deformer kind")
     return {"asset_id": asset_id, "owner_q0rg_id": owner, "nodes": nodes, "controls": controls,
-            "constraints": constraints, "channels": channels, "drivers": drivers, "poses": poses, "deformers": deformers, "pose_drivers": [], "mirror_pairs": [],
-            "variants": []}
+            "constraints": constraints, "channels": channels, "drivers": drivers, "poses": poses, "deformers": deformers,
+            **read_rig_tail(c, counts[7], counts[8], counts[9])}
+
+
+def read_rig_tail(c: Cursor, n_pose_drivers: int, n_mirror: int, n_variants: int) -> dict:  # v2.rs read_rig_asset after deformers
+    pose_drivers = []
+    for _ in range(n_pose_drivers):
+        d = {"driver_id": c.read_u16(), "source_control": c.read_u16(), "pose_id": c.read_u16()}
+        d["source_min"], d["source_max"], d["weight_min"], d["weight_max"] = (_f(c) for _ in range(4))
+        m = c.read_u8()
+        if m > 1:
+            raise V2Error("invalid rig pose blend mode")
+        d["mode"] = ("Override", "Additive")[m]
+        pose_drivers.append(d)
+    mirror_pairs = []
+    for _ in range(n_mirror):
+        left = read_rig_property_ref(c)
+        right = read_rig_property_ref(c)
+        mirror_pairs.append({"left": left, "right": right, "multiplier": _f(c), "offset": _f(c)})
+    variants = []
+    for _ in range(n_variants):
+        v = {"variant_id": c.read_u16(), "name": c.read_string_u16(), "instance_id": c.read_u32(), "source_control": c.read_u16()}
+        choices = []
+        for _ in range(c.read_u16()):
+            name = c.read_string_u16()
+            kind, i = c.read_u8(), c.read_u16()
+            if kind > 1:
+                raise V2Error("invalid rig variant target kind")
+            choices.append({"name": name, "target": {("Asset", "Q0rg")[kind]: i}})
+        v["choices"] = choices
+        variants.append(v)
+    return {"pose_drivers": pose_drivers, "mirror_pairs": mirror_pairs, "variants": variants}
 
 
 # ---------------------------------------------------------------- body
