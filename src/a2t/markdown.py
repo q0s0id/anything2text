@@ -171,7 +171,7 @@ def render(rep: Report, opts: Options | None = None, level: int = 1) -> str:
         out.append("")
     for title, text in rep.markdown_sections:
         out.append(f"{h}# {title}\n\n{text}\n")
-    if rep.data not in (None, {}, []):
+    if rep.data not in (None, {}, []) and not getattr(rep, "_md_skip_full", False):
         out.append(f"{h}# Full detail\n")
         out.append(render_value(rep.data, opts, depth=level))
         out.append("")

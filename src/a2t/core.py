@@ -111,6 +111,7 @@ class Report:
     stats: dict = field(default_factory=dict)
     markdown_sections: list = field(default_factory=list)  # list[(title, markdown_text)]
     children: list = field(default_factory=list)  # nested reports (archives etc.)
+    _md_skip_full: bool = False  # converter already rendered every detail in markdown_sections
 
     def warn(self, msg: str) -> None:
         self.warnings.append(msg)
