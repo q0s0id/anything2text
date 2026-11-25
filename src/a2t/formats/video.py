@@ -812,3 +812,364 @@ def _strip_private(boxes):
         for en in (b.get("decoded") or {}).get("entries", []) if isinstance(b.get("decoded"), dict) else []:
             if isinstance(en, dict):
                 _strip_private(en.get("children", []))
+
+
+# ------------------------------------------------------------------ FLV
+
+FLV_SOUND = {0: "Linear PCM (platform endian)", 1: "ADPCM", 2: "MP3", 3: "Linear PCM (little endian)", 4: "Nellymoser 16 kHz mono",
+             5: "Nellymoser 8 kHz mono", 6: "Nellymoser", 7: "G.711 A-law", 8: "G.711 mu-law", 10: "AAC", 11: "Speex", 14: "MP3 8 kHz", 15: "Device-specific"}
+FLV_VIDEO = {1: "JPEG", 2: "Sorenson H.263", 3: "Screen video", 4: "On2 VP6", 5: "On2 VP6 with alpha", 6: "Screen video v2", 7: "AVC (H.264)",
+             12: "HEVC (H.265, ext)", 13: "AV1 (ext)"}
+FLV_FRAME = {1: "keyframe", 2: "inter frame", 3: "disposable inter frame", 4: "generated keyframe", 5: "video info/command"}
+
+
+class AmfError(Exception):
+    pass
+
+
+def amf0(b: bytes, p: int, depth: int = 0):
+    if p >= len(b):
+        raise AmfError(f"AMF0 value truncated at {p}")
+    t = b[p]; p += 1
+    if t == 0:
+        return struct.unpack_from(">d", b, p)[0], p + 8
+    if t == 1:
+        return bool(b[p]), p + 1
+    if t in (2, 4):
+        n = struct.unpack_from(">H", b, p)[0]
+        return b[p + 2:p + 2 + n].decode("utf-8", "replace"), p + 2 + n
+    if t == 12:
+        n = struct.unpack_from(">I", b, p)[0]
+        return b[p + 4:p + 4 + n].decode("utf-8", "replace"), p + 4 + n
+    if t in (3, 8, 16):
+        if t == 8:
+            p += 4
+        if t == 16:
+            n = struct.unpack_from(">H", b, p)[0]; p += 2 + n
+        obj = {}
+        while p + 3 <= len(b):
+            n = struct.unpack_from(">H", b, p)[0]
+            if n == 0 and b[p + 2] == 9:
+                return obj, p + 3
+            k = b[p + 2:p + 2 + n].decode("utf-8", "replace"); p += 2 + n
+            obj[k], p = amf0(b, p, depth + 1)
+        return obj, p  # missing end marker (tolerated)
+    if t in (5, 6):
+        return None, p
+    if t == 7:
+        return {"reference": struct.unpack_from(">H", b, p)[0]}, p + 2
+    if t == 10:
+        n = struct.unpack_from(">I", b, p)[0]; p += 4
+        arr = []
+        for _ in range(n):
+            v, p = amf0(b, p, depth + 1); arr.append(v)
+        return arr, p
+    if t == 11:
+        ms, tz = struct.unpack_from(">dh", b, p)
+        return {"date_ms": ms, "tz_min": tz}, p + 10
+    raise AmfError(f"unknown AMF0 type {t} at {p - 1}")
+
+
+@register
+class FlvConverter:
+    id = "flv"
+    name = "Flash Video (FLV)"
+    extensions = (".flv",)
+    description = "Header, every tag with timestamps, audio/video codec ids, AMF0 onMetaData, keyframes, PreviousTagSize checks."
+
+    def sniff(self, head, path):
+        if head[:3] == b"FLV" and len(head) >= 9 and head[3] in (1, 2) and struct.unpack_from(">I", head, 5)[0] >= 9:
+            return 0.95
+        return 0.0
+
+    def convert(self, data, path, opts) -> Report:
+        rep = Report(self.id, self.name)
+        d = data
+        flags = d[4]
+        hsize = struct.unpack_from(">I", d, 5)[0]
+        header = {"version": d[3], "has_audio": bool(flags & 4), "has_video": bool(flags & 1), "header_size": hsize}
+        if hsize > 9:
+            header["extra"] = Blob(d[9:hsize], 9)
+        p = hsize
+        tags, scripts = [], []
+        prev_expected = 0
+        stats = {"audio": Counter(), "video": Counter()}
+        keyframes = []
+        first_audio = first_video = None
+        last_ts = 0
+        bytes_by = Counter()
+        while p < len(d):
+            if p + 4 > len(d):
+                rep.warn(f"truncated PreviousTagSize at offset {p}")
+                rep.unparsed.append(Blob(d[p:], p, "truncated PreviousTagSize")); break
+            pts = struct.unpack_from(">I", d, p)[0]
+            if pts != prev_expected:
+                rep.warn(f"PreviousTagSize at offset {p} is {pts}, expected {prev_expected}")
+            p += 4
+            if p == len(d):
+                break
+            if p + 11 > len(d):
+                rep.warn(f"truncated tag header at offset {p}")
+                rep.unparsed.append(Blob(d[p:], p, "truncated tag header")); break
+            tt = d[p] & 0x1F
+            filt = bool(d[p] & 0x20)
+            size = int.from_bytes(d[p + 1:p + 4], "big")
+            ts = int.from_bytes(d[p + 4:p + 7], "big") | d[p + 7] << 24
+            sid = int.from_bytes(d[p + 8:p + 11], "big")
+            body = d[p + 11:p + 11 + size]
+            tag = {"offset": p, "type": {8: "audio", 9: "video", 18: "script"}.get(tt, f"unknown({tt})"), "size": size, "timestamp_ms": ts}
+            if filt:
+                tag["encrypted"] = True
+            if sid:
+                tag["stream_id"] = sid
+            if len(body) < size:
+                rep.warn(f"tag at offset {p} declares {size} bytes but only {len(body)} remain (truncated)")
+                tag["truncated"] = True
+            if tt == 8 and body:
+                fmt = body[0] >> 4
+                a = {"sound_format": fmt, "codec": FLV_SOUND.get(fmt, str(fmt)), "rate": [5512, 11025, 22050, 44100][body[0] >> 2 & 3],
+                     "bits": 16 if body[0] & 2 else 8, "channels": 2 if body[0] & 1 else 1}
+                if fmt == 10 and len(body) > 1:
+                    a["aac_packet_type"] = "sequence header" if body[1] == 0 else "raw"
+                    if body[1] == 0 and len(body) >= 4:
+                        v = int.from_bytes(body[2:4], "big")
+                        a["audio_specific_config"] = {"object_type": v >> 11, "profile": AAC_OBJ.get(v >> 11), "sample_rate": AAC_RATES[(v >> 7) & 15] if (v >> 7 & 15) < 13 else None, "channel_config": (v >> 3) & 15}
+                tag.update(a)
+                stats["audio"][a["codec"]] += 1
+                first_audio = first_audio or a
+                tag["payload"] = {"offset": p + 12, "size": max(0, len(body) - 1)}
+            elif tt == 9 and body:
+                ft, cid = body[0] >> 4, body[0] & 15
+                v = {"frame_type": FLV_FRAME.get(ft & 7, str(ft)), "codec_id": cid, "codec": FLV_VIDEO.get(cid, str(cid))}
+                if ft & 8:
+                    v["enhanced_rtmp_fourcc"] = fourcc(body[1:5]); v["codec"] = v["enhanced_rtmp_fourcc"]; v["packet_type"] = cid
+                elif cid in (7, 12) and len(body) >= 5:
+                    v["avc_packet_type"] = ["sequence header", "NALU", "end of sequence"][body[1]] if body[1] < 3 else body[1]
+                    v["composition_time_ms"] = int.from_bytes(body[2:5], "big", signed=True)
+                    if body[1] == 0:
+                        try:
+                            v["avcC"] = decode_avcc(body[5:])
+                        except (IndexError, struct.error):
+                            v["avcC_error"] = "truncated"
+                elif cid == 2 and len(body) >= 9:
+                    # Sorenson H.263 picture header: 17-bit start code, version 5, temporal ref 8, size 3
+                    bits = int.from_bytes(body[1:9], "big")
+                    sz = (bits >> (64 - 30 - 3)) & 7
+                    fixed = {2: (352, 288), 3: (176, 144), 4: (128, 96), 5: (320, 240), 6: (160, 120)}
+                    if sz in fixed:
+                        v["width"], v["height"] = fixed[sz]
+                    elif sz in (0, 1):
+                        n = 8 if sz == 0 else 16
+                        off = 64 - 33
+                        v["width"] = (bits >> (off - n)) & ((1 << n) - 1)
+                        v["height"] = (bits >> (off - 2 * n)) & ((1 << n) - 1)
+                tag.update(v)
+                stats["video"][v["codec"]] += 1
+                first_video = first_video or v
+                if (ft & 7) in (1, 4):
+                    keyframes.append({"timestamp_ms": ts, "offset": p})
+                tag["payload"] = {"offset": p + 12, "size": max(0, len(body) - 1)}
+            elif tt == 18:
+                try:
+                    name, q = amf0(body, 0)
+                    vals = []
+                    while q < len(body):
+                        if body[q:q + 3] == b"\0\0\x09":
+                            q += 3; continue
+                        val, q = amf0(body, q); vals.append(val)
+                    tag["name"] = name
+                    tag["values"] = vals
+                    scripts.append({"name": name, "value": vals[0] if len(vals) == 1 else vals})
+                except (AmfError, struct.error, IndexError) as ex:
+                    rep.warn(f"script tag at offset {p}: AMF0 decode failed ({ex}); kept raw")
+                    tag["data"] = Blob(body, p + 11)
+            else:
+                tag["data"] = Blob(body, p + 11)
+            bytes_by[tag["type"]] += len(body)
+            last_ts = max(last_ts, ts)
+            tags.append(tag)
+            prev_expected = 11 + size
+            p += 11 + size
+        meta = next((s["value"] for s in scripts if s["name"] == "onMetaData"), None)
+        rep.data = {"header": header, "metadata": meta, "scripts": scripts, "tag_counts": dict(Counter(t["type"] for t in tags)),
+                    "codecs": {k: dict(v) for k, v in stats.items() if v}, "keyframes": keyframes, "last_timestamp_ms": last_ts,
+                    "payload_bytes": dict(bytes_by), "tags": tags}
+        s = {"version": header["version"], "tags": len(tags), "duration_s_from_timestamps": last_ts / 1000, "keyframes": len(keyframes)}
+        if first_video:
+            s["video"] = first_video["codec"] + (f" {first_video['width']}x{first_video['height']}" if "width" in first_video else "")
+        if first_audio:
+            s["audio"] = f"{first_audio['codec']} {first_audio['rate']} Hz {first_audio['channels']} ch"
+        if isinstance(meta, dict):
+            s["metadata"] = {k: v for k, v in meta.items() if not isinstance(v, (dict, list))}
+        rep.summary = s
+        if isinstance(meta, dict):
+            rep.markdown_sections.append(("onMetaData", table([{"key": k, "value": v} for k, v in meta.items()], opts)))
+        rep.markdown_sections.append(("Tags", table([{k: v for k, v in t.items() if not isinstance(v, (dict, list, Blob))} for t in tags[:5000]], opts)))
+        rep._md_skip_full = True
+        return rep
+
+
+# ------------------------------------------------------------------ AVI (RIFF AVI / AVIX, OpenDML)
+
+BI_COMPRESSION = {0: "BI_RGB", 1: "BI_RLE8", 2: "BI_RLE4", 3: "BI_BITFIELDS", 4: "BI_JPEG", 5: "BI_PNG"}
+
+
+def bitmapinfo(b: bytes) -> dict:
+    v = struct.unpack_from("<IiiHHIIiiII", b)
+    comp = v[5]
+    cs = BI_COMPRESSION.get(comp) or (fourcc(struct.pack("<I", comp)) if comp > 255 else str(comp))
+    r = dict(zip(("size", "width", "height", "planes", "bit_count", "compression_raw", "size_image", "x_ppm", "y_ppm", "clr_used", "clr_important"), v))
+    r["compression"] = cs
+    if len(b) > 40:
+        r["extra"] = b[40:].hex()
+    return r
+
+
+def waveformatex(b: bytes) -> dict:
+    from .containers import WAVE_FORMATS
+    tag, ch, sr, br, al = struct.unpack_from("<HHIIH", b)
+    r = {"format_tag": tag, "format": WAVE_FORMATS.get(tag, {0x2000: "AC-3", 0xFF: "AAC", 0x161: "WMA"}.get(tag, f"0x{tag:04x}")), "channels": ch,
+         "sample_rate": sr, "byte_rate": br, "block_align": al}
+    if len(b) >= 16:
+        r["bits_per_sample"] = struct.unpack_from("<H", b, 14)[0]
+    if len(b) >= 18:
+        cb = struct.unpack_from("<H", b, 16)[0]
+        r["extra_size"] = cb
+        if cb:
+            r["extra"] = b[18:18 + cb].hex()
+    return r
+
+
+@register
+class AviConverter:
+    id = "avi"
+    name = "AVI (RIFF AVI / OpenDML)"
+    extensions = (".avi", ".divx")
+    description = "RIFF chunk tree plus avih/strh/strf (BITMAPINFOHEADER/WAVEFORMATEX), strn, idx1 summary, odml/dmlh, indx super index, INFO tags."
+
+    def sniff(self, head, path):
+        if head[:4] in (b"RIFF", b"RF64") and head[8:12] in (b"AVI ", b"AVIX"):
+            return 0.95  # beats the generic RIFF converter (0.9)
+        return 0.0
+
+    def convert(self, data, path, opts) -> Report:
+        from .containers import RiffConverter
+        rep = RiffConverter().convert(data, path, opts)
+        rep.format_id, rep.format_name = self.id, self.name
+        rep.markdown_sections = [x for x in rep.markdown_sections if x[0] == "Chunks"]
+        d = data
+        streams, idx_summary, odml, avih = [], None, None, None
+
+        def body(c):
+            return d[c["offset"] + 8:c["offset"] + 8 + c["length"]]
+
+        def walk(cs, parent=None):
+            nonlocal idx_summary, odml, avih
+            for c in cs:
+                b = body(c)
+                try:
+                    if c["id"] == "avih" and len(b) >= 40:
+                        v = struct.unpack_from("<10I", b)
+                        avih = dict(zip(("us_per_frame", "max_bytes_per_sec", "padding_granularity", "flags", "total_frames", "initial_frames",
+                                         "streams", "suggested_buffer_size", "width", "height"), v))
+                        avih["fps"] = round(1e6 / v[0], 3) if v[0] else None
+                        avih["flag_names"] = [n for bit, n in ((0x10, "HASINDEX"), (0x20, "MUSTUSEINDEX"), (0x100, "ISINTERLEAVED"),
+                                                               (0x800, "TRUSTCKTYPE"), (0x10000, "WASCAPTUREFILE"), (0x20000, "COPYRIGHTED")) if v[3] & bit]
+                        c["decoded"] = avih; c.pop("text", None)
+                    elif c["id"] == "strh" and len(b) >= 48:
+                        v = struct.unpack_from("<4s4sIHHIIIIIIIIhhhh", b + b"\0" * max(0, 56 - len(b)))
+                        sh = {"type": fourcc(v[0]), "handler": fourcc(v[1]), "flags": v[2], "priority": v[3], "language": v[4], "initial_frames": v[5],
+                              "scale": v[6], "rate": v[7], "start": v[8], "length": v[9], "suggested_buffer_size": v[10], "quality": v[11],
+                              "sample_size": v[12], "frame": list(v[13:17])}
+                        sh["rate_per_s"] = round(v[7] / v[6], 6) if v[6] else None
+                        sh["duration_s"] = round(v[9] * v[6] / v[7], 6) if v[7] else None
+                        c["decoded"] = sh; c.pop("text", None); c.pop("data", None)
+                        streams.append({"index": len(streams), "header": sh})
+                    elif c["id"] == "strf" and streams:
+                        st = streams[-1]
+                        t = st["header"]["type"]
+                        if t == "vids" and len(b) >= 40:
+                            st["format"] = c["decoded"] = bitmapinfo(b)
+                        elif t == "auds" and len(b) >= 14:
+                            st["format"] = c["decoded"] = waveformatex(b)
+                        c.pop("text", None)
+                    elif c["id"] == "strn" and streams:
+                        streams[-1]["name"] = b.split(b"\0")[0].decode("latin-1")
+                    elif c["id"] == "dmlh" and len(b) >= 4:
+                        odml = c["decoded"] = {"total_frames": struct.unpack_from("<I", b)[0]}
+                        c.pop("text", None)
+                    elif c["id"] == "indx" and len(b) >= 24:
+                        lpe, sub, typ, n = struct.unpack_from("<HBBI", b)
+                        cid = fourcc(b[8:12])
+                        dec = {"longs_per_entry": lpe, "index_sub_type": sub, "index_type": {0: "super index", 1: "standard index", 0x80: "data"}.get(typ, typ),
+                               "entries_in_use": n, "chunk_id": cid}
+                        if typ == 0:
+                            dec["entries"] = [dict(zip(("offset", "size", "duration"), struct.unpack_from("<QII", b, 24 + 16 * i)))
+                                              for i in range(min(n, (len(b) - 24) // 16))]
+                        c["decoded"] = dec; c.pop("text", None)
+                        if streams:
+                            streams[-1]["odml_index"] = dec
+                    elif c["id"] == "idx1":
+                        n = len(b) // 16
+                        per = {}
+                        movi = next((x for x in cs_all if x.get("list_type") == "movi"), None)
+                        rel = None
+                        ents = [struct.unpack_from("<4sIII", b, 16 * i) for i in range(n)]
+                        if ents and movi:
+                            rel = ents[0][2] < movi["offset"]  # offsets relative to 'movi' list start
+                        for cid, fl, off, sz in ents:
+                            k = fourcc(cid)
+                            x = per.setdefault(k, {"entries": 0, "keyframes": 0, "bytes": 0})
+                            x["entries"] += 1; x["bytes"] += sz; x["keyframes"] += bool(fl & 0x10)
+                        bad = 0
+                        if movi is not None:
+                            base = movi["offset"] + 8 if rel else 0
+                            bad = sum(1 for cid, fl, off, sz in ents if d[base + off:base + off + 4] != cid)
+                        idx_summary = c["decoded"] = {"entries": n, "offsets_relative_to_movi": rel, "per_chunk_id": per, "entries_not_matching_data": bad,
+                                                      "first": [{"id": fourcc(e[0]), "flags": e[1], "offset": e[2], "size": e[3]} for e in ents[:20]]}
+                        c.pop("text", None)
+                except (struct.error, IndexError) as ex:
+                    rep.warn(f"AVI chunk {c['id']!r} at {c['offset']}: decode failed ({ex})")
+                if c.get("children"):
+                    walk(c["children"], c)
+
+        cs_all = []
+
+        def flat(cs):
+            for c in cs:
+                cs_all.append(c); flat(c.get("children", []))
+        flat(rep.data["chunks"])
+        walk(rep.data["chunks"])
+        # movi chunk stats per stream
+        movi_stats = Counter()
+        movi_bytes = Counter()
+        for c in cs_all:
+            if c.get("list_type") == "movi":
+                for ch in c.get("children", []):
+                    if ch["id"] == "LIST" and ch.get("list_type") == "rec ":
+                        for g in ch.get("children", []):
+                            movi_stats[g["id"]] += 1; movi_bytes[g["id"]] += g["length"]
+                    else:
+                        movi_stats[ch["id"]] += 1; movi_bytes[ch["id"]] += ch["length"]
+        for st in streams:
+            pre = f"{st['index']:02d}"
+            st["chunks_in_movi"] = {k: movi_stats[k] for k in movi_stats if k.startswith(pre)}
+            st["bytes_in_movi"] = sum(movi_bytes[k] for k in movi_stats if k.startswith(pre))
+            h = st["header"]
+            if h.get("duration_s") and h["type"] in ("vids", "auds"):
+                st["bitrate"] = round(st["bytes_in_movi"] * 8 / h["duration_s"])
+        rep.data = {"avih": avih, "streams": streams, "idx1": idx_summary, "odml": odml, **{k: v for k, v in rep.data.items()}}
+        s = dict(rep.summary)
+        if avih:
+            s.update(width=avih["width"], height=avih["height"], fps=avih["fps"], total_frames=avih["total_frames"])
+            if avih["fps"]:
+                s["duration_s"] = round(avih["total_frames"] / avih["fps"], 6)
+        s["streams"] = [f"{st['header']['type']} {st['header']['handler'].strip() or ''} " + (st.get("format", {}).get("compression") or st.get("format", {}).get("format") or "") for st in streams]
+        s["openDML"] = odml is not None or any("odml_index" in st for st in streams)
+        if idx_summary:
+            s["idx1_entries"] = idx_summary["entries"]
+        rep.summary = s
+        rep.markdown_sections.insert(0, ("Streams", table([{"index": st["index"], **{k: v for k, v in st["header"].items() if not isinstance(v, list)},
+                                                             **{("fmt_" + k): v for k, v in st.get("format", {}).items() if not isinstance(v, (list, dict))},
+                                                             "chunks": sum(st["chunks_in_movi"].values()), "bitrate": st.get("bitrate")} for st in streams], opts)))
+        return rep
