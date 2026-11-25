@@ -21,6 +21,8 @@ Last updated: 2026-11-25 22:08 MSK (session 1). Test suite: `python3 -m pytest -
 | .fla (XFL) | complete DOM model; every element/attribute carried (generic fallback for unknown tags) | 17 FLA tests on real Ruffle FLAs; 289 corpus XFLs convert without error, script count == XML `<script>` count |
 | .fla (binary OLE2) | streams + raw bytes complete; object trees via fla-decoder (100% bytes consumed on corpus), library/publish settings/scripts; frame semantics partial | tests on Flash MX/MX2004/8/CS4 files; 51 corpus files convert without error |
 | .q0v / .qvs | complete: 80-byte header, frame index (pts, shared payloads), every frame PNG decoded (colours, transparency, change vs previous, ASCII previews), audio PCM16 / deflate blocks / source bitstream with levels; every `parse_layout` check re-implemented without stopping at the first error | 7 tests on files written by q0idmation's own `Q0vWriter` (`q0vsamplegen`), 13 damaged variants; validity + error text cross-checked against the crate's `validate_bytes` (`bin/q0vcheck`) |
+| .qvm (QVM bytecode, compiled q0lang) | complete: header/version 1–3, constant pool (all 6 tags, f64 bits kept), code, line table, full disassembly (opcode names + operand shapes from q0vm's `op_*` readers, functions, jump labels, source lines), every `Chunk::decode` check with byte offsets, plus operand checks (pool index, name kinds, jump/range targets, opcode-vs-version); unknown/truncated code kept raw | 13 tests on chunks compiled + encoded by the crate (`bin/q0vmgen`), 6 damaged variants with error text cross-checked live against `Chunk::decode` (`q0vmgen check`) |
+| .qir (Q0Build app bundle) | complete: 40-byte `Q0QIR` trailer, FNV-1a64 checksum verify, manifest JSON + `Manifest::problems`, TooNew check, icon PNG, prefix program (exe/AppImage) kept raw, movie handed to the q0s converter as a child | 4 tests on bundles written by `Bundle::encode` (incl. one appended to a fake exe), checksum/manifest/bundle_len compared with the crate |
 | .qvs (Qlik text, fallback) | complete parser for Qlik script syntax; only used when a .qvs is clearly Qlik text, never for Q0V magic or binary data | 6 tests (`test_qlik.py`); 195-file corpus: 0 crashes |
 | .swf | complete tag walk (FWS/CWS/ZWS); shapes → SVG, morph shapes, fonts (code tables, layout, kerning), static text recovered as characters, edit text (HTML, layout), lossless bitmaps decoded, JPEG/PNG/binary data/MP3 handed to child converters, sounds, video streams, buttons, PlaceObject1–4 with filters/blend/clip actions, AVM1 disassembly, AVM2 ABC (classes, traits, signatures, full bytecode listing), frame-by-frame display list | 9 tests on 10 real Ruffle/Shumway movies; 398-file Ruffle corpus: 0 crashes, 0 tags left raw |
 | mp3 / ogg / flac | MP3: ID3v2.2–2.4 (all frames, cover art as child), ID3v1, APE presence, Xing/Info/LAME/VBRI, frame scan with junk kept, exact + gapless duration; Ogg: pages with CRC, Vorbis/Opus/FLAC/Speex headers + comments, duration; FLAC: all metadata blocks | 6 tests, durations equal ffprobe; MP3 inside q0v and SWF routed here |
@@ -36,11 +38,23 @@ Last updated: 2026-11-25 22:08 MSK (session 1). Test suite: `python3 -m pytest -
   `q0video/src/q0v.rs` at beta.7 (`Q0vWriter::finish`, `parse_layout`, `validate_audio_blocks`; identical in
   `/workspace/q0-ref` HEAD 28eff08 and `/workspace/q0-b7`). The magic has always been `Q0V\0` in the git history
   (no separate "QVS" magic exists), so `.qvs` files are parsed exactly like `.q0v`.
+- `.qvm`: `q0vm/src/lib.rs` at beta.7 commit 28eff08 (`BYTECODE_MAGIC`/`BYTECODE_VERSION`, `Chunk::encode`/`decode`,
+  `Opcode`, `op_*` operand readers, `read_named_constant`). No file extension is fixed by the crate (chunks are
+  in-memory/test artefacts); a2t uses `.qvm` and sniffs `QVM\0`. Samples: `bridges/q0vmgen` compiles q0lang with
+  `q0s_format::q0lang::compiler` and writes with `Chunk::encode`.
+- `.qir`: `q0qir/src/lib.rs` at 28eff08 (`MAGIC`, `Bundle::encode`/`decode`, `Trailer::read`, `checksum`,
+  `Manifest::problems`); written by `q0build/src/app.rs`/`builder.rs`.
 
 ## Known gaps
 
 - q0: native (bridge-free) decoding of the q1s v2+ body is not ported; without `bin/q0dump` the body is a raw blob.
-  `.q0l`, QVM and other q0idmation formats are not handled; q0v payloads embedded in q0s/q1s (Q0V_ASSETS) are not yet handed to the q0v converter.
+  Not yet handled q0idmation files: `.q7s` themes (serde JSON with `magic:"q7s"`, `kind:"theme"`, optional base64
+  canvas backdrop; `q0editor/src/settings.rs` `write_q7s`/`read_q7s`, also `q0player/src/ui/theme.rs`) and `.q0build`
+  profiles (`q0build/src/profile.rs`) currently fall to the generic JSON converter (no schema-aware view).
+  `.qx`/`.q0ex` plugins are q0ex source text (like .q0l: no converter). QIR is only auto-detected for `.qir`
+  names (trailer is at the end); a bundle appended to an exe/AppImage needs `-f qir`.
+- QVM: disassembly is a linear sweep (correct for compiler output; hand-crafted data hidden behind jumps is shown as
+  instructions anyway).
 - q0v: frame pixels are decoded within a 12 Mpixel budget per file (beyond that: offset, length, sha256 only).
 - SWF: glyph outlines of fonts are not turned into SVG; DefineFont4 CFF and video frames are kept as bytes.
 - FLP: event ids 31, 35–40, 157, 158 have no known meaning (kept raw with id); FL 21+ playlist/automation
@@ -54,7 +68,9 @@ Last updated: 2026-11-25 22:08 MSK (session 1). Test suite: `python3 -m pytest -
 
 ## Prioritized TODO (next sessions)
 
-1. Other q0idmation binary formats (QVM bytecode, plugins). Skip .q0l/.q0lang: user said they are plain code, no converter needed. Embedded q0v assets are done.
+1. (done: QVM bytecode, QIR bundles — tests/test_qvm.py, suite 204 passed) — next: schema-aware `.q7s` theme view
+   (decode backdrop base64 to an image child) and `.q0build` profile view; QIR detection by trailer for exe/AppImage.
+   Skip .q0l/.q0lang and .qx/.q0ex: plain code.
 2. (done: MP3/Ogg/FLAC) — next media: MP4/MOV atoms, AVI index, FLV tags (FLA video media).
 3. SWF polish: font glyph SVGs, AVM1 decompile-to-pseudocode, cross-check against FLA scenes/labels.
 4. Native Python port of q1s v2 body decoding, differential-tested against q0dump on every gen/ sample.
