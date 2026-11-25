@@ -1,0 +1,12 @@
+[package]
+name = "q0editor"
+version = "0.1.0"
+released = 2026-11-01T10:00:00Z
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[[bin]]
+name = "q0e"
+[[bin]]
+name = "q0dump"

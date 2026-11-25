@@ -1,0 +1,9 @@
+{
+  "name": "q0editor",
+  "version": "0.1.0-beta.7",
+  "big": 12345678901234567890123,
+  "pi": 3.141592653589793238,
+  "tags": ["rust", "anim"],
+  "authors": [{"name": "q0s", "id": 1}, {"name": "x", "id": 2, "extra": null}],
+  "dup": 1, "dup": 2
+}
