@@ -242,3 +242,28 @@ def test_corrupted_fla_is_reported_not_crashing(tmp_path):
     r = convert_file(str(p))
     json.dumps(r.to_json())
     render(r)
+
+
+def test_xfl_embedded_video_dat_decoded_and_flv_child():
+    # bin/M 2 ….dat of DOMVideoItem dummy.flv (videoType "h263 media", fps 24, 8x8, length 1/6 s)
+    import os
+    from a2t.registry import convert_file
+    r = convert_file(os.path.join(os.path.dirname(__file__), "samples", "fla", "swf__tests__swfs__DefineVideoStream.fla"))
+    v = r.data["files"]["bin/M 2 1487820215.dat"]["decoded"]
+    assert v["kind"] == "flash embedded video" and v["codec"] == "Sorenson H.263"
+    assert (v["fps"], v["width"], v["height"], v["frame_count"]) == (24.0, 8, 8, 4)
+    assert abs(v["duration_s"] - 4 / 24) < 1e-12
+    hs = [f["h263"] for f in v["frames"]]
+    assert [h["temporal_ref"] for h in hs] == [0, 1, 2, 3]
+    assert [h["picture_type"] for h in hs] == ["I (key)", "P (inter)", "P (inter)", "P (inter)"]
+    assert all((h["width"], h["height"]) == (8, 8) for h in hs)
+    assert v["data_offset"] + v["data_size"] == v["tail"]["offset"]  # every byte accounted for
+    child = r.children[v["flv_child_index"]]
+    assert child.format_id == "flv" and child.summary["tags"] == 4 and child.summary["keyframes"] == 1
+    assert child.summary["video"] == "Sorenson H.263 8x8"
+
+
+def test_video_dat_rejects_non_video():
+    from a2t.formats.fla import decode_video_dat
+    assert decode_video_dat(b"\x03\x05" + bytes(200)) is None
+    assert decode_video_dat(b"") is None

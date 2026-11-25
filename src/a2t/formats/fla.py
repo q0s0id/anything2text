@@ -115,6 +115,90 @@ def _chunks(b: bytes, p: int) -> tuple[bytes, int]:
     return bytes(raw), p
 
 
+def h263_picture_header(f: bytes) -> dict | None:
+    """Sorenson H.263 picture header (17-bit PSC, version 5, TR 8, size 3 [+ custom w/h], picture type 2)."""
+    if len(f) < 8:
+        return None
+    bits = int.from_bytes(f[:8], "big")
+    get = lambda pos, n: (bits >> (64 - pos - n)) & ((1 << n) - 1)
+    if get(0, 17) != 1:
+        return None
+    out = {"version": get(17, 5), "temporal_ref": get(22, 8)}
+    sz, pos = get(30, 3), 33
+    fixed = {2: (352, 288), 3: (176, 144), 4: (128, 96), 5: (320, 240), 6: (160, 120)}
+    if sz in fixed:
+        out["width"], out["height"] = fixed[sz]
+    elif sz in (0, 1):
+        n = 8 if sz == 0 else 16
+        out["width"], out["height"] = get(pos, n), get(pos + n, n)
+        pos += 2 * n
+    else:
+        return None
+    pt = get(pos, 2)
+    out["picture_type"] = {0: "I (key)", 1: "P (inter)", 2: "disposable P"}.get(pt, pt)
+    return out
+
+
+def decode_video_dat(b: bytes) -> dict | None:
+    """Flash embedded video library item (XFL bin/M N t.dat referenced by DOMVideoItem videoDataHRef).
+
+    Measured on the one corpus sample (Sorenson H.263, 4 frames, 207 bytes) and only accepted when
+    self-consistent: f64 fps @5, u32 width @29, u32 height @33, f64 duration (s) @37 (all equal the
+    DOMVideoItem attributes), frame index from @76 = entries (u32 offset, u32 size, u32, u32, u8 more),
+    offsets contiguous, then u32 total size + frame data (each frame starts with the H.263 PSC). Bytes @0-4, 13-28, 45-75 and the
+    tail after the frames are kept raw (b[1] = 2 matches FLV's codec id for Sorenson H.263 — likely the
+    codec id, unverified on other codecs)."""
+    if len(b) < 96 or b[0] != 3:
+        return None
+    fps = struct.unpack_from("<d", b, 5)[0]
+    w, h = struct.unpack_from("<II", b, 29)
+    dur = struct.unpack_from("<d", b, 37)[0]
+    if not (0 < fps <= 1000 and 0 < w <= 16384 and 0 < h <= 16384 and 0 <= dur < 1e7):
+        return None
+    p, frames, expect = 76, [], 0
+    while True:
+        if p + 17 > len(b) or len(frames) > 1_000_000:
+            return None
+        off, size, f1, f2 = struct.unpack_from("<IIII", b, p)
+        more = b[p + 16]
+        if off != expect or more > 1:
+            return None
+        frames.append({"offset_in_data": off, "size": size, "field_8": f1, "field_c": f2})
+        expect = off + size
+        p += 17
+        if not more:
+            break
+    if p + 4 > len(b):
+        return None
+    total = struct.unpack_from("<I", b, p)[0]
+    data_start = p + 4
+    if total != expect or data_start + total > len(b):
+        return None
+    for fr in frames:
+        fr["offset"] = data_start + fr["offset_in_data"]
+        hdr = h263_picture_header(b[fr["offset"]:fr["offset"] + fr["size"]]) if b[1] == 2 else None
+        if hdr:
+            fr["h263"] = hdr
+    tail = b[data_start + total:]
+    return {"kind": "flash embedded video", "codec_byte": b[1], "codec": "Sorenson H.263" if b[1] == 2 else None,
+            "fps": fps, "width": w, "height": h, "duration_s": dur, "frame_count": len(frames), "frames": frames,
+            "index_offset": 76, "data_offset": data_start, "data_size": total,
+            "raw_header": {"0-4": b[0:5].hex(), "13-28": b[13:29].hex(), "45-75": b[45:76].hex()},
+            "tail": {"offset": data_start + total, "hex": tail.hex()} if tail else None}
+
+
+def video_dat_to_flv(b: bytes, v: dict) -> bytes:
+    """Re-wrap the frames of a decoded video .dat as an FLV stream (video-only) for the FLV converter."""
+    out = bytearray(b"FLV\x01\x01" + struct.pack(">I", 9) + b"\0\0\0\0")
+    for i, fr in enumerate(v["frames"]):
+        key = (fr.get("h263") or {}).get("picture_type", "I (key)") == "I (key)"
+        body = bytes([(1 if key else 2) << 4 | (v["codec_byte"] & 15)]) + b[fr["offset"]:fr["offset"] + fr["size"]]
+        ts = round(i * 1000 / v["fps"])
+        out += bytes([9]) + len(body).to_bytes(3, "big") + (ts & 0xFFFFFF).to_bytes(3, "big") + bytes([ts >> 24 & 0xFF]) + b"\0\0\0"
+        out += body + struct.pack(">I", 11 + len(body))
+    return bytes(out)
+
+
 def decode_bitmap_dat(b: bytes) -> dict:
     """Flash bitmap .dat (XFL bin/ and legacy Media streams) and other embedded media sniffing.
 
@@ -425,6 +509,17 @@ def convert_xfl(src: XflSource, rep: Report, opts) -> None:
             info["decoded"] = decode_symdepend(b)
         elif ext in (".dat", ".swf", ".png", ".jpg", ".jpeg", ".mp3", ".wav", ".flv", ".gif", ".swc"):
             info["decoded"] = decode_bitmap_dat(b)
+            vd = decode_video_dat(b) if ext == ".dat" and info["decoded"].get("kind") == "unknown" else None
+            if vd:
+                info["decoded"] = vd
+                try:  # TODO #2: embedded video -> FLV converter child (frames re-wrapped, bytes unchanged)
+                    from .containers import convert_child
+                    child = convert_child(video_dat_to_flv(b, vd), name + ".flv", opts)
+                    rep.children.append(child)
+                    vd["flv_child_index"] = len(rep.children) - 1
+                    vd["flv_child_format"] = child.format_id
+                except Exception as e:
+                    rep.warn(f"{name}: FLV child failed ({e})")
         if ext in (".xfl", ".as", ".xml", ".txt", ".jsfl", ".js", ".html", ".css") or name == "mimetype":
             try:
                 info["text"] = b.decode("utf-8")
