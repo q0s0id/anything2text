@@ -116,3 +116,23 @@ def test_qvs_routing():
     qlik = open(os.path.join(SAMPLES, "qlik", "features.qvs"), "rb").read()
     assert pick(qlik, "features.qvs").id == "qlik"
     assert pick(b"\x01\x02\x00\x00binary junk" * 10, "odd.qvs").id == "q0v"  # binary .qvs -> damaged q0v, not Qlik
+
+
+@pytest.mark.skipif(not os.path.exists(os.path.join(ROOT, "bin", "q0dump")), reason="q0dump bridge not built")
+def test_q0v_assets_embedded_in_projects_become_children():
+    for f in ("embedded_q0v.q1s", "embedded_q0v_packed.q1s", "embedded_q0v.q0s"):
+        r = convert_file(os.path.join(SAMPLES, "q0", "gen", f))
+        emb = r.data["embedded_q0v"]
+        assert len(emb) == 1 and emb[0]["asset_id"] == 900 and emb[0]["format"] == "q0v", f
+        child = r.children[emb[0]["child_index"]]
+        assert child.data["valid_for_q0video"] and child.data["header"]["width"] == 8
+        assert child.data["audio"]["samples_per_channel"] == 667
+        assert "Embedded q0v assets" in render(r)
+
+
+def test_markdown_has_no_raw_control_characters():
+    import re
+    for f in os.listdir(D):
+        md = render(convert_file(os.path.join(D, f)))
+        assert not re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", md), f
+        assert "Q0V\\0" in md or "magic" not in md

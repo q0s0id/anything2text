@@ -7,8 +7,22 @@ from typing import Any
 from .core import Blob, Options, Report, hexdump, jsonable
 
 
+import re
+
+_CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _ctrl(m) -> str:
+    return "\\0" if m.group() == "\0" else f"\\x{ord(m.group()):02x}"
+
+
+def clean_controls(t: str) -> str:
+    """Markdown must stay plain text: control characters become visible escapes (JSON keeps the originals)."""
+    return _CTRL.sub(_ctrl, t)
+
+
 def esc(s: Any) -> str:
-    t = str(s)
+    t = clean_controls(str(s))
     return t.replace("|", "\\|").replace("\n", "\\n").replace("\r", "\\r")
 
 
@@ -186,4 +200,4 @@ def render(rep: Report, opts: Options | None = None, level: int = 1) -> str:
     for c in rep.children:
         out.append("\n---\n")
         out.append(render(c, opts, level + 1))
-    return "\n".join(out).rstrip() + "\n"
+    return clean_controls("\n".join(out).rstrip() + "\n")

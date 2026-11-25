@@ -233,6 +233,8 @@ def asset_row(a: dict) -> dict:
             if isinstance(st, dict):
                 row["stroke"] = f"{st.get('width')}px {color_hex(st.get('color'))} cap={st.get('cap')} join={st.get('join')}"
         else:
+            if kind == "Q0v" and isinstance(v.get("bytes"), str):
+                row["q0v_bytes"] = len(v["bytes"]) * 3 // 4 - v["bytes"][-2:].count("=")
             for k in ("width", "height", "name", "frame_count", "sample_rate", "channels"):
                 if k in v:
                     row[k] = v[k]
@@ -390,6 +392,7 @@ class _Q0Base:
                     native.pop("body_rest", None)
                     cov.mark(0, len(data), "decoded by q0dump")
                     rep.markdown_sections.extend(project_markdown(dec["project"]))
+                    self._embedded_q0v(rep, dec["project"], path, opts)
         elif native.get("kind") == "project_v2_container":
             rep.warn("q0dump helper not available: v2 body after the header is kept as raw bytes. "
                      "Build it with tools/build_q0dump.sh for full decoding.")
@@ -400,6 +403,30 @@ class _Q0Base:
                 rep.unparsed.append(Blob(data[a:b], a, "not decoded"))
         rep.stats["coverage_bytes"] = f"{cov.covered_bytes()}/{len(data)}"
         return rep
+
+    def _embedded_q0v(self, rep, project, path, opts):
+        """Q0V_ASSETS: every embedded .q0v payload becomes a fully decoded child report."""
+        import base64
+        from .containers import convert_child
+        found = []
+        for a in project.get("assets") or []:
+            v = a.get("Q0v") if isinstance(a, dict) else None
+            if not isinstance(v, dict) or not isinstance(v.get("bytes"), str):
+                continue
+            try:
+                raw = base64.b64decode(v["bytes"])
+            except Exception as e:
+                rep.warn(f"q0v asset {v.get('asset_id')}: base64 payload undecodable: {e}")
+                continue
+            child = convert_child(raw, f"{path}!/asset_{v.get('asset_id')}.q0v", opts)
+            rep.children.append(child)
+            found.append({"asset_id": v.get("asset_id"), "bytes": len(raw), "child_index": len(rep.children) - 1,
+                          "format": child.format_id, "summary": child.summary})
+        if found:
+            rep.data["embedded_q0v"] = found
+            rep.markdown_sections.append(("Embedded q0v assets", "\n".join(
+                f"- asset {f['asset_id']}: {f['bytes']} bytes → child {f['child_index']} ({f['format']}): "
+                + "; ".join(f"{k}: {v}" for k, v in f["summary"].items()) for f in found)))
 
     def _summary(self, rep, native, exact):
         s = rep.summary
