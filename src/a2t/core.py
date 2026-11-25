@@ -31,6 +31,7 @@ class Options:
     md_max_depth: int = 12
     use_bridge: bool = True  # allow native helper programs (e.g. q0dump)
     extract_dir: str | None = None  # write embedded blobs as files here
+    max_table_rows: int | None = 100000  # SQLite: rows dumped per table (None = all)
 
 
 class Blob:
