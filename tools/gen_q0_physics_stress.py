@@ -40,6 +40,33 @@ links = [link(1, "Rope", 0, 100, segments=200, length=0.5, collide=True, group=5
          link(3, "Hinge", 101, 102, swing_limit=270.0, break_force=2e9, look="Hidden", width=900.0),
          link(4, "Weld", 102, 103), link(5, "Rope", 100, 0), link(6, "Rope", 101, 101), link(4, "Spring", 100, 104)]
 P["runtime"]["physics"] = {"scenes": [scene, scene2, dup], "bodies": bodies, "liquids": [liq, liq2, dict(liq2)], "links": links}
+V = lambda v, var=0.0: {"value": v, "variance": var}
+def emitter(eid, **k):
+    e = {"q0rg_id": qid, "emitter_id": eid, "name": f"emitter{eid}", "start_frame": 0, "end_frame": 47, "shape": "Point",
+         "position": [0.0, 0.0], "size": [80.0, 40.0], "angle": 0.0, "follow": None, "space": "Free", "rate": 60.0, "burst": 0,
+         "max_particles": 400, "emit_seconds": 0.0, "quick_start": False, "lifetime": V(1.0, 0.3), "motion": "Gravity",
+         "direction": V(270.0, 30.0), "speed": V(160.0, 50.0), "gravity": [0.0, -60.0], "radial_accel": V(0.0),
+         "tangential_accel": V(0.0), "drag": V(0.4), "start_radius": V(100.0), "end_radius": V(0.0), "orbit": V(180.0, 30.0),
+         "face_motion": False, "look": "Glow", "additive": True, "size_start": V(26.0, 8.0), "size_end": V(6.0, 2.0),
+         "size_end_same": False, "spin_start": V(0.0), "spin_end": V(0.0), "spin_end_same": False,
+         "color_start": rgba(255, 190, 70, 255), "color_start_variance": rgba(0, 40, 30, 0), "color_end": rgba(230, 50, 30, 0),
+         "color_end_variance": rgba(0, 0, 0, 0), "color_sync": False, "fade_in": V(0.05), "fade_out": V(0.2), "stretch": 0.0,
+         "newest_on_top": True, "edge_bounce": 0.0, "seed": 12345, "live": False, "layer_id": None}
+    e.update(k); return e
+looks = ["Circle", "Glow", "Square", "Star", "Spark", "Ring", {"Item": {"Asset": 50}}, {"Item": {"Q0rg": qid}}]
+shapes = ["Point", "Line", "Box", "Circle", "Ring"]
+ems = [emitter(i + 1, look=lk, shape=shapes[i % 5], follow=(100 if i % 2 else None), space=("Free", "Relative")[i % 2],
+               motion=("Gravity", "Radius")[i % 2], layer_id=(i if i % 3 == 0 else None), live=bool(i % 2),
+               quick_start=bool(i % 2), face_motion=bool(i % 2), additive=not i % 2, size_end_same=bool(i % 2),
+               spin_end_same=bool(i % 2), color_sync=bool(i % 2), newest_on_top=not i % 2, seed=i * 977)
+       for i, lk in enumerate(looks)]
+ems[0].update(name="e" * 90, start_frame=40, end_frame=3, position=[2e5, -2e5], size=[-5.0, 3e5], angle=5e4, rate=9000.0,
+              max_particles=0, emit_seconds=5000.0, lifetime=V(0.001, 1000.0), direction=V(5e4, 500.0), speed=V(-2e5, 1e6),
+              drag=V(200.0, 3.0), start_radius=V(-1.0, 2e5), size_start=V(2e4, 2e4), fade_in=V(700.0, 1.0), stretch=30.0,
+              edge_bounce=2.0, burst=500)
+ems[1].update(max_particles=30000, direction=V(10.0, 250.0), orbit=V(2e5, 0.5), spin_end=V(-3e5, 7.25), fade_out=V(-1.0, 0.0))
+ems.append(dict(ems[2], name="dup dropped"))
+P["runtime"]["particles"] = {"emitters": ems}
 json.dump(src, open(G + "physics_stress.source.json", "w"))
 for out in ["physics_stress.q1s", "physics_stress.q0s"]:
     r = subprocess.run(["bin/q0dump", "from-json", G + "physics_stress.source.json", G + out], capture_output=True, text=True)

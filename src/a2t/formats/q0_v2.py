@@ -1133,6 +1133,163 @@ def read_physics(c: Cursor, extended: bool) -> dict:  # physics.rs 957 (+ saniti
     return {"scenes": scenes, "bodies": bodies, "liquids": liquids, "links": links}
 
 
+# ---------------------------------------------------------------- particles.rs
+
+PART_LAYOUT_VERSION = 2
+_EMITTER_SHAPES = ("Point", "Line", "Box", "Circle", "Ring")
+
+
+def _varied(v, var) -> dict:
+    return {"value": v, "variance": var}
+
+
+def emitter_new(q: int, eid: int) -> dict:  # particles.rs 323
+    V = lambda a, b=0.0: _varied(f32(a), f32(b))
+    return {"q0rg_id": q, "emitter_id": eid, "name": f"emitter{eid}", "start_frame": 0, "end_frame": 47,
+            "shape": "Point", "position": [0.0, 0.0], "size": [80.0, 40.0], "angle": 0.0, "follow": None,
+            "space": "Free", "rate": 60.0, "burst": 0, "max_particles": 400, "emit_seconds": 0.0,
+            "quick_start": False, "lifetime": V(1.0, 0.3), "motion": "Gravity", "direction": V(270.0, 30.0),
+            "speed": V(160.0, 50.0), "gravity": [0.0, -60.0], "radial_accel": V(0.0), "tangential_accel": V(0.0),
+            "drag": V(0.4), "start_radius": V(100.0), "end_radius": V(0.0), "orbit": V(180.0, 30.0),
+            "face_motion": False, "look": "Glow", "additive": True, "size_start": V(26.0, 8.0),
+            "size_end": V(6.0, 2.0), "size_end_same": False, "spin_start": V(0.0), "spin_end": V(0.0),
+            "spin_end_same": False, "color_start": rgba(bytes((255, 190, 70, 255))),
+            "color_start_variance": rgba(bytes((0, 40, 30, 0))), "color_end": rgba(bytes((230, 50, 30, 0))),
+            "color_end_variance": rgba(bytes(4)), "color_sync": False, "fade_in": V(0.05), "fade_out": V(0.2),
+            "stretch": 0.0, "newest_on_top": True, "edge_bounce": 0.0, "seed": (eid * 2654435761) & 0xFFFFFFFF,
+            "live": False, "layer_id": None}
+
+
+def _read_look(c: Cursor, first: bool):
+    k = c.read_u8()
+    simple = {0: "Circle", 1: "Square", 2: "Star", 3: "Spark"}
+    if not first:
+        simple.update({6: "Glow", 7: "Ring"})
+    if k in simple:
+        return simple[k]
+    if k == 4:
+        return {"Item": {"Asset": c.read_u16()}}
+    if k == 5:
+        return {"Item": {"Q0rg": c.read_u16()}}
+    raise V2Error("unknown particle look")
+
+
+def _read_emitter(c: Cursor) -> dict:  # particles.rs 567
+    F = c.read_f32
+    V = lambda: _varied(F(), F())
+    flag = lambda: c.read_u8() != 0
+    q, eid = c.read_u16(), c.read_u16()
+    e = emitter_new(q, eid)
+    e["name"] = c.read_string_u16()
+    e["start_frame"], e["end_frame"] = c.read_u16(), c.read_u16()
+    e["shape"] = _phys_code(c.read_u8(), _EMITTER_SHAPES, "particle emitter shape")
+    e["position"] = [F(), F()]
+    e["size"] = [F(), F()]
+    e["angle"] = F()
+    e["follow"] = None if c.read_u8() == 0 else c.read_u32()
+    e["space"] = _phys_code(c.read_u8(), ("Free", "Relative"), "particle space")
+    e["rate"] = F(); e["burst"] = c.read_u16(); e["max_particles"] = c.read_u16(); e["emit_seconds"] = F()
+    e["quick_start"] = flag(); e["lifetime"] = V()
+    e["motion"] = _phys_code(c.read_u8(), ("Gravity", "Radius"), "particle motion")
+    for k in ("direction", "speed"):
+        e[k] = V()
+    e["gravity"] = [F(), F()]
+    for k in ("radial_accel", "tangential_accel", "drag", "start_radius", "end_radius", "orbit"):
+        e[k] = V()
+    e["face_motion"] = flag()
+    e["look"] = _read_look(c, False)
+    e["additive"] = flag(); e["size_start"] = V(); e["size_end"] = V(); e["size_end_same"] = flag()
+    e["spin_start"] = V(); e["spin_end"] = V(); e["spin_end_same"] = flag()
+    for k in ("color_start", "color_start_variance", "color_end", "color_end_variance"):
+        e[k] = rgba(c.read_exact(4))
+    e["color_sync"] = flag(); e["fade_in"] = V(); e["fade_out"] = V(); e["stretch"] = F()
+    e["newest_on_top"] = flag(); e["edge_bounce"] = F(); e["seed"] = c.read_u32(); e["live"] = flag()
+    e["layer_id"] = _opt_layer(c)
+    return e
+
+
+def _read_first_layout(c: Cursor) -> dict:  # particles.rs 646
+    F = c.read_f32
+    q, eid = c.read_u16(), c.read_u16()
+    e = emitter_new(q, eid)
+    e["name"] = c.read_string_u16()
+    e["start_frame"], e["end_frame"] = c.read_u16(), c.read_u16()
+    sc = c.read_u8()
+    if sc >= 4:
+        raise V2Error("unknown particle emitter shape")
+    e["shape"] = _EMITTER_SHAPES[sc]
+    e["position"] = [F(), F()]; e["size"] = [F(), F()]; e["angle"] = F(); e["rate"] = F(); e["burst"] = c.read_u16()
+    lt, ltv = F(), F()
+    e["lifetime"] = _varied(lt, f32(lt * ltv))
+    sp, spv = F(), F()
+    e["speed"] = _varied(sp, f32(abs(sp) * spv))
+    d, spread = F(), F()
+    e["direction"] = _varied(d, spread)
+    e["gravity"] = [F(), F()]
+    e["drag"] = _varied(F(), 0.0)
+    e["size_start"] = _varied(F(), 0.0)
+    e["size_end"] = _varied(F(), 0.0)
+    e["color_start"] = rgba(c.read_exact(4)); e["color_end"] = rgba(c.read_exact(4))
+    e["color_start_variance"] = rgba(bytes(4))
+    spin, spin_v = F(), F()
+    turn = f32(spin * lt)
+    e["spin_start"] = _varied(0.0, 0.0 if spin == 0.0 else 180.0)
+    e["spin_end"] = _varied(turn, f32(abs(turn) * spin_v))
+    e["look"] = _read_look(c, True)
+    if e["look"] == "Spark":
+        e["face_motion"] = True
+        e["stretch"] = f32(0.8)
+    e["additive"] = False
+    e["fade_in"] = _varied(0.0, 0.0); e["fade_out"] = _varied(0.0, 0.0)
+    e["edge_bounce"] = F(); e["max_particles"] = c.read_u16(); e["seed"] = c.read_u32()
+    e["live"] = c.read_u8() != 0
+    e["layer_id"] = _opt_layer(c)
+    return e
+
+
+def _sanitize_varied(v: dict, lo: float, hi: float, fb: float) -> None:  # particles.rs 86
+    v["value"] = finite_clamp(v["value"], lo, hi, fb)
+    v["variance"] = finite_clamp(v["variance"], 0.0, f32(f32(hi) - f32(lo)), 0.0)
+
+
+def read_particles(c: Cursor) -> dict:  # particles.rs 548 (+ sanitize 54/397)
+    first = c.read_u16()
+    if first == 0xFFFF:
+        if c.read_u8() != PART_LAYOUT_VERSION:
+            raise V2Error("unknown particle layout")
+        ems = [_read_emitter(c) for _ in range(c.read_u16())]
+    else:
+        ems = [_read_first_layout(c) for _ in range(first)]
+    seen = set()
+    ems = [e for e in ems if not ((e["q0rg_id"], e["emitter_id"]) in seen or seen.add((e["q0rg_id"], e["emitter_id"])))]
+    fc, FAR = finite_clamp, 100000.0
+    for e in ems:
+        if e["end_frame"] < e["start_frame"]:
+            e["start_frame"], e["end_frame"] = e["end_frame"], e["start_frame"]
+        e["position"] = [fc(v, -FAR, FAR, 0.0) for v in e["position"]]
+        e["gravity"] = [fc(v, -FAR, FAR, 0.0) for v in e["gravity"]]
+        e["size"] = [fc(v, 0.0, FAR, 0.0) for v in e["size"]]
+        e["angle"] = fc(e["angle"], -36000.0, 36000.0, 0.0)
+        e["rate"] = fc(e["rate"], 0.0, 5000.0, 40.0)
+        e["max_particles"] = min(max(e["max_particles"], 1), 20000)
+        e["emit_seconds"] = fc(e["emit_seconds"], 0.0, 3600.0, 0.0)
+        for k, lo, hi, fb in (("lifetime", 0.02, 600.0, 1.0), ("direction", -36000.0, 36000.0, 270.0),
+                              ("speed", -FAR, FAR, 0.0), ("radial_accel", -FAR, FAR, 0.0),
+                              ("tangential_accel", -FAR, FAR, 0.0), ("drag", 0.0, 100.0, 0.0),
+                              ("start_radius", 0.0, FAR, 100.0), ("end_radius", 0.0, FAR, 0.0),
+                              ("orbit", -FAR, FAR, 180.0), ("size_start", 0.0, 10000.0, 10.0),
+                              ("size_end", 0.0, 10000.0, 2.0), ("spin_start", -FAR, FAR, 0.0),
+                              ("spin_end", -FAR, FAR, 0.0), ("fade_in", 0.0, 600.0, 0.0),
+                              ("fade_out", 0.0, 600.0, 0.0)):
+            _sanitize_varied(e[k], lo, hi, fb)
+            if k == "direction":
+                e[k]["variance"] = min(e[k]["variance"], 180.0)
+        e["stretch"] = fc(e["stretch"], 0.0, 20.0, 0.0)
+        e["edge_bounce"] = fc(e["edge_bounce"], 0.0, 1.0, 0.0)
+        e["name"] = _trunc64(e["name"])
+    return {"emitters": ems}
+
+
 # ---------------------------------------------------------------- body
 
 def parse_body(body: bytes, version: int) -> dict:  # v2.rs 7768
@@ -1189,7 +1346,9 @@ def parse_body(body: bytes, version: int) -> dict:  # v2.rs 7768
         else:
             rt["physics"] = {"bodies": [], "liquids": [], "links": [], "scenes": []}
         out["runtime_complete"].append("physics")
-        raise Unported("runtime.particles (particles.rs read 548, v2.rs 8191-)", c.offset)
+        rt["particles"] = read_particles(c) if version >= Q1S_VERSION_PARTICLES else {"emitters": []}
+        out["runtime_complete"].append("particles")
+        raise Unported("runtime.lighting (lighting.rs read, v2.rs 8194-)", c.offset)
     except Unported as u:
         out["stopped_at"] = {"section": u.section, "body_offset": u.pos}
         out["rest"] = body[u.pos:]
