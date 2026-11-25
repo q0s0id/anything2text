@@ -10,8 +10,8 @@ images. Every file is converted through the registry as a child (like ZIP member
 system area / boot images are kept, and bytes no structure explains are kept as raw blobs
 with offsets. Raw 2352-byte sector images (MODE1/MODE2 .bin) are handled by extracting the
 2048-byte user data of each sector first (offsets in the report then refer to that view).
-UDF: the volume recognition sequence (BEA01/NSR02/NSR03/TEA01) and anchor are reported; the
-UDF file system itself is not decoded yet.
+UDF bridge discs: the UDF tree (src/a2t/formats/udf.py) is decoded too and matched to the ISO 9660
+files by data offset; UDF-only images are handled by the separate ``udf`` converter.
 """
 from __future__ import annotations
 
@@ -620,6 +620,27 @@ class IsoConverter:
                 else:
                     e["image"] = Blob(b, e["load_rba"] * bs, "boot image")
                     cov.mark(e["load_rba"] * bs, len(b), "El Torito boot image")
+        if iso["udf"]:
+            from .udf import UdfError, parse_udf
+            try:
+                u = parse_udf(view, cov)
+                for w in u.pop("warnings"):
+                    rep.warn(w)
+                by_off = {x["offset"]: x["path"] for x in listing}
+                ufiles = []
+                for f in u.pop("files"):
+                    f.pop("_content", None)
+                    if f.get("offset") in by_off:
+                        f["iso9660_path"] = by_off[f["offset"]]
+                    ufiles.append(f)
+                iso["udf"].update(u)
+                iso["udf"]["files"] = ufiles
+                iso["udf"]["note"] = "UDF tree decoded; file contents are converted once, via the ISO 9660 view (see iso9660_path)"
+                only_udf = [f["path"] for f in ufiles if "iso9660_path" not in f and f.get("file_type") == "file"]
+                if only_udf:
+                    rep.warn(f"{len(only_udf)} UDF files have no ISO 9660 twin (listed under udf.files, not converted): {only_udf[:5]}")
+            except (UdfError, struct.error, IndexError) as e:
+                rep.warn(f"UDF: {e}")
         sysarea = view[:16 * SECTOR]
         data_out = {"volume_descriptors": iso["volume_descriptors"], "path_tables": iso["path_tables"], "directories": iso["dirs"],
                     "files": listing, "rock_ridge": iso["rock_ridge"], "el_torito": boot, "udf": iso["udf"]}
@@ -640,7 +661,7 @@ class IsoConverter:
                        "volume_space_size": pvd["volume_space_size"], "block_size": bs, "image_bytes_expected": pvd["volume_space_size"] * bs,
                        "files": len(listing), "directories": len(iso["dirs"]), "total_file_bytes": sum(x["size"] for x in listing),
                        "extensions": [x for x, on in (("Rock Ridge", iso["rock_ridge"] is not None), (f"Joliet level {iso['joliet']['level']}" if iso["joliet"] else "Joliet", bool(iso["joliet"])),
-                                                      ("El Torito", bool(boot)), ("UDF (not decoded)", bool(iso["udf"]))) if on],
+                                                      ("El Torito", bool(boot)), ("UDF" if iso["udf"] and "files" in iso["udf"] else "UDF (not decoded)", bool(iso["udf"]))) if on],
                        "formats": dict(sorted(collections.Counter(c.format_id for c in rep.children).items()))}
         if raw_mode:
             rep.summary["raw_sector_mode"] = raw_mode

@@ -3,7 +3,7 @@
 
 Usage: <venv-with-pycdlib>/bin/python tools/crosscheck_iso.py [images...] (default tests/samples/iso/*.iso).
 Compares the file list (path, size, content sha256) of the Rock Ridge (or plain ISO 9660) view and of the
-Joliet view, plus directory paths and symlink targets.
+Joliet view and of the UDF view (bridge discs), plus directory paths and symlink targets.
 """
 import glob
 import hashlib
@@ -23,7 +23,7 @@ def theirs(path, kind):
     iso = pycdlib.PyCdlib()
     iso.open(path)
     files, dirs, links = {}, set(), {}
-    kw = {"rr": "rr_path", "joliet": "joliet_path", "iso": "iso_path"}[kind]
+    kw = {"rr": "rr_path", "joliet": "joliet_path", "iso": "iso_path", "udf": "udf_path"}[kind]
     for root, ds, fs in iso.walk(**{kw: "/"}):
         for d in ds:
             dirs.add((root.rstrip("/") + "/" + d))
@@ -76,6 +76,15 @@ def main():
                 mj[f["path"]] = (len(body), hashlib.sha256(body).hexdigest())
             if mj != jf:
                 problems.append(f"{p}: joliet files differ: {sorted(set(mj) ^ set(jf))}")
+        if r["udf"]:
+            from a2t.formats import udf
+            u = udf.parse_udf(d)
+            mu = {f["path"]: (len(c := f["_content"]()), hashlib.sha256(c).hexdigest()) for f in u["files"]}
+            uf, ud, _l, _r, _j = theirs(p, "udf")
+            if mu != uf:
+                problems.append(f"{p}: UDF files differ: {mu} vs {uf}")
+            if {x["path"] for x in u["dirs"] if x["path"] != "/"} != ud:
+                problems.append(f"{p}: UDF dirs differ")
         print(f"{os.path.basename(p)}: {len(mine)} files, {len(mdirs)} dirs, rr={has_rr} joliet={bool(jol)}")
     print("\n".join(problems) or "all equal")
     return 1 if problems else 0

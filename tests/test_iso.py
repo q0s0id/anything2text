@@ -98,12 +98,49 @@ def test_raw_2352_sector_image():
     assert any("raw 2352-byte" in w for w in rep.warnings)
 
 
-def test_udf_bridge_detected():
+def test_udf_bridge_decoded():
     rep = convert_bytes(load("udf_bridge.iso"), "u.iso")
-    assert rep.format_id == "iso9660" and "UDF (not decoded)" in rep.summary["extensions"]
+    assert rep.format_id == "iso9660" and not rep.warnings and rep.summary["extensions"] == ["UDF"]
     u = rep.data["udf"]
     assert [x["id"] for x in u["recognition_sequence"]] in (["BEA01", "NSR02", "TEA01"], ["BEA01", "NSR03", "TEA01"]) and u["anchor"]["sector"] == 256
-    assert files_of(rep)["/HELLO.TXT"]["size"] == 16
+    assert u["logical_volume"]["domain_id"] == "*OSTA UDF Compliant" and u["file_set"]["file_set_id"] == "A2T_UDF"
+    assert all(x["checksum_ok"] and x["crc_ok"] for x in u["descriptors"])
+    f = u["files"][0]
+    assert f["path"] == "/hello.txt" and f["size"] == 16 and f["iso9660_path"] == "/HELLO.TXT" and f["permissions"] == "r--r--r--"
+    assert files_of(rep)["/HELLO.TXT"]["size"] == 16 and len(rep.children) == 1  # converted once
+    assert all(not x.data.strip(b"\0") for x in rep.unparsed)
+
+
+def pure_udf():
+    d = bytearray(load("udf_bridge.iso"))
+    seq = [bytes(d[k * 2048:(k + 1) * 2048]) for k in (18, 19, 20)]
+    for i, k in enumerate((16, 17, 18)):
+        d[k * 2048:(k + 1) * 2048] = seq[i]
+    d[19 * 2048:21 * 2048] = bytes(4096)
+    return bytes(d)
+
+
+def test_udf_only_image():
+    d = pure_udf()
+    assert pick(d, "movie.iso").id == "udf"
+    rep = convert_bytes(d, "movie.iso")
+    assert rep.format_id == "udf" and not rep.errors and not rep.warnings
+    assert rep.summary["volume_id"] == "A2T_UDF" and rep.summary["files"] == 1 and rep.summary["partitions"] == 1
+    assert rep.children[0].source["path"] == "movie.iso!/hello.txt" and rep.children[0].source["size"] == 16
+    # damage: broken anchor -> error with raw bytes; corrupted descriptors -> warnings, no crash
+    bad = bytearray(d)
+    bad[256 * 2048:256 * 2048 + 16] = bytes(16)
+    bad[-2048:] = bytes(2048)
+    r = convert_bytes(bytes(bad), "movie.iso")
+    assert r.format_id == "udf" and r.errors and r.data["raw"].data == bytes(bad)
+    rnd = random.Random(3)
+    for _ in range(80):
+        b = bytearray(d)
+        for _ in range(rnd.randint(1, 12)):
+            b[rnd.randrange(32 * 2048, len(b))] = rnd.randrange(256)
+        r = convert_bytes(bytes(b), "movie.iso")
+        assert r.format_id == "udf"
+        r.to_json(Options(blob_mode="summary"))
 
 
 def test_truncation_corruption_and_detection():
