@@ -719,7 +719,7 @@ def esc_block(s: str) -> str:
 @register
 class PlistConverter:
     id = "plist"
-    name = "Apple property list (binary / XML)"
+    name = "Apple property list (binary / XML / text)"
     extensions = (".plist", ".strings", ".nib", ".entitlements", ".bplist", ".savedstate", ".webloc")
     description = "bplist00 (trailer + offset table validated, every object type incl. UID/date/data/set, unreachable objects, raw gaps) and XML plists; NSKeyedArchiver class summary."
 
