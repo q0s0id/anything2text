@@ -481,7 +481,7 @@ def parse_asset(c: Cursor, version: int, packed: bool, earlier: list, media: dic
             raise V2Error("shared media reference must name an earlier media asset")
         asset = {"Q0v": {"asset_id": asset_id, "bytes": media["by_id"][original]}}
     elif kind == ASSET_KIND_RIG and version >= Q1S_VERSION_RIGGING:
-        raise Unported("asset:Rig (read_rig_asset v2.rs 8483-8803)", start)
+        asset = {"Rig": read_rig_asset(c, asset_id, version, start)}
     elif kind == ASSET_KIND_MODEL and version >= Q1S_VERSION_THREE_D:
         asset = {"Model": {"asset_id": asset_id, "data": b64(read_model_envelope(c))}}
     elif kind == ASSET_KIND_RASTER and version >= Q1S_VERSION_RASTER:
@@ -1522,6 +1522,35 @@ def read_scene3d(c: Cursor) -> dict:  # wire.rs 885 (+ Scene3dData::sanitize sce
     for t in poses:
         t["keys"] = _dedup_sorted(t["keys"])
     return {"setups": setups, "poses": poses}
+
+
+def read_rig_asset(c: Cursor, asset_id: int, version: int, start: int) -> dict:  # v2.rs 8483 (partial)
+    """Header + nodes ported; any other rig section still raises Unported at the asset start."""
+    owner = c.read_u16()
+    counts = [c.read_u16() for _ in range(6)]  # nodes, controls, constraints, channels, drivers, poses
+    counts.append(c.read_u16() if version >= 17 else 0)  # Q1S_VERSION_RIG_DEFORMERS
+    counts += [c.read_u16() for _ in range(3)] if version >= 18 else [0, 0, 0]  # RIG_POSE_VARIANTS
+    if any(counts[1:]):
+        raise Unported("asset:Rig sections after nodes (read_rig_asset v2.rs 8527-8803)", start)
+    nodes = []
+    for _ in range(counts[0]):
+        nid, name = c.read_u16(), c.read_string_u16()
+        f = c.read_u8()
+        if f > 1:
+            raise V2Error("invalid optional u16 flag")
+        parent = c.read_u16() if f else None
+        tx, ty, sx, sy, rot, skx, sky = (_f(c) for _ in range(7))
+        rest = {"rotation": rot, "skew_x": skx, "skew_y": sky, "sx": sx, "sy": sy, "tx": tx, "ty": ty}
+        length = _f(c)
+        b = c.read_u8()
+        if b > 1:
+            raise V2Error("invalid rig binding flag")
+        binding = {"instance_id": c.read_u32(), "bind_offset": read_affine(c)} if b else None
+        nodes.append({"node_id": nid, "name": name, "parent": parent, "rest": rest, "length": length,
+                      "binding": binding})
+    return {"asset_id": asset_id, "owner_q0rg_id": owner, "nodes": nodes, "controls": [], "constraints": [],
+            "channels": [], "drivers": [], "poses": [], "deformers": [], "pose_drivers": [], "mirror_pairs": [],
+            "variants": []}
 
 
 # ---------------------------------------------------------------- body
