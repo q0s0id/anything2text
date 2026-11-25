@@ -123,3 +123,26 @@ def test_uncompressed_and_lzma_variants_and_damage():
     for cut in (30, len(fws) // 3, len(fws) - 7):
         r = convert_bytes(fws[:cut], "cut.swf")
         json.dumps(r.to_json()); render(r)
+
+
+def test_video_streams_rewrapped_as_flv_children():
+    # TODO #2: VideoFrame payloads of each DefineVideoStream go to the FLV converter as a child
+    r = convert_file(os.path.join(D, "visual__video__colorconversion__h263__test.swf"))
+    v = next(c["data"] for c in r.data["characters"].values() if c["kind"] == "video")
+    assert v["codec_id"] == 2 and (v["width"], v["height"]) == (640, 480)
+    flv = r.children[v["flv_child"]["child_index"]]
+    assert flv.format_id == "flv"
+    assert flv.summary["video"] == "Sorenson H.263 640x480"  # dims from the H.263 bitstream == DefineVideoStream
+    r = convert_file(os.path.join(D, "visual__video__vp6_inter_frames__test.swf"))
+    v = next(c["data"] for c in r.data["characters"].values() if c["kind"] == "video")
+    assert v["frames_present"] == 16 and v["keyframes"] == 1
+    flv = r.children[v["flv_child"]["child_index"]]
+    assert flv.format_id == "flv" and flv.summary["tags"] == 16 and flv.summary["keyframes"] == 1
+
+
+def test_h263_header_16bit_custom_size():
+    from a2t.formats.video import h263_picture_header
+    # PSC, version 0, TR 5, size 1 (16-bit custom) w=640 h=480, picture type P
+    bits = (1 << 55) | (0 << 50) | (5 << 42) | (1 << 39) | (640 << 23) | (480 << 7) | (1 << 5)
+    h = h263_picture_header(bits.to_bytes(9, "big"))
+    assert (h["temporal_ref"], h["width"], h["height"], h["picture_type"]) == (5, 640, 480, "P (inter)")

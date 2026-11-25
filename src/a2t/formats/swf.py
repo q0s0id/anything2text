@@ -958,11 +958,14 @@ class SwfParser:
         elif code == 60:
             cid, nf, w, h, f, codec = struct.unpack_from("<HHHHBB", body)
             r.p = 10
-            d = {"id": cid, "frames": nf, "width": w, "height": h, "deblocking": f >> 1 & 7, "smoothing": bool(f & 1), "codec": VIDEO_CODECS.get(codec, codec)}
+            d = {"id": cid, "frames": nf, "width": w, "height": h, "deblocking": f >> 1 & 7, "smoothing": bool(f & 1), "codec": VIDEO_CODECS.get(codec, codec), "codec_id": codec}
             t.update(d)
             self.define(cid, "video", d)
         elif code == 61:
             t["stream_id"], t["frame"] = r.u16(), r.u16(); t["bytes"] = r.left()
+            if not hasattr(self, "video_frames"):
+                self.video_frames = {}
+            self.video_frames.setdefault(t["stream_id"], []).append((t["frame"], body[4:], base + 4))
             v = self.chars.get(t["stream_id"])
             if v:
                 v["data"]["frame_bytes"] = v["data"].get("frame_bytes", 0) + r.left()
@@ -1063,6 +1066,45 @@ class SwfParser:
         self.rep.children.append(c)
         self.child_count += 1
         return {"child_index": len(self.rep.children) - 1, "format": c.format_id, "summary": c.summary}
+
+
+def swf_video_to_flv(codec: int, frames: list, fps: float) -> tuple[bytes, list]:
+    """VideoFrame payloads of one DefineVideoStream -> video-only FLV (TODO #2), plus per-frame info.
+
+    Payload bytes are copied unchanged; FLV adds the 1-byte VideoTagHeader (frame type | codec id) and,
+    for VP6 / VP6 alpha, the 1-byte FLV size-adjustment field (0) that SWF packets do not carry.
+    Frame type: H.263 picture-type bits / VP6 frame-mode bit; Screen video: first frame key, rest inter
+    (assumed: the SWF packet has no frame-type flag)."""
+    from .fla import h263_picture_header
+    out = bytearray(b"FLV\x01\x01" + struct.pack(">I", 9) + b"\0\0\0\0")
+    info = []
+    for i, (num, data, off) in enumerate(frames):
+        key = i == 0
+        if codec == 2:
+            h = h263_picture_header(data)
+            key = bool(h) and h["picture_type"] == "I (key)"
+        elif codec in (4, 5) and data:
+            key = not data[0 if codec == 4 else 3] & 0x80 if len(data) > 3 else key
+        body = bytes([(1 if key else 2) << 4 | codec]) + (b"\0" if codec in (4, 5) else b"") + data
+        ts = round(num * 1000 / fps) if fps else 0
+        out += bytes([9]) + len(body).to_bytes(3, "big") + (ts & 0xFFFFFF).to_bytes(3, "big") + bytes([ts >> 24 & 0xFF]) + b"\0\0\0"
+        out += body + struct.pack(">I", 11 + len(body))
+        info.append({"frame": num, "offset": off, "size": len(data), "key": key})
+    return bytes(out), info
+
+
+def swf_video_children(P: "SwfParser", fps: float) -> None:
+    for sid, frames in sorted(getattr(P, "video_frames", {}).items()):
+        ch = P.chars.get(sid)
+        if not ch or ch["kind"] != "video":
+            continue
+        codec = ch["data"].get("codec_id")
+        if codec not in (2, 3, 4, 5, 6):
+            ch["data"]["flv_child"] = f"not re-wrapped (codec {codec})"
+            continue
+        flv, info = swf_video_to_flv(codec, frames, fps)
+        ch["data"]["keyframes"] = sum(1 for x in info if x["key"])
+        ch["data"]["flv_child"] = P.child(flv, f"video_{sid}.flv")
 
 
 def timeline(tags: list, parser: SwfParser) -> list:
@@ -1174,6 +1216,7 @@ class SwfConverter:
         start = r.p + 4
         P = SwfParser(body, ver, rep, opts, path)
         tags = P.tags(start, len(body), "root")
+        swf_video_children(P, hdr["frame_rate"])
         tl = timeline(tags, P)
         lib = []
         for cid, ch in sorted(P.chars.items()):

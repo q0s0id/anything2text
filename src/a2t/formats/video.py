@@ -818,6 +818,33 @@ def _strip_private(boxes):
 
 FLV_SOUND = {0: "Linear PCM (platform endian)", 1: "ADPCM", 2: "MP3", 3: "Linear PCM (little endian)", 4: "Nellymoser 16 kHz mono",
              5: "Nellymoser 8 kHz mono", 6: "Nellymoser", 7: "G.711 A-law", 8: "G.711 mu-law", 10: "AAC", 11: "Speex", 14: "MP3 8 kHz", 15: "Device-specific"}
+
+def h263_picture_header(f: bytes) -> dict | None:
+    """Sorenson H.263 picture header (17-bit PSC, version 5, TR 8, size 3 [+ custom w/h], picture type 2)."""
+    if len(f) < 9:
+        f = f + bytes(9 - len(f)) if len(f) >= 5 else None
+        if f is None:
+            return None
+    bits = int.from_bytes(f[:9], "big")  # 72 bits: enough for the 16-bit custom size + picture type
+    get = lambda pos, n: (bits >> (72 - pos - n)) & ((1 << n) - 1)
+    if get(0, 17) != 1:
+        return None
+    out = {"version": get(17, 5), "temporal_ref": get(22, 8)}
+    sz, pos = get(30, 3), 33
+    fixed = {2: (352, 288), 3: (176, 144), 4: (128, 96), 5: (320, 240), 6: (160, 120)}
+    if sz in fixed:
+        out["width"], out["height"] = fixed[sz]
+    elif sz in (0, 1):
+        n = 8 if sz == 0 else 16
+        out["width"], out["height"] = get(pos, n), get(pos + n, n)
+        pos += 2 * n
+    else:
+        return None
+    pt = get(pos, 2)
+    out["picture_type"] = {0: "I (key)", 1: "P (inter)", 2: "disposable P"}.get(pt, pt)
+    return out
+
+
 FLV_VIDEO = {1: "JPEG", 2: "Sorenson H.263", 3: "Screen video", 4: "On2 VP6", 5: "On2 VP6 with alpha", 6: "Screen video v2", 7: "AVC (H.264)",
              12: "HEVC (H.265, ext)", 13: "AV1 (ext)"}
 FLV_FRAME = {1: "keyframe", 2: "inter frame", 3: "disposable inter frame", 4: "generated keyframe", 5: "video info/command"}
@@ -951,18 +978,13 @@ class FlvConverter:
                             v["avcC"] = decode_avcc(body[5:])
                         except (IndexError, struct.error):
                             v["avcC_error"] = "truncated"
-                elif cid == 2 and len(body) >= 9:
-                    # Sorenson H.263 picture header: 17-bit start code, version 5, temporal ref 8, size 3
-                    bits = int.from_bytes(body[1:9], "big")
-                    sz = (bits >> (64 - 30 - 3)) & 7
-                    fixed = {2: (352, 288), 3: (176, 144), 4: (128, 96), 5: (320, 240), 6: (160, 120)}
-                    if sz in fixed:
-                        v["width"], v["height"] = fixed[sz]
-                    elif sz in (0, 1):
-                        n = 8 if sz == 0 else 16
-                        off = 64 - 33
-                        v["width"] = (bits >> (off - n)) & ((1 << n) - 1)
-                        v["height"] = (bits >> (off - 2 * n)) & ((1 << n) - 1)
+                elif cid == 2 and len(body) >= 6:
+                    # Sorenson H.263 picture header (the old inline parse overflowed its 64-bit window
+                    # for 16-bit custom sizes: "negative shift count" -> whole FLV fell back to generic)
+                    h = h263_picture_header(body[1:])
+                    if h:
+                        v["width"], v["height"] = h["width"], h["height"]
+                        v["h263_picture_type"] = h["picture_type"]
                 tag.update(v)
                 stats["video"][v["codec"]] += 1
                 first_video = first_video or v

@@ -115,28 +115,7 @@ def _chunks(b: bytes, p: int) -> tuple[bytes, int]:
     return bytes(raw), p
 
 
-def h263_picture_header(f: bytes) -> dict | None:
-    """Sorenson H.263 picture header (17-bit PSC, version 5, TR 8, size 3 [+ custom w/h], picture type 2)."""
-    if len(f) < 8:
-        return None
-    bits = int.from_bytes(f[:8], "big")
-    get = lambda pos, n: (bits >> (64 - pos - n)) & ((1 << n) - 1)
-    if get(0, 17) != 1:
-        return None
-    out = {"version": get(17, 5), "temporal_ref": get(22, 8)}
-    sz, pos = get(30, 3), 33
-    fixed = {2: (352, 288), 3: (176, 144), 4: (128, 96), 5: (320, 240), 6: (160, 120)}
-    if sz in fixed:
-        out["width"], out["height"] = fixed[sz]
-    elif sz in (0, 1):
-        n = 8 if sz == 0 else 16
-        out["width"], out["height"] = get(pos, n), get(pos + n, n)
-        pos += 2 * n
-    else:
-        return None
-    pt = get(pos, 2)
-    out["picture_type"] = {0: "I (key)", 1: "P (inter)", 2: "disposable P"}.get(pt, pt)
-    return out
+from .video import h263_picture_header  # noqa: E402 (shared with the FLV converter)
 
 
 def decode_video_dat(b: bytes) -> dict | None:
