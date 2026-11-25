@@ -67,6 +67,21 @@ ems[0].update(name="e" * 90, start_frame=40, end_frame=3, position=[2e5, -2e5], 
 ems[1].update(max_particles=30000, direction=V(10.0, 250.0), orbit=V(2e5, 0.5), spin_end=V(-3e5, 7.25), fade_out=V(-1.0, 0.0))
 ems.append(dict(ems[2], name="dup dropped"))
 P["runtime"]["particles"] = {"emitters": ems}
+def light(lid, **k):
+    l = {"light_id": lid, "name": f"light{lid}", "kind": "Point", "enabled": True, "position": [10.0, 20.0], "follow": None,
+         "color": rgba(255, 214, 150, 255), "intensity": 1.0, "radius": 180.0, "softness": 0.8, "direction": 90.0, "cone": 50.0,
+         "cone_softness": 0.4, "glow": 0.15, "flicker": 0.0, "flicker_speed": 8.0, "keys": []}
+    l.update(k); return l
+key = lambda f, **k: dict({"frame": f, "position": [1.0, 2.0], "color": rgba(1, 2, 3, 4), "intensity": 1.0, "radius": 50.0,
+                           "direction": 0.0}, **k)
+lights = [light(1, kind="Spot", follow=100, name="L" * 70, intensity=9.0, radius=-1.0, softness=2.0, direction=4e4, cone=0.5,
+                cone_softness=-1.0, glow=5.0, flicker=0.5, flicker_speed=90.0, position=[3e5, -1.5],
+                keys=[key(5, intensity=10.0), key(1, radius=2e5), key(5, direction=1.0), key(3, position=[-3e5, 0.0])]),
+          light(2, enabled=False), light(1)] + [light(10 + i) for i in range(32)]
+P["runtime"]["lighting"] = {"setups": [{"q0rg_id": qid, "enabled": False, "layer_id": 78, "darkness": 1.5, "ambient": rgba(1, 2, 3, 255),
+                                        "lights": lights},
+                                       {"q0rg_id": qid + 1, "enabled": True, "layer_id": None, "darkness": 0.5, "ambient": rgba(20, 26, 52, 255), "lights": []},
+                                       {"q0rg_id": qid, "enabled": True, "layer_id": None, "darkness": 0.5, "ambient": rgba(0, 0, 0, 0), "lights": []}]}
 json.dump(src, open(G + "physics_stress.source.json", "w"))
 for out in ["physics_stress.q1s", "physics_stress.q0s"]:
     r = subprocess.run(["bin/q0dump", "from-json", G + "physics_stress.source.json", G + out], capture_output=True, text=True)

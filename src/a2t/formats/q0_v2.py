@@ -1290,6 +1290,63 @@ def read_particles(c: Cursor) -> dict:  # particles.rs 548 (+ sanitize 54/397)
     return {"emitters": ems}
 
 
+# ---------------------------------------------------------------- lighting.rs
+
+MAX_LIGHTS = 32
+
+
+def read_lighting(c: Cursor) -> dict:  # lighting.rs 573 (+ sanitize 54/149/340)
+    if c.read_u8() != 1:
+        raise V2Error("unknown lighting layout")
+    F = c.read_f32
+    setups = []
+    for _ in range(c.read_u16()):
+        s = {"q0rg_id": c.read_u16(), "enabled": c.read_u8() != 0, "layer_id": _opt_layer(c), "darkness": F(),
+             "ambient": rgba(c.read_exact(4)), "lights": []}
+        for _ in range(c.read_u16()):
+            lid = c.read_u16()
+            lt = {"light_id": lid, "name": c.read_string_u16()}
+            lt["kind"] = _phys_code(c.read_u8(), ("Point", "Spot"), "light kind")
+            lt["enabled"] = c.read_u8() != 0
+            lt["position"] = [F(), F()]
+            lt["follow"] = None if c.read_u8() == 0 else c.read_u32()
+            lt["color"] = rgba(c.read_exact(4))
+            for k in ("intensity", "radius", "softness", "direction", "cone", "cone_softness", "glow", "flicker",
+                      "flicker_speed"):
+                lt[k] = F()
+            lt["keys"] = [{"frame": c.read_u16(), "position": [F(), F()], "color": rgba(c.read_exact(4)),
+                           "intensity": F(), "radius": F(), "direction": F()} for _ in range(c.read_u16())]
+            s["lights"].append(lt)
+        setups.append(s)
+    fc, FAR = finite_clamp, 100000.0
+    seen = set()
+    setups = [s for s in setups if not (s["q0rg_id"] in seen or seen.add(s["q0rg_id"]))]
+    for s in setups:
+        s["darkness"] = fc(s["darkness"], 0.0, 1.0, 0.75)
+        seen = set()
+        s["lights"] = [x for x in s["lights"] if not (x["light_id"] in seen or seen.add(x["light_id"]))][:MAX_LIGHTS]
+        for x in s["lights"]:
+            x["position"] = [fc(v, -FAR, FAR, 0.0) for v in x["position"]]
+            x["intensity"] = fc(x["intensity"], 0.0, 8.0, 1.0)
+            x["radius"] = fc(x["radius"], 0.0, FAR, 180.0)
+            x["softness"] = fc(x["softness"], 0.0, 1.0, 0.8)
+            x["direction"] = fc(x["direction"], -36000.0, 36000.0, 90.0)
+            x["cone"] = fc(x["cone"], 1.0, 360.0, 50.0)
+            x["cone_softness"] = fc(x["cone_softness"], 0.0, 1.0, 0.4)
+            x["glow"] = fc(x["glow"], 0.0, 4.0, 0.15)
+            x["flicker"] = fc(x["flicker"], 0.0, 1.0, 0.0)
+            x["flicker_speed"] = fc(x["flicker_speed"], 0.0, 60.0, 8.0)
+            x["name"] = _trunc64(x["name"])
+            keys = sorted(x["keys"], key=lambda k: k["frame"])  # stable sort_by_key
+            x["keys"] = [k for i, k in enumerate(keys) if i == 0 or keys[i - 1]["frame"] != k["frame"]]
+            for k in x["keys"]:
+                k["position"] = [fc(v, -FAR, FAR, 0.0) for v in k["position"]]
+                k["intensity"] = fc(k["intensity"], 0.0, 8.0, 1.0)
+                k["radius"] = fc(k["radius"], 0.0, FAR, 180.0)
+                k["direction"] = fc(k["direction"], -36000.0, 36000.0, 90.0)
+    return {"setups": setups}
+
+
 # ---------------------------------------------------------------- body
 
 def parse_body(body: bytes, version: int) -> dict:  # v2.rs 7768
@@ -1348,7 +1405,10 @@ def parse_body(body: bytes, version: int) -> dict:  # v2.rs 7768
         out["runtime_complete"].append("physics")
         rt["particles"] = read_particles(c) if version >= Q1S_VERSION_PARTICLES else {"emitters": []}
         out["runtime_complete"].append("particles")
-        raise Unported("runtime.lighting (lighting.rs read, v2.rs 8194-)", c.offset)
+        rt["lighting"] = (read_lighting(c) if version >= Q1S_VERSION_PARTICLES and c.remaining() > 0
+                          else {"setups": []})  # the first particle builds wrote no lighting block
+        out["runtime_complete"].append("lighting")
+        raise Unported("runtime.scene3d (three/wire.rs read_scene, v2.rs 8198-)", c.offset)
     except Unported as u:
         out["stopped_at"] = {"section": u.section, "body_offset": u.pos}
         out["rest"] = body[u.pos:]
