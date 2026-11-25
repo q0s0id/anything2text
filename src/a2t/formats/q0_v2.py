@@ -1525,13 +1525,13 @@ def read_scene3d(c: Cursor) -> dict:  # wire.rs 885 (+ Scene3dData::sanitize sce
 
 
 def read_rig_asset(c: Cursor, asset_id: int, version: int, start: int) -> dict:  # v2.rs 8483 (partial)
-    """Header + nodes + controls ported; any other rig section still raises Unported at the asset start."""
+    """Header + nodes + controls + constraints ported; any other rig section still raises Unported at the asset start."""
     owner = c.read_u16()
     counts = [c.read_u16() for _ in range(6)]  # nodes, controls, constraints, channels, drivers, poses
     counts.append(c.read_u16() if version >= 17 else 0)  # Q1S_VERSION_RIG_DEFORMERS
     counts += [c.read_u16() for _ in range(3)] if version >= 18 else [0, 0, 0]  # RIG_POSE_VARIANTS
-    if any(counts[2:]):
-        raise Unported("asset:Rig sections after controls (read_rig_asset v2.rs 8559-8803)", start)
+    if any(counts[3:]):
+        raise Unported("asset:Rig sections after constraints (read_rig_asset v2.rs 8616-8803)", start)
     nodes = []
     for _ in range(counts[0]):
         nid, name = c.read_u16(), c.read_string_u16()
@@ -1562,7 +1562,39 @@ def read_rig_asset(c: Cursor, asset_id: int, version: int, start: int) -> dict: 
         controls.append({"control_id": cid, "name": name, "kind": ("Position2D", "Rotation", "Slider", "Toggle")[k],
                          "target_node": target, "rest_x": rx, "rest_y": ry, "rest_value": rv, "min_value": mn,
                          "max_value": mx, "public_in_simple": c.read_bool("rig control public")})
-    return {"asset_id": asset_id, "owner_q0rg_id": owner, "nodes": nodes, "controls": controls, "constraints": [],
+    constraints = []
+    U16, F_, OPT, BOOL = "u16", "f32", "opt", "bool"
+    layouts = {  # v2.rs 8559-8612: (variant, [(field, type)...]) after the shared kind + constraint_id
+        0: ("RotationLimit", [("node_id", U16), ("min_radians", F_), ("max_radians", F_)]),
+        1: ("TwoBoneIk", [("root_node", U16), ("mid_node", U16), ("tip_node", U16), ("target_control", U16),
+                          ("pole_control", OPT), ("weight", F_), ("allow_stretch", BOOL), ("max_stretch", F_)]),
+        2: ("PositionLimit", [("node_id", U16), ("min_x", F_), ("max_x", F_), ("min_y", F_), ("max_y", F_)]),
+        3: ("Aim", [("node_id", U16), ("target_control", U16), ("angle_offset", F_), ("weight", F_)]),
+        4: ("Transform", [("node_id", U16), ("target_node", U16), ("position_weight", F_), ("rotation_weight", F_)]),
+        5: ("Distance", [("node_id", U16), ("target_control", U16), ("min_distance", F_), ("max_distance", F_),
+                         ("weight", F_)]),
+    }
+    for _ in range(counts[2]):
+        kind, cid = c.read_u8(), c.read_u16()
+        if kind not in layouts:
+            raise V2Error("invalid rig constraint kind")
+        variant, fields = layouts[kind]
+        body = {"constraint_id": cid}
+        for name, ty in fields:
+            if ty == U16:
+                body[name] = c.read_u16()
+            elif ty == F_:
+                body[name] = _f(c)
+            elif ty == BOOL:
+                body[name] = c.read_bool("rig ik stretch")
+            else:
+                f = c.read_u8()
+                if f > 1:
+                    raise V2Error("invalid optional u16 flag")
+                body[name] = c.read_u16() if f else None
+        constraints.append({variant: body})
+    return {"asset_id": asset_id, "owner_q0rg_id": owner, "nodes": nodes, "controls": controls,
+            "constraints": constraints,
             "channels": [], "drivers": [], "poses": [], "deformers": [], "pose_drivers": [], "mirror_pairs": [],
             "variants": []}
 
