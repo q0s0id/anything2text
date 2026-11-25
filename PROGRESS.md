@@ -1,6 +1,6 @@
 # anything2text — progress log
 
-Last updated: 2026-11-25 22:08 MSK (session 1). Test suite: `python3 -m pytest -q tests/` → **187 passed**. Video converters added 2026-11-25 23:37 MSK: suite **331 passed**. SQLite + ELF/PE added 2026-11-26 00:11 MSK: suite **351 passed**. FLA MX + CS4 frame alignment 2026-11-26 00:20 MSK: suite **353 passed**.
+Last updated: 2026-11-25 22:08 MSK (session 1). Test suite: `python3 -m pytest -q tests/` → **187 passed**. Video converters added 2026-11-25 23:37 MSK: suite **331 passed**. SQLite + ELF/PE added 2026-11-26 00:11 MSK: suite **351 passed**. FLA MX + CS4 frame alignment 2026-11-26 00:20 MSK: suite **353 passed**. APK/AXML/arsc/DEX added 2026-11-26 00:27 MSK: suite **364 passed**.
 
 ## Done
 
@@ -46,6 +46,7 @@ Last updated: 2026-11-25 22:08 MSK (session 1). Test suite: `python3 -m pytest -
   `q0s_format::q0lang::compiler` and writes with `Chunk::encode`.
 - `.qir`: `q0qir/src/lib.rs` at 28eff08 (`MAGIC`, `Bundle::encode`/`decode`, `Trailer::read`, `checksum`,
   `Manifest::problems`); written by `q0build/src/app.rs`/`builder.rs`.
+| apk / axml / arsc / dex | src/a2t/formats/android.py. APK/AAB/APKS: ZIP entries as children (AXML, arsc, DEX, images, .so->ELF, inner .apk), manifest summary (package, versionCode/Name, min/target/compile SDK, permissions, features, activities/services/receivers/providers with intent filters + launcher flag, application label/icon `@0x7f...` resolved via resources.arsc), DEX overview per classes*.dex, native ABIs, v1 JAR signature (MANIFEST.MF/*.SF parsed, *.RSA/DSA/EC PKCS#7 certs: subject/issuer/serial/validity/sha256 via minimal DER walker), APK Signing Block (all ID-value pairs; v2/v3/v3.1 signers: digest+signature algorithm ids, certs, min/max SDK, pubkey sha256; padding, source stamp, Play frosting named). AXML: UTF-8/UTF-16 pools, resource map (empty attr names named from android:attr ids), namespaces, elements, CDATA, typed values (refs, attrs, bools, ints, floats, colors, dimensions, fractions) -> XML text + tree. arsc: global pool, packages, type specs, types per config (locale/density/sdk/mcc qualifiers), simple entries + bags, sparse types; listing capped `A2T_ARSC_MAX_ENTRIES` (5000), counts exact. DEX: header with adler32 + sha1 verify, map list, strings/types/protos/fields/methods, class defs (super, interfaces, flags, source file, fields, methods with signatures, code item regs/size); caps `A2T_DEX_MAX_CLASSES` (2000) / `A2T_DEX_MAX_STRINGS` (5000), counts exact | 11 tests (`tests/test_android.py`) on a synthetic APK from `tools/gen_apk_sample.py` (no Android SDK/java on the box; encoder and decoder written by the same session, so not cross-checked against aapt/apksigner/dexdump) |
 
 ## Known gaps
 
@@ -74,6 +75,12 @@ Last updated: 2026-11-25 22:08 MSK (session 1). Test suite: `python3 -m pytest -
 - FLA XFL: `cubics` edge attribute kept raw (not decoded); bin/*.dat sound data not parsed;
   embedded SWFs (bin/*.swf) only sniffed.
 - QVS: expressions are kept as text (no expression AST); WHEN/UNLESS conditional prefixes kept raw.
+- Android: verified only on the synthetic sample (no real APK, no aapt2/apksigner/dexdump cross-check). AAB manifests
+  (protobuf, base/manifest/AndroidManifest.xml) and resources.pb are not decoded; signing-block signatures and v1
+  signatures are not cryptographically verified (structure + digests listed only); APK v4 (.idsig) not handled;
+  arsc bag item names are raw ids (not resolved to attr names), overlayable/library/staged-alias chunks only skipped;
+  DEX: no bytecode disassembly, annotations/static values/debug info not decoded, hiddenapi/compact-dex (cdex) not
+  handled; manifest @refs resolved to the default config only (other configs listed in the arsc child).
 
 ## Prioritized TODO (next sessions)
 
@@ -102,7 +109,7 @@ Last updated: 2026-11-25 22:08 MSK (session 1). Test suite: `python3 -m pytest -
 
 
 ## USER PRIORITY (Nov 26, 00:19 MSK) — do these next, before other TODOs
-1. APK (Android): ZIP + binary AndroidManifest.xml (AXML) decoding, resources.arsc, DEX headers/classes/methods, signatures (v1 META-INF + v2/v3 signing block).
+1. (done 2026-11-26 00:27 MSK: src/a2t/formats/android.py, tests/test_android.py, tools/gen_apk_sample.py) APK (Android): ZIP + binary AndroidManifest.xml (AXML) decoding, resources.arsc, DEX headers/classes/methods, signatures (v1 META-INF + v2/v3 signing block). Next: cross-check on a real APK the user supplies (or one built with an SDK), AAB protobuf manifest, arsc bag attr names, DEX annotations/static values, optional crypto verification.
 2. IPA (iOS): ZIP + Info.plist (binary plist), embedded.mobileprovision (CMS/plist), Mach-O executables (fat/thin, load commands, segments, symbols, entitlements, code signature).
 3. ISO 9660 disc images in general (PVD, Joliet, Rock Ridge, UDF if feasible, full file tree, children converted recursively).
 4. PSP game images: ISO (UMD) + CSO/ZSO compressed images, PARAM.SFO, EBOOT.BIN/PBP (PSAR/DATA.PSP etc.), ICON0/PIC1 images, UMD_DATA.BIN.
