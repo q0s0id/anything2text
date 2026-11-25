@@ -53,7 +53,7 @@ Last updated: 2026-11-25 21:40 MSK (session 1). Test suite: `python3 -m pytest -
 
 ## Prioritized TODO (next sessions)
 
-1. Other q0idmation formats (.q0l, QVM bytecode, plugins) — embedded q0v assets are now done.
+1. Other q0idmation binary formats (QVM bytecode, plugins). Skip .q0l/.q0lang: user said they are plain code, no converter needed. Embedded q0v assets are done.
 2. (done: MP3/Ogg/FLAC) — next media: MP4/MOV atoms, AVI index, FLV tags (FLA video media).
 3. SWF polish: font glyph SVGs, AVM1 decompile-to-pseudocode, cross-check against FLA scenes/labels.
 4. Native Python port of q1s v2 body decoding, differential-tested against q0dump on every gen/ sample.
