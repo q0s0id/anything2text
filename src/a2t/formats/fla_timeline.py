@@ -178,7 +178,7 @@ def object_end_checks(body: dict, buf: bytes, class_map: list) -> dict:
     CPicSprite / CPicText / CPicSwf tails) are listed with offsets, not counted against
     the frame, because the frame's own fields start after them at a verified tag.
     """
-    frames, objects, resyncs = [], 0, []
+    frames, objects, resyncs, tails = [], 0, [], []
     bad_ends = []
 
     def walk(n, parent_cls):
@@ -199,6 +199,11 @@ def object_end_checks(body: dict, buf: bytes, class_map: list) -> dict:
             kind = tag_kind_at(buf, e, class_map)
             if "_resync" in n:
                 resyncs.append({"class": cls, **n["_resync"]})
+            if isinstance(n.get("_tail"), dict):
+                t = n["_tail"]
+                tails.append({"class": cls, "offset": t["offset"], "length": t["length"], "form": t["form"],
+                              "structured": t["structured"], "raw_bytes": t["raw_bytes"],
+                              "string_bytes": t["string_bytes"]})
             if kind == "invalid" or (kind == "eof" and parent_cls is not None):
                 bad_ends.append({"class": cls, "start": s, "end": e, "next": kind})
             if cls == "CPicFrame":
@@ -221,5 +226,9 @@ def object_end_checks(body: dict, buf: bytes, class_map: list) -> dict:
     walk(body, None)
     root_end = body.get("_span", [0, 0])[1] if isinstance(body, dict) else 0
     return {"frames": frames, "objects": objects, "bad_ends": bad_ends, "resyncs": resyncs,
+            "tails": tails,
+            "tail_bytes": sum(t["length"] for t in tails),
+            "tail_raw_bytes": sum(t["raw_bytes"] for t in tails if t["structured"]),
+            "tail_string_bytes": sum(t["string_bytes"] for t in tails if t["structured"]),
             "resync_bytes": sum(r["length"] for r in resyncs if r["length"] > 0),
             "root_ends_at_stream_end": root_end == len(buf)}

@@ -16,6 +16,7 @@ verbose = "-v" in sys.argv
 corpus = args[0] if len(args) > 0 else "/workspace/fla-corpus"
 swfdir = args[1] if len(args) > 1 else "/workspace/swf-corpus"
 crash = ok = sus = snd = 0
+tail_n = tail_b = tail_raw = tail_str = 0
 ex_ok = ex_bad = objs = bad_ends = resync_n = resync_b = root_bad = 0
 for f in sorted(glob.glob(os.path.join(corpus, "*.fla"))):
     raw = open(f, "rb").read()
@@ -46,6 +47,8 @@ for f in sorted(glob.glob(os.path.join(corpus, "*.fla"))):
         chk = object_end_checks(dec["body"], b, dec["class_map"])
         objs += chk["objects"]; bad_ends += len(chk["bad_ends"])
         resync_n += len(chk["resyncs"]); resync_b += chk["resync_bytes"]
+        tail_n += len(chk["tails"]); tail_b += chk["tail_bytes"]
+        tail_raw += chk["tail_raw_bytes"]; tail_str += chk["tail_string_bytes"]
         root_bad += not chk["root_ends_at_stream_end"]
         for fr in chk["frames"]:
             if fr["exact"]:
@@ -70,3 +73,4 @@ for f in sorted(glob.glob(os.path.join(corpus, "*.fla"))):
 print(f"crashes={crash} keyframes_ok={ok} suspect={sus} sounds={snd}")
 print(f"exact: frames_exact={ex_ok} frames_not_exact={ex_bad} objects={objs} objects_not_ending_at_tag={bad_ends} "
       f"roots_not_ending_at_stream_end={root_bad} resyncs={resync_n} resync_bytes={resync_b}")
+print(f"tails: n={tail_n} bytes={tail_b} (decoded strings={tail_str}, raw fields={tail_raw}, unparsed={resync_b})")

@@ -656,6 +656,15 @@ def summarize_tree(node, out=None, depth=0):
                     for k in ("media_ref", "symbol_name", "text_content", "text_font_name", "bitmap_ref"):
                         if c.get(k) not in (None, ""):
                             inst[k] = c[k]
+                    if c.get("text_instance_name"):
+                        inst["instance_name"] = c["text_instance_name"]
+                    tf = (c.get("_tail") or {}).get("fields") or {}
+                    if tf.get("instance_name"):
+                        inst["instance_name"] = tf["instance_name"]
+                    if tf.get("component_params"):
+                        inst["component_params"] = {q["name"]: q.get("value") for q in tf["component_params"]}
+                    if tf.get("button_actions"):
+                        inst["button_actions"] = tf["button_actions"]
                     sh = c.get("shape")
                     if isinstance(sh, dict) and sh.get("byte_edges"):
                         inst["edges"] = len(sh["byte_edges"])
@@ -714,7 +723,11 @@ def convert_cfb_fla(data: bytes, rep: Report, opts) -> None:
                     "root_ends_at_stream_end": chk["root_ends_at_stream_end"],
                     # byte ranges inside objects whose layout is not established (skipped by the
                     # decoder; the bytes are in the stream's raw blob at these offsets)
-                    "undecoded_ranges": [r for r in chk["resyncs"] if r["length"] > 0]}
+                    "undecoded_ranges": [r for r in chk["resyncs"] if r["length"] > 0],
+                    # CPicSprite/CPicButton/CPicSwf tails: every byte is an item (decoded UTF-16 string or
+                    # raw run with offset), see each object's `_tail`
+                    "tails": chk["tails"], "tail_string_bytes": chk["tail_string_bytes"],
+                    "tail_raw_bytes": chk["tail_raw_bytes"]}
             except Exception as ex:
                 s["decode_error"] = f"{type(ex).__name__}: {ex}"
                 rep.warn(f"{s['name']}: object tree decode failed ({ex}); raw bytes kept")
@@ -800,6 +813,8 @@ def convert_cfb_fla(data: bytes, rep: Report, opts) -> None:
                 rows = []
                 for i in s["instances"]:
                     r = dict(i)
+                    if isinstance(r.get("component_params"), dict):
+                        r["component_params"] = ", ".join(f"{k}={v}" for k, v in r["component_params"].items())
                     if "media_ref" in r and r["media_ref"] in libnames:
                         r["library_item"] = libnames[r["media_ref"]].get("name")
                     rows.append(r)

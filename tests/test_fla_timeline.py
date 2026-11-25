@@ -144,7 +144,9 @@ def test_sprite_resync_stops_at_sibling_text():
     kids = [c.get("class") or c["child"]["class"] for c in fr["children"]]
     assert kids == ["CPicSprite", "CPicText", "CPicText"]
     sp = next(_objs(dec["body"], "CPicSprite"))
-    assert sp["_resync"] == {"offset": 123, "length": 72, "stopped_at": "sibling class tag"}
+    assert "_resync" not in sp
+    assert (sp["_tail"]["offset"], sp["_tail"]["length"], sp["_tail"]["form"]) == (123, 72, "sprite_instance_v1")
+    assert sp["_tail"]["fields"]["instance_name"] == ""
     texts = [t["text_content"] for t in _objs(dec["body"], "CPicText")]
     assert texts == ["text", "edittext"]  # were garbled UTF-16 ('琀攀砀琀') before the run fix
     assert fr["frame_schema"] == 23 and fr["timeline"]["tl_label"].startswith('trace("//_root.getInstanceAtDepth(-16384)")')
@@ -171,10 +173,58 @@ def test_cpicswf_component_and_cs4_layer_schema13():
     sw = next(_objs(dec["body"], "CPicSwf"))
     texts = [s["text"] for s in sw["swf_strings"]]
     assert "labels" in texts and "enabled" in texts and any(t.startswith("<component metaDataFetched='true'") for t in texts)
-    assert sw["_resync"]["stopped_at"] == "end marker"
+    assert "_resync" not in sw and sw["_tail"]["form"] == "swf_component_instance"
     lay = next(_objs(dec["body"], "CPicLayer"))
     assert lay["layer_schema"] == 13 and lay["layer_field_13"] == 0 and "_resync" not in lay
     r = convert_file(p)
     lay = next(s for s in r.data["streams"] if s.get("timeline"))["timeline"][0]
     assert lay["alignment"] == "ok" and lay["keyframes"][0]["schema"] == 29
     assert lay["keyframes"][0]["script"].startswith("// SWF Version 8")
+
+
+def _tail_of(fname, cls):
+    p = os.path.join(S, fname)
+    name, b, dec = next(x for x in _decoded_streams(p) if next(_objs(x[2]["body"], cls), None))
+    return b, next(_objs(dec["body"], cls))["_tail"]
+
+
+def test_sprite_tail_instance_name_matches_swf_twin_and_all_bytes_accounted():
+    # SWF twin avm1__custom_clip_methods.swf: PlaceObject name 'childinst' at (106, 94)
+    b, t = _tail_of("avm1__custom_clip_methods__test.fla", "CPicSprite")
+    assert t["form"] == "sprite_instance_v1" and t["length"] == 354
+    assert t["fields"]["instance_name"] == "childinst"
+    assert t["fields"]["component_xml"].startswith("<component metaDataFetched='true'")
+    # items tile the tail exactly: no gaps, no overlaps
+    pos = t["offset"]
+    for it in t["items"]:
+        assert it["offset"] == pos
+        pos += it["length"]
+    assert pos == t["offset"] + t["length"]
+    assert t["raw_bytes"] + t["string_bytes"] == t["length"]
+    assert b[t["offset"]:t["offset"] + 6] == bytes(6)
+
+
+def test_cpicswf_component_parameters_decoded():
+    b, t = _tail_of("avm1__movieclip_invalid_get_bounds_6__BoundsChild8.fla", "CPicSwf")
+    ps = t["fields"]["component_params"]
+    assert [p["name"] for p in ps] == ["labels", "enabled", "visible", "minHeight", "minWidth"]
+    assert {p["name"]: p.get("value") for p in ps} == {"labels": None, "enabled": "true", "visible": "true",
+                                                      "minHeight": "0", "minWidth": "0"}
+    assert [p["type_code"] for p in ps] == [2, 7, 7, 6, 6]   # Boolean=7, Number=6
+    assert [p["category"] for p in ps] == ["", "Other", "Other", "Size", "Size"]
+    assert ps[1]["guid"] == "a6d60240-747a-4904-9a49-98272736 2333".replace(" ", "")  # 16 raw bytes after the 00 marker
+    assert t["structured"] and t["raw_bytes"] + t["string_bytes"] == t["length"]
+
+
+def test_button_tails_and_corpus_has_no_unparsed_tail_bytes():
+    _, t = _tail_of("avm1__mouse_events__test.fla", "CPicButton")
+    assert t["form"] == "button_v19" and t["fields"]["button_actions"].startswith("on(press) {")
+    assert "on(releaseOutside)" in t["fields"]["button_actions"]
+    _, t = _tail_of("swf__tests__swfs__DefineButton-MX.fla", "CPicButton")
+    assert t["form"] == "button_mx_raw" and t["string_bytes"] == 0 and t["length"] == 40
+    r = convert_file(os.path.join(S, "avm1__movieclip_invalid_get_bounds_6__BoundsChild8.fla"))
+    page = next(s for s in r.data["streams"] if s.get("instances"))
+    chk = page["object_end_check"]
+    assert chk["undecoded_ranges"] == [] and chk["tails"][0]["length"] == 1571
+    inst = page["instances"][0]
+    assert inst["component_params"]["minWidth"] == "0"

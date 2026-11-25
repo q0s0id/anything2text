@@ -23,6 +23,7 @@ NOT YET IMPLEMENTED:
 """
 from __future__ import annotations
 from ...cfb import open_cfb as _open_cfb
+from . import tails
 import struct, sys, json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -196,6 +197,20 @@ def resync(r: 'Reader', ar: 'ArchiveReader', out: dict, start: int | None = None
             out['_resync'] = {'offset': start, 'length': target - start,
                               'stopped_at': 'sibling class tag' if cand >= 0 else 'end marker'}
         r.pos = target
+
+def resync_tail(r: 'Reader', ar: 'ArchiveReader', out: dict, cls: str) -> None:
+    """resync() + exact tail accounting (tails.parse_tail). A tail whose bytes match a known
+    layout is stored as `_tail` (every byte an item); only an unknown layout keeps `_resync`."""
+    start = r.pos
+    tmp: dict = {}
+    resync(r, ar, tmp)
+    rs = tmp.get('_resync')
+    if rs is None:
+        return
+    tail = tails.parse_tail(r.buf, rs['offset'], rs['offset'] + rs['length'], cls)
+    out['_tail'] = tail
+    if not tail['structured']:
+        out['_resync'] = rs
 
 # ── decoders per MFC class ─────────────────────────────────────────────────
 
@@ -710,7 +725,7 @@ def read_cpicswf(r: Reader, ar: ArchiveReader) -> dict:
        offset+length recorded; the UTF-16 strings in it are listed."""
     out = read_cpicobj_fields(r, ar)
     tail_start = r.pos
-    resync(r, ar, out)
+    resync_tail(r, ar, out, 'CPicSwf')
     tail = r.buf[tail_start:r.pos]
     strs = []
     i = 0
@@ -1195,8 +1210,8 @@ def read_cpicsprite(r: Reader, ar: ArchiveReader) -> dict:
         if labels:
             out['sprite_labels'] = labels
 
-        # Skip to end-marker for complex remaining fields
-        resync(r, ar, out)
+        # Remaining fields: exact accounting (strings decoded, rest raw with offsets)
+        resync_tail(r, ar, out, 'CPicSprite')
     except EOFReader as e:
         out['_sprite_truncated'] = str(e)
     return out
@@ -1204,7 +1219,7 @@ def read_cpicsprite(r: Reader, ar: ArchiveReader) -> dict:
 def read_cpicbutton(r: Reader, ar: ArchiveReader) -> dict:
     """CPicButton : CPicSymbol : CPicObj. Same base as CPicSprite."""
     out = read_cpicsymbol_fields(r, ar)
-    resync(r, ar, out)
+    resync_tail(r, ar, out, 'CPicButton')
     return out
 def _read_fun_8facd0(r: Reader, ar: ArchiveReader, frame_schema: int = 23) -> dict:
     """FUN_8facd0: timeline sub-object reader (schema >= 19).

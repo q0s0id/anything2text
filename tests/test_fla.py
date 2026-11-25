@@ -205,7 +205,7 @@ def test_legacy_scripts_library_publish():
     assert page["root_class"] == "CPicPage" and page["consumed_bytes"] == page["size"]
     assert page["layers"][0]["name"] == "Layer 1" and page["layers"][0]["keyframes"] == 3
     assert page["instances"][0]["class"] == "CPicSprite" and page["instances"][0]["x"] == 106.0
-    assert "| Layer 1 | 1 | CPicSprite | 106.0 | 94.0 | 1 | child |" in md
+    assert "| Layer 1 | 1 | CPicSprite | 106.0 | 94.0 | 1 | childinst | child |" in md
     # every stream is kept raw → lossless
     for s in d["streams"]:
         assert len(s["raw"].data) == s["size"]
