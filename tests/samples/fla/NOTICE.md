@@ -18,3 +18,5 @@ path with `/` replaced by `__`.
 | avm1__custom_clip_methods__test.fla | OLE2 (MX 2004/8) | Page + Symbol streams, AS2 scripts, publish settings |
 | avm1__movieclip_library_state_values__test.fla | OLE2 (CS4-era) | timestamped `P 1 t` / `S 1 t` streams |
 | avm1__edittext_margins__test.fla | OLE2 | text fields created from script |
+| avm1__movieclip_get_instance_at_depth__test.fla | OLE2 (Flash 8) | CPicSprite followed by sibling CPicTexts in one frame (resync must stop at the sibling tag) |
+| avm1__movieclip_invalid_get_bounds_6__BoundsChild8.fla | OLE2 (CS4) | CPicSwf (v2 component instance) on a frame; CS4 layer schema 13 |

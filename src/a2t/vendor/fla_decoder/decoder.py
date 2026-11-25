@@ -123,6 +123,80 @@ class ArchiveReader:
             return ('backref', {'idx': idx})
         raise ValueError(f'bad class tag 0x{tag:04x} @ 0x{self.r.pos-2:x}')
 
+
+# ── resync after a partially-understood object tail ───────────────────────
+# a2t change (2026-11-26): the original decoder jumped to the first
+# "null tag + INT_MIN point" marker after an unknown tail. When the object is
+# followed by a SIBLING whose own header carries that marker (e.g. a CPicSprite
+# followed by a CPicText in the same frame), the jump landed inside the sibling
+# and swallowed it. The scan now also stops at the first plausible class tag
+# (NEWCLASS with a "C..." name, or a backref to a registered class followed by
+# a CPicObj header), whichever comes first, and records what it skipped.
+END_MARKER = b'\x00\x00\x00\x00\x00\x80\x00\x00\x00\x80'
+
+
+def plausible_tag_at(buf: bytes, p: int, ar: 'ArchiveReader') -> str | None:
+    """'newclass' / 'backref' if a class tag that starts a new object sits at p."""
+    if p + 2 > len(buf):
+        return None
+    tag = struct.unpack_from('<H', buf, p)[0]
+    if tag == 0xFFFF:
+        if p + 6 > len(buf):
+            return None
+        schema, ln = struct.unpack_from('<HH', buf, p + 2)
+        name = buf[p + 6:p + 6 + ln]
+        if schema < 64 and 4 <= ln <= 40 and len(name) == ln and name[:1] == b'C' and name.isalnum():
+            return 'newclass'
+        return None
+    if tag & 0x8000 and tag != 0xFFFF:
+        mi = (tag & 0x7FFF) - 1
+        if not (0 <= mi < len(ar.map)) or ar.map[mi][0] != 'class' or p + 6 > len(buf):
+            return None
+        if buf[p + 2] > 15:
+            return None
+        child = struct.unpack_from('<H', buf, p + 4)[0]
+        if child in (0, 0xFFFF):
+            return 'backref'
+        if child & 0x8000:
+            ci = (child & 0x7FFF) - 1
+            if 0 <= ci < len(ar.map) and ar.map[ci][0] == 'class':
+                return 'backref'
+    return None
+
+
+def resync(r: 'Reader', ar: 'ArchiveReader', out: dict, start: int | None = None) -> None:
+    """Skip an undecoded object tail up to the parent's end marker or the next sibling tag."""
+    start = r.pos if start is None else start
+    idx = r.buf.find(END_MARKER, start)
+    if not (idx >= 0 and idx < len(r.buf) - 12):
+        idx = -1
+    limit = idx if idx >= 0 else len(r.buf)
+    cand = -1
+    p = start
+    while p < limit:
+        q1 = r.buf.find(b'\xff\xff', p, limit + 1)
+        q2 = -1
+        # backref tags: any byte with the high bit set as second byte
+        for q in range(p, min(limit, q1 if q1 >= 0 else limit)):
+            if r.buf[q + 1] & 0x80 and r.buf[q + 1] != 0xFF and plausible_tag_at(r.buf, q, ar) == 'backref':
+                q2 = q
+                break
+        if q2 >= 0:
+            cand = q2
+            break
+        if q1 < 0 or q1 >= limit:
+            break
+        if plausible_tag_at(r.buf, q1, ar) == 'newclass':
+            cand = q1
+            break
+        p = q1 + 1
+    target = cand if cand >= 0 else idx
+    if target >= 0 and target >= start:
+        if target != r.pos:
+            out['_resync'] = {'offset': start, 'length': target - start,
+                              'stopped_at': 'sibling class tag' if cand >= 0 else 'end marker'}
+        r.pos = target
+
 # ── decoders per MFC class ─────────────────────────────────────────────────
 
 def fp_16_16(raw: int) -> float:
@@ -407,7 +481,15 @@ def read_cpicobj_fields(r: Reader, ar: ArchiveReader) -> dict:
     return base
 
 def deserialize_known(clsname: str, r: Reader, ar: ArchiveReader) -> dict:
-    """Dispatch to the right per-class deserializer. Tolerates EOF gracefully."""
+    """Dispatch to the right per-class deserializer. Tolerates EOF gracefully.
+       a2t: every object records `_span` = [first body byte, end] (stream offsets;
+       the class tag sits just before the start) for exact end-at-next-tag checks."""
+    start = r.pos
+    out = _deserialize_known(clsname, r, ar)
+    out['_span'] = [start, r.pos]
+    return out
+
+def _deserialize_known(clsname: str, r: Reader, ar: ArchiveReader) -> dict:
     try:
         if clsname == 'CPicPage':   return {'class': clsname, **read_cpicpage(r, ar)}
         if clsname == 'CPicLayer':  return {'class': clsname, **read_cpiclayer(r, ar)}
@@ -424,6 +506,8 @@ def deserialize_known(clsname: str, r: Reader, ar: ArchiveReader) -> dict:
             return {'class': clsname, **read_cpicbitmap(r, ar)}
         if clsname == 'CPicShapeObj':
             return {'class': clsname, **read_cpicobj_fallback(clsname, r, ar)}
+        if clsname == 'CPicSwf':
+            return {'class': clsname, **read_cpicswf(r, ar)}
         return {'class': clsname, 'bytes_from_here': r.remaining(),
                 'note': 'class not implemented - stopping'}
     except EOFReader as e:
@@ -539,8 +623,21 @@ def read_cpiclayer(r: Reader, ar: ArchiveReader) -> dict:
         # Schema >= 10: u8
         if ls >= 10:
             out['layer_field_10'] = r.u8()
+        # a2t (2026-11-26): schema 13 (CS4) has one more u8 (0 on all 23 corpus
+        # layers; they ended 1 byte short before). Schema 12 unseen.
+        if ls >= 12:
+            out['layer_field_13'] = r.u8()
+            if ls == 12:
+                out['_layer_schema_12_unverified'] = True
     except EOFReader as e:
         out['_layer_truncated'] = str(e)
+    # a2t (2026-11-26): if every field was read and the next bytes are the
+    # parent's next class/null tag, the layer ends exactly here. The original
+    # jump to the LAST end marker of the stream swallowed sibling layers (e.g.
+    # DefineButton-MX Symbol 1 lost "Layer 1"); it is kept only as a fallback.
+    if ('_layer_truncated' not in out and '_layer_parent_tag' not in out and '_layer_obj_tag' not in out
+            and r.remaining() >= 2 and (r.buf[r.pos:r.pos + 2] == b'\0\0' or plausible_tag_at(r.buf, r.pos, ar))):
+        return out
     # End-marker scan: find the CPicPage null tag + INT_MIN point.
     # Multiple end-markers may exist (nested objects also have INT_MIN points).
     # The CORRECT one is the LAST valid match (closest to stream end),
@@ -565,6 +662,8 @@ def read_cpiclayer(r: Reader, ar: ArchiveReader) -> dict:
                     best = idx
         search = idx + 1
     if best >= 0:
+        if best != r.pos:
+            out['_resync'] = {'offset': r.pos, 'length': best - r.pos, 'stopped_at': 'last end marker'}
         r.pos = best
     return out
 
@@ -590,10 +689,7 @@ def read_cpicbitmap(r: Reader, ar: ArchiveReader) -> dict:
     except EOFReader as e:
         out['_bitmap_truncated'] = str(e)
     # End-marker scan for any remaining data (filter objects etc.)
-    end_marker = b'\x00\x00\x00\x00\x00\x80\x00\x00\x00\x80'
-    idx = r.buf.find(end_marker, r.pos)
-    if idx >= 0 and idx < len(r.buf) - 12:
-        r.pos = idx
+    resync(r, ar, out)
     return out
 
 
@@ -602,10 +698,35 @@ def read_cpicobj_fallback(clsname: str, r: Reader, ar: ArchiveReader) -> dict:
        CPicObj base (including the children loop) so the parent's parsing
        isn't corrupted, then scans for the end-marker to skip unknown tail."""
     out = read_cpicobj_fields(r, ar)
-    end_marker = b'\x00\x00\x00\x00\x00\x80\x00\x00\x00\x80'
-    idx = r.buf.find(end_marker, r.pos)
-    if idx >= 0 and idx < len(r.buf) - 12:
-        r.pos = idx
+    resync(r, ar, out)
+    return out
+
+def read_cpicswf(r: Reader, ar: ArchiveReader) -> dict:
+    """CPicSwf (a2t, 2026-11-26): compiled clip / v2 component instance placed on
+       a frame. Not in the original decoder (it stopped the whole tree here).
+       Layout of the tail is not established: the CPicObj base is read, then the
+       tail (component parameters as FF FE FF UTF-16 strings, component metadata
+       XML, ...) is skipped to the parent's end marker / next sibling tag with its
+       offset+length recorded; the UTF-16 strings in it are listed."""
+    out = read_cpicobj_fields(r, ar)
+    tail_start = r.pos
+    resync(r, ar, out)
+    tail = r.buf[tail_start:r.pos]
+    strs = []
+    i = 0
+    while i < len(tail) - 3:
+        if tail[i:i + 3] == b'\xff\xfe\xff':
+            ln, hdr = tail[i + 3], 4
+            if ln == 0xFF and i + 6 <= len(tail):
+                ln, hdr = struct.unpack_from('<H', tail, i + 4)[0], 6
+            end = i + hdr + ln * 2
+            if ln and end <= len(tail):
+                strs.append({'offset': tail_start + i, 'text': tail[i + hdr:end].decode('utf-16le', 'replace')})
+                i = end
+                continue
+        i += 1
+    if strs:
+        out['swf_strings'] = strs
     return out
 
 def read_morph_subobject(r: Reader, ar: ArchiveReader) -> dict:
@@ -733,10 +854,7 @@ def read_cpicmorphshape(r: Reader, ar: ArchiveReader) -> dict:
     except EOFReader as e:
         out['_morph_truncated'] = str(e)
     # End-marker scan for parent alignment
-    end_marker = b'\x00\x00\x00\x00\x00\x80\x00\x00\x00\x80'
-    idx = r.buf.find(end_marker, r.pos)
-    if idx >= 0 and idx < len(r.buf) - 12:
-        r.pos = idx
+    resync(r, ar, out)
     return out
 
 
@@ -781,6 +899,46 @@ def _read_text_run(r: Reader) -> dict:
     run = {}
     run['run_schema'] = r.u8()
     rs = run['run_schema']
+    if rs >= 10:
+        # a2t (2026-11-26), verified on all 4 corpus CPicText runs (run schema 10
+        # and 12): the decompiled layout below is one byte short, so the text
+        # characters were read one byte early (garbled UTF-16). Measured layout:
+        # u16 font size (twips; 240 = the SWF twin's size="12"), CColorDef font,
+        # u32 ARGB colour, 8 u8 flags, u16 line spacing (40 twips = Flash's 2 pt
+        # default on every sample), 4 u16 (indent / margins / 8de: zero in the
+        # corpus, names from the decompile, order unverified), CColorDef
+        # highlight, 3 u8, u8, CColorDef url; schema >= 12 adds 11 bytes
+        # (02 01 00.. in the corpus; 0x01 may be auto-kern: twin has kerning="1").
+        run['font_size_twips'] = r.u16()
+        run['font_name'] = _read_ccolordef(r, rs)
+        run['font_color'] = r.u32()
+        run['bold'] = r.u8()
+        run['italic'] = r.u8()
+        run['align'] = r.u8()
+        run['field_4b'] = r.u8()
+        run['field_4c'] = r.u8()
+        run['field_4d'] = r.u8()
+        run['field_8d4'] = r.u8()
+        run['field_c7'] = r.u8()
+        run['line_spacing'] = r.u16()
+        run['indent'] = r.u16()
+        run['left_margin'] = r.u16()
+        run['right_margin'] = r.u16()
+        run['field_8de'] = r.u16()
+        run['highlight'] = _read_ccolordef(r, rs)
+        run['field_8e0'] = r.u8()
+        run['field_8e1'] = r.u8()
+        run['field_8e2'] = r.u8()
+        run['field_8e3'] = r.u8()
+        run['url_color'] = _read_ccolordef(r, rs)
+        if rs >= 12:
+            tail = r.bytes(11)
+            run['field_rs12_0'] = tail[0]
+            run['field_rs12_1'] = tail[1]
+            run['run_tail_rs12'] = tail.hex()
+        elif rs == 11:
+            run['_run_schema_11_unverified'] = True
+        return run
     if rs >= 2:
         run['char_count'] = r.u16()
         run['font_name'] = _read_ccolordef(r, rs)
@@ -835,6 +993,11 @@ def _read_text_body(r: Reader, unicode_mode: bool) -> dict:
         raw = r.bytes(text_length)
         body['text'] = raw.decode('latin1', 'replace')
     return body
+
+
+def run_schema_verified(out: dict) -> bool:
+    run = (out.get('text_body') or {}).get('text_run') or {}
+    return run.get('run_schema') in (10, 12) or not out.get('text_body', {}).get('text_length')
 
 
 def read_cpictext(r: Reader, ar: ArchiveReader) -> dict:
@@ -899,8 +1062,40 @@ def read_cpictext(r: Reader, ar: ArchiveReader) -> dict:
                 pass
             if out.get('text_field_124'):
                 out['text_font_size_twips'] = out['text_field_124']
+            elif run.get('font_size_twips'):
+                out['text_font_size_twips'] = run['font_size_twips']
         except EOFReader:
             out['_text_body_truncated'] = True
+        if ts >= 12 and run_schema_verified(out) and not out.get('_text_body_truncated'):
+            # a2t (2026-11-26), verified on all 4 corpus CPicTexts (text schema 12
+            # and 13; each now ends exactly at the next class/null tag, instance
+            # name == the SWF twin's PlaceObject name 'noto_base'):
+            # the text body is a list of (u16 length, run, chars) segments ended
+            # by length 0; then CString instance name, 8 bytes, 2 CStrings, and
+            # for schema >= 13 three more bytes.
+            try:
+                segs = [out['text_body']] if out['text_body'].get('text_length') else []
+                while segs:
+                    seg = _read_text_body(r, unicode_mode)
+                    if not seg.get('text_length'):
+                        break
+                    segs.append(seg)
+                    if len(segs) > 10000:
+                        raise ValueError('too many text segments')
+                if len(segs) > 1:
+                    out['text_segments'] = segs[1:]
+                    out['text_content'] = ''.join(sg.get('text', '') for sg in segs)
+                out['text_instance_name'] = _read_flash_cstring(r)
+                out['text_post_u32'] = [r.u32(), r.u32()]
+                out['text_post_str_1'] = _read_flash_cstring(r)
+                out['text_post_str_2'] = _read_flash_cstring(r)
+                if ts >= 13:
+                    out['text_tail_13'] = r.bytes(3).hex()
+                if ts > 13:
+                    resync(r, ar, out)  # schema 14+ unseen: anything newer is skipped and recorded
+                return out
+            except (EOFReader, ValueError) as e:
+                out['_text_tail_error'] = str(e)
         # Post-text-body fields
         scan_start = r.pos
         try:
@@ -913,10 +1108,7 @@ def read_cpictext(r: Reader, ar: ArchiveReader) -> dict:
         except EOFReader:
             pass
         # End-marker scan for remaining fields
-        end_marker = b'\x00\x00\x00\x00\x00\x80\x00\x00\x00\x80'
-        idx = r.buf.find(end_marker, scan_start)
-        if idx >= 0 and idx < len(r.buf) - 12:
-            r.pos = idx
+        resync(r, ar, out, scan_start)
     except EOFReader as e:
         out['_text_truncated'] = str(e)
     return out
@@ -1004,10 +1196,7 @@ def read_cpicsprite(r: Reader, ar: ArchiveReader) -> dict:
             out['sprite_labels'] = labels
 
         # Skip to end-marker for complex remaining fields
-        end_marker = b'\x00\x00\x00\x00\x00\x80\x00\x00\x00\x80'
-        idx = r.buf.find(end_marker, r.pos)
-        if idx >= 0 and idx < len(r.buf) - 12:
-            r.pos = idx
+        resync(r, ar, out)
     except EOFReader as e:
         out['_sprite_truncated'] = str(e)
     return out
@@ -1015,10 +1204,7 @@ def read_cpicsprite(r: Reader, ar: ArchiveReader) -> dict:
 def read_cpicbutton(r: Reader, ar: ArchiveReader) -> dict:
     """CPicButton : CPicSymbol : CPicObj. Same base as CPicSprite."""
     out = read_cpicsymbol_fields(r, ar)
-    end_marker = b'\x00\x00\x00\x00\x00\x80\x00\x00\x00\x80'
-    idx = r.buf.find(end_marker, r.pos)
-    if idx >= 0 and idx < len(r.buf) - 12:
-        r.pos = idx
+    resync(r, ar, out)
     return out
 def _read_fun_8facd0(r: Reader, ar: ArchiveReader, frame_schema: int = 23) -> dict:
     """FUN_8facd0: timeline sub-object reader (schema >= 19).
@@ -1371,6 +1557,7 @@ def decode_symbol_stream(data: bytes) -> dict:
         'stream_bytes': len(data),
         'consumed_bytes': consumed,
         'body': body,
+        'class_map': list(ar.map),
         'recovered_shapes': recovered,
     }
 

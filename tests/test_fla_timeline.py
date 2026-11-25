@@ -27,10 +27,14 @@ def test_mx_schema22_frames_aligned():
     r = convert_file(os.path.join(S, "swf__tests__swfs__DefineButton-MX.fla"))
     tls = {s["name"]: s["timeline"] for s in r.data["streams"] if s.get("timeline")}
     assert [l["name"] for l in tls["Page 1"]] == ["Layer 1"]
-    assert [l["name"] for l in tls["Symbol 1"]] == ["Layer 2"]
+    # "Layer 1" of the button symbol used to be swallowed by CPicLayer's jump to the
+    # LAST end marker of the stream (2026-11-26 fix: the layer ends at the sibling's tag).
+    assert [l["name"] for l in tls["Symbol 1"]] == ["Layer 2", "Layer 1"]
     ks = [k for t in tls.values() for l in t for k in l["keyframes"]]
-    assert len(ks) == 3 and all(k["alignment"] == "ok" for k in ks)
+    assert len(ks) == 5 and all(k["alignment"] == "ok" for k in ks)
     assert [k["duration"] for k in tls["Symbol 1"][0]["keyframes"]] == [2, 2]
+    assert [k["duration"] for k in tls["Symbol 1"][1]["keyframes"]] == [2, 1]
+    assert tls["Symbol 1"][0]["frame_count"] == 4  # button: up/over/down/hit
     assert all(k["raw_fields"]["frame_294"] == 1 for k in ks)  # was 256 when shifted
     assert not any("script" in k for k in ks)
     assert all(s.get("consumed_bytes") == s["size"] for s in r.data["streams"] if s["kind"] in ("page", "symbol"))
@@ -75,3 +79,102 @@ def test_describe_pcm_sound_and_wav_child():
     assert info2["channels"] == 1 and info2["channels_from_size"] == 1
     w = convert_bytes(wav_bytes(pcm, 44100, 2, 16), "x.wav")
     assert not w.errors
+
+
+# ── exact object-end check + 2026-11-26 decoder fixes ───────────────────────
+
+def _decoded_streams(path):
+    from a2t.cfb import open_cfb
+    from a2t.formats.fla import stream_kind
+    from a2t.vendor.fla_decoder import decoder
+    cf = open_cfb(open(path, "rb").read())
+    for e in cf.walk():
+        if e.type == 2 and stream_kind(e.name)[0] in ("page", "symbol"):
+            b = cf.read(e)
+            if b:
+                yield e.name, b, decoder.decode_symbol_stream(b)
+
+
+def _objs(n, cls):
+    if isinstance(n, dict):
+        if n.get("class") == cls and "_span" in n:
+            yield n
+        for v in n.values():
+            yield from _objs(v, cls)
+    elif isinstance(n, list):
+        for v in n:
+            yield from _objs(v, cls)
+
+
+def test_exact_object_end_check_on_all_binary_samples():
+    from a2t.formats.fla_timeline import object_end_checks
+    nframes = 0
+    for f in sorted(os.listdir(S)):
+        p = os.path.join(S, f)
+        if not f.endswith(".fla") or open(p, "rb").read(2) != b"\xd0\xcf":
+            continue
+        for name, b, dec in _decoded_streams(p):
+            chk = object_end_checks(dec["body"], b, dec["class_map"])
+            assert chk["root_ends_at_stream_end"], (f, name)
+            assert chk["bad_ends"] == [], (f, name, chk["bad_ends"])
+            assert all(fr["exact"] for fr in chk["frames"]), (f, name, chk["frames"])
+            nframes += len(chk["frames"])
+    assert nframes >= 15
+
+
+def test_object_end_check_flags_a_misaligned_frame():
+    from a2t.formats.fla_timeline import object_end_checks, tag_kind_at
+    name, b, dec = next(_decoded_streams(os.path.join(S, "avm1__edittext_margins__test.fla")))
+    fr = next(_objs(dec["body"], "CPicFrame"))
+    # pretend the frame tail was mis-read by a few bytes (first shift that is not a tag position)
+    d = next(d for d in range(1, 64) if tag_kind_at(b, fr["_span"][1] - d, dec["class_map"]) == "invalid")
+    fr["_span"] = [fr["_span"][0], fr["_span"][1] - d]
+    chk = object_end_checks(dec["body"], b, dec["class_map"])
+    assert not chk["frames"][0]["exact"] and chk["bad_ends"]
+    assert tag_kind_at(b"\x00\x00", 0, []) == "null" and tag_kind_at(b"\x12\x34", 0, []) == "invalid"
+
+
+def test_sprite_resync_stops_at_sibling_text():
+    # Page 1: CPicFrame children = CPicSprite + 2 CPicText. The sprite's undecoded tail used to
+    # jump to the first null+INT_MIN marker, which is INSIDE the following CPicText header: the
+    # texts vanished and the frame read shape_schema 12 / frame schema 0 (suspect).
+    p = os.path.join(S, "avm1__movieclip_get_instance_at_depth__test.fla")
+    name, b, dec = next(x for x in _decoded_streams(p) if x[0] == "Page 1")
+    fr = next(_objs(dec["body"], "CPicFrame"))
+    kids = [c.get("class") or c["child"]["class"] for c in fr["children"]]
+    assert kids == ["CPicSprite", "CPicText", "CPicText"]
+    sp = next(_objs(dec["body"], "CPicSprite"))
+    assert sp["_resync"] == {"offset": 123, "length": 72, "stopped_at": "sibling class tag"}
+    texts = [t["text_content"] for t in _objs(dec["body"], "CPicText")]
+    assert texts == ["text", "edittext"]  # were garbled UTF-16 ('琀攀砀琀') before the run fix
+    assert fr["frame_schema"] == 23 and fr["timeline"]["tl_label"].startswith('trace("//_root.getInstanceAtDepth(-16384)")')
+    r = convert_file(p)
+    page = next(s for s in r.data["streams"] if s["name"] == "Page 1")
+    assert page["timeline"][0]["alignment"] == "ok" and page["timeline"][0]["name"] == "Layer 1"
+
+
+def test_cpictext_run_and_instance_name_match_swf_twin():
+    # SWF twin: DefineEditText "Noto" / "Sans." size 12, PlaceObject name 'noto_base' at (506, 354.1)
+    name, b, dec = next(_decoded_streams(os.path.join(S, "avm1__edittext_margins__test.fla")))
+    t = next(_objs(dec["body"], "CPicText"))
+    assert t["text_content"] == "Noto\rSans."
+    assert t["text_instance_name"] == "noto_base"
+    assert t["text_font_size_twips"] == 240 and t["text_font_name"] == "Noto Sans"
+    assert t["text_body"]["text_run"]["line_spacing"] == 40
+    assert (t["matrix"]["tx"], t["matrix"]["ty"]) == (506.0, 354.1)
+    assert "_resync" not in t and t["_span"][1] == 272
+
+
+def test_cpicswf_component_and_cs4_layer_schema13():
+    p = os.path.join(S, "avm1__movieclip_invalid_get_bounds_6__BoundsChild8.fla")
+    name, b, dec = next(_decoded_streams(p))
+    sw = next(_objs(dec["body"], "CPicSwf"))
+    texts = [s["text"] for s in sw["swf_strings"]]
+    assert "labels" in texts and "enabled" in texts and any(t.startswith("<component metaDataFetched='true'") for t in texts)
+    assert sw["_resync"]["stopped_at"] == "end marker"
+    lay = next(_objs(dec["body"], "CPicLayer"))
+    assert lay["layer_schema"] == 13 and lay["layer_field_13"] == 0 and "_resync" not in lay
+    r = convert_file(p)
+    lay = next(s for s in r.data["streams"] if s.get("timeline"))["timeline"][0]
+    assert lay["alignment"] == "ok" and lay["keyframes"][0]["schema"] == 29
+    assert lay["keyframes"][0]["script"].startswith("// SWF Version 8")

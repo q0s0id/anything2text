@@ -148,3 +148,78 @@ def describe_sound(rec: dict, stream: bytes) -> dict:
     if n and f.get("sample_rate"):
         info["duration_s"] = round(n / f["sample_rate"], 6)
     return info
+
+
+# ── exact object-end check (TODO #5) ─────────────────────────────────────────
+TRUNC_KEYS = ("_frame_tail_truncated", "_frame_post_truncated", "_timeline_truncated", "_shape_truncated",
+              "_cpicobj_truncated", "_layer_truncated", "_page_truncated", "truncated", "eof_at_pos", "note")
+
+
+def tag_kind_at(buf: bytes, pos: int, class_map: list) -> str:
+    """What the parent's ReadObject loop finds at `pos`: null / newclass / backref / eof / invalid."""
+    from ..vendor.fla_decoder.decoder import plausible_tag_at
+
+    class _AR:  # plausible_tag_at only needs .map
+        map = class_map
+    if pos >= len(buf):
+        return "eof"
+    if pos + 2 <= len(buf) and buf[pos:pos + 2] == b"\0\0":
+        return "null"
+    return plausible_tag_at(buf, pos, _AR) or "invalid"
+
+
+def object_end_checks(body: dict, buf: bytes, class_map: list) -> dict:
+    """Every decoded object must end exactly where its parent reads the next class/null tag.
+
+    A CPicFrame counts as exact when (1) the byte at its end is a null tag or a plausible
+    NEWCLASS/backref tag, (2) its own reader never resynced (no `_resync` on the frame:
+    every frame field was read in order), (3) no truncation / error child, and (4) the
+    root object ends exactly at the end of the stream. Children that resynced (unknown
+    CPicSprite / CPicText / CPicSwf tails) are listed with offsets, not counted against
+    the frame, because the frame's own fields start after them at a verified tag.
+    """
+    frames, objects, resyncs = [], 0, []
+    bad_ends = []
+
+    def walk(n, parent_cls):
+        nonlocal objects
+        if isinstance(n, list):
+            for x in n:
+                walk(x, parent_cls)
+            return
+        if not isinstance(n, dict):
+            return
+        if n.get("backref") and isinstance(n.get("child"), dict):
+            walk(n["child"], parent_cls)
+            return
+        cls = n.get("class")
+        if cls and isinstance(n.get("_span"), list):
+            objects += 1
+            s, e = n["_span"]
+            kind = tag_kind_at(buf, e, class_map)
+            if "_resync" in n:
+                resyncs.append({"class": cls, **n["_resync"]})
+            if kind == "invalid" or (kind == "eof" and parent_cls is not None):
+                bad_ends.append({"class": cls, "start": s, "end": e, "next": kind})
+            if cls == "CPicFrame":
+                reasons = []
+                if kind not in ("null", "newclass", "backref"):
+                    reasons.append(f"next tag {kind}")
+                if "_resync" in n:
+                    reasons.append("frame reader resynced")
+                for k in TRUNC_KEYS:
+                    if k in n:
+                        reasons.append(k)
+                if any(isinstance(c, dict) and ("error" in c or "backref_err" in c) for c in n.get("children", [])):
+                    reasons.append("child loop error")
+                frames.append({"start": s, "end": e, "schema": n.get("frame_schema"), "next": kind,
+                               "exact": not reasons, "reasons": reasons})
+        for k, v in n.items():
+            if isinstance(v, (dict, list)) and k != "_span":
+                walk(v, cls or parent_cls)
+
+    walk(body, None)
+    root_end = body.get("_span", [0, 0])[1] if isinstance(body, dict) else 0
+    return {"frames": frames, "objects": objects, "bad_ends": bad_ends, "resyncs": resyncs,
+            "resync_bytes": sum(r["length"] for r in resyncs if r["length"] > 0),
+            "root_ends_at_stream_end": root_end == len(buf)}

@@ -631,6 +631,16 @@ def convert_cfb_fla(data: bytes, rep: Report, opts) -> None:
                 s["classes"] = dict(summ["classes"])
                 if summ.get("timeline_layers"):
                     s["timeline"] = summ["timeline_layers"]
+                from .fla_timeline import object_end_checks
+                chk = object_end_checks(dec["body"], b, dec["class_map"])
+                s["object_end_check"] = {
+                    "objects": chk["objects"], "frames": len(chk["frames"]),
+                    "frames_exact": sum(f["exact"] for f in chk["frames"]),
+                    "objects_not_ending_at_tag": chk["bad_ends"],
+                    "root_ends_at_stream_end": chk["root_ends_at_stream_end"],
+                    # byte ranges inside objects whose layout is not established (skipped by the
+                    # decoder; the bytes are in the stream's raw blob at these offsets)
+                    "undecoded_ranges": [r for r in chk["resyncs"] if r["length"] > 0]}
             except Exception as ex:
                 s["decode_error"] = f"{type(ex).__name__}: {ex}"
                 rep.warn(f"{s['name']}: object tree decode failed ({ex}); raw bytes kept")
