@@ -53,6 +53,18 @@ AUDIO_CLIPS = [{"q0rg_id": qid, "layer_id": lay["layer_id"], "start_frame": 2, "
                      "source_offset_samples": 123456789012, "duration_frames": 7, "pan": -0.25, "fade_in_ms": 100, "fade_out_ms": 250},
                     {"q0rg_id": qid, "layer_id": lay["layer_id"], "start_frame": 0, "asset_id": vec, "gain": 1.0, "muted": False,
                      "source_offset_samples": 0, "duration_frames": None, "pan": 0.0, "fade_in_ms": 0, "fade_out_ms": 0}]
+R = P["runtime"]
+R["project_graph"] = {"nodes": [{"node_id": 1, "parent_node_id": None, "alias": "intro", "kind": "Movie", "source": {"External": "intro.q1s"}},
+                                {"node_id": 2, "parent_node_id": 1, "alias": "lib", "kind": "Q0lang", "source": {"Embedded": [1, 2, 3, 250]}}]}
+R["frame_scripts"] = [{"q0rg_id": qid, "layer_id": lay["layer_id"], "frame": 1, "source": "gostop!"}]
+R["instance_names"] = [[{"q0rg_id": qid, "instance_id": 100}, "hero"], [{"q0rg_id": qid, "instance_id": 101}, "sidekick"]]
+R["frame_labels"] = [[{"q0rg_id": qid, "frame": 0}, "start"], [{"q0rg_id": qid, "frame": 3}, "end"]]
+R["library_folders"] = ["art", "art/props"]
+R["library_item_folders"] = [[{"Asset": vec}, "art/props"], [{"Q0rg": qid}, "art"]]
+R["camera"]["enabled"] = True
+R["camera"]["keys"] = [{"frame": 0, "state": {"center_x": 1.0, "center_y": 2.0, "zoom": 1.5, "rotation": 0.25}, "tween": {"Eased": {"to_frame": 4, "easing": {"Preset": {"family": "Sine", "mode": "Out"}}}}},
+                       {"frame": 4, "state": {"center_x": 3.0, "center_y": 4.0, "zoom": 1.0, "rotation": 0.0}, "tween": {"Linear": {"to_frame": 6}}},
+                       {"frame": 6, "state": {"center_x": 3.0, "center_y": 4.0, "zoom": 2.0, "rotation": 0.0}, "tween": "None"}]
 json.dump(src, open(G + "timeline_stress.source.json", "w"))
 for out in ["timeline_stress.q1s", "timeline_stress.q0s"]:
     r = subprocess.run(["bin/q0dump", "from-json", G + "timeline_stress.source.json", G + out], capture_output=True, text=True)

@@ -74,6 +74,10 @@ def compare(path):
     for k in n.get("runtime_complete", []):
         rk = "runtime." + k
         (same if canon(k, norm(np_["runtime"][k])) == canon(k, norm(e["runtime"][k])) else diff).append(rk)
+    if "camera" in np_.get("runtime", {}) and "camera" not in n["runtime_complete"]:
+        # v48+: frame_count is filled by read_camera_lengths after the unported sections
+        ec = {k: v for k, v in e["runtime"]["camera"].items() if k != "frame_count"}
+        (same if norm(np_["runtime"]["camera"]) == norm(ec) else diff).append("runtime.camera-sans-frame_count")
     for i, a in enumerate(np_["assets"]):
         (same if norm(a) == norm(e["assets"][i]) else diff).append(f"assets[{i}]")
     if "assets" not in n["complete_keys"]:

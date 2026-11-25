@@ -423,7 +423,7 @@ class _Q0Base:
         stop = dec["stopped_at"]
         native["decoded_v2"] = {"project": dec["project"], "complete_keys": dec["complete_keys"],
                                 "assets_decoded": dec["assets_decoded"], "asset_count": dec["asset_count"],
-                                "stopped_at": stop}
+                                "runtime_complete": dec.get("runtime_complete", []), "stopped_at": stop}
         if stop is not None:
             base = 0 if info.get("packed") else 6
             where = "inflated body" if info.get("packed") else "file"
