@@ -11,9 +11,16 @@ meaning where the meaning is established, and marks everything else as raw:
   frame_250 = frame label / name, frame_298 = second string (comment/anchor slot),
   frame_sound_id = CMediaSound reference (0 = none). Every serialized CPicFrame is a
   keyframe (in-between frames are not stored), so start = sum of previous spans.
-* Other schemas (MX 22, CS4 29, some 24): the decoder's tail alignment is not
-  reliable (fields read UTF-16 text as integers). Those frames are flagged
-  `alignment: "suspect"` and only span/script are reported when plausible.
+* CPicFrame schema 22 (Flash MX): frame_250, the timeline script (format_type 1)
+  and frame_298 are ANSI CStrings (the vendored decoder used to skip them, which
+  shifted the tail by 1-2 bytes and broke the following CPicLayer name). Verified on
+  corpus bytes: every MX CPicFrame now ends exactly at the next class tag / null
+  tag, frame_294 reads 1 consistently, and the hscroll script equals its SWF twin's
+  single DoAction. Accepted as aligned when type_id == 1 and format_type in (1, 2)
+  (format 2 seen only on button-symbol frames, carries no script).
+* Remaining suspect frames (schema 0) come from a mis-aligned CPicShape body
+  upstream of the frame (shape_schema 12 / truncated CS4 schema-5 objects), not from
+  the frame tail; only span/script are reported when plausible.
 * Tween type / easing (frame_188, frame_238/244/248, frame_25c...) are NOT
   established: observed constants are listed raw with their field names.
 * Media sound: the `0a <fmt> 00 <u32 samples>` byte from CMediaSound records is the
@@ -33,8 +40,14 @@ RAW_FRAME_KEYS = ("frame_188", "frame_190", "frame_238", "frame_23c", "frame_240
 
 def frame_aligned(fr: dict) -> bool:
     tl = fr.get("timeline")
-    return (isinstance(tl, dict) and fr.get("frame_schema", 0) >= 23 and tl.get("type_id") in (4, 5)
-            and tl.get("format_type") in (0, 1, 2) and "_frame_tail_truncated" not in fr)
+    if not isinstance(tl, dict) or "_frame_tail_truncated" in fr or "_frame_post_truncated" in fr:
+        return False
+    fs = fr.get("frame_schema", 0)
+    if fs >= 23:
+        return tl.get("type_id") in (4, 5) and tl.get("format_type") in (0, 1, 2)
+    # Flash MX (22): ANSI CStrings frame_250 / script (format 1) / frame_298;
+    # verified on corpus bytes that the object then ends exactly at the next tag.
+    return fs == 22 and tl.get("type_id") == 1 and tl.get("format_type") in (1, 2)
 
 
 def frame_semantics(fr: dict, start: int) -> dict:

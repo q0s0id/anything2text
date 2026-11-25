@@ -21,11 +21,30 @@ def test_custom_clip_methods_matches_swf_twin():
     assert "frame_188" in lay["keyframes"][0]["raw_fields"]
 
 
-def test_mx_frames_flagged_suspect_no_crash():
+def test_mx_schema22_frames_aligned():
+    # Flash MX frame schema 22: frame_250, the format-1 script and frame_298 are ANSI
+    # CStrings; each CPicFrame must end exactly at the next class tag / null tag.
     r = convert_file(os.path.join(S, "swf__tests__swfs__DefineButton-MX.fla"))
-    ks = [k for s in r.data["streams"] for l in s.get("timeline") or [] for k in l["keyframes"]]
-    assert ks and all(k["alignment"] == "suspect" for k in ks)
+    tls = {s["name"]: s["timeline"] for s in r.data["streams"] if s.get("timeline")}
+    assert [l["name"] for l in tls["Page 1"]] == ["Layer 1"]
+    assert [l["name"] for l in tls["Symbol 1"]] == ["Layer 2"]
+    ks = [k for t in tls.values() for l in t for k in l["keyframes"]]
+    assert len(ks) == 3 and all(k["alignment"] == "ok" for k in ks)
+    assert [k["duration"] for k in tls["Symbol 1"][0]["keyframes"]] == [2, 2]
+    assert all(k["raw_fields"]["frame_294"] == 1 for k in ks)  # was 256 when shifted
     assert not any("script" in k for k in ks)
+    assert all(s.get("consumed_bytes") == s["size"] for s in r.data["streams"] if s["kind"] in ("page", "symbol"))
+
+
+def test_mx_schema22_frame_script_matches_swf_twin():
+    # SWF twin (Ruffle avm1/edittext_hscroll): 1 frame, 1 DoAction
+    r = convert_file(os.path.join(S, "avm1__edittext_hscroll__test.fla"))
+    page = next(s for s in r.data["streams"] if s["kind"] == "page")
+    lay = page["timeline"][0]
+    assert lay["name"] == "Layer 1" and lay["alignment"] == "ok" and lay["frame_count"] == 1
+    script = lay["keyframes"][0]["script"]
+    assert script.startswith('trace("// text field with width 10");') and len(script) == 0x4C3
+    assert page["consumed_bytes"] == page["size"]
 
 
 def test_sound_format_byte():

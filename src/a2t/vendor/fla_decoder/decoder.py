@@ -1020,7 +1020,7 @@ def read_cpicbutton(r: Reader, ar: ArchiveReader) -> dict:
     if idx >= 0 and idx < len(r.buf) - 12:
         r.pos = idx
     return out
-def _read_fun_8facd0(r: Reader, ar: ArchiveReader) -> dict:
+def _read_fun_8facd0(r: Reader, ar: ArchiveReader, frame_schema: int = 23) -> dict:
     """FUN_8facd0: timeline sub-object reader (schema >= 19).
        Reads type_id, format_type, optional entries, and a CString."""
     result = {}
@@ -1034,6 +1034,8 @@ def _read_fun_8facd0(r: Reader, ar: ArchiveReader) -> dict:
             result['tl_char_ids'] = [r.u32() for _ in range(count)]
     # format_type dispatch: 0=FUN_498020, 1=FUN_8f9290, 2=CString
     if result['format_type'] == 1 and result['type_id'] >= 4:
+        result['tl_label'] = _read_flash_cstring(r)
+    elif frame_schema < 23 and result['format_type'] == 1:
         result['tl_label'] = _read_flash_cstring(r)
     elif result['format_type'] == 0:
         # FUN_498020: per-frame sub-structure (u32 schema + u32 count + entries)
@@ -1104,15 +1106,17 @@ def read_cpicframe(r: Reader, ar: ArchiveReader) -> dict:
         if fs > 7:
             out['frame_248'] = r.u16()
         if fs > 8:
-            if fs >= 23:
-                try:
-                    out['frame_250'] = _read_flash_cstring(r)
-                except EOFReader:
-                    pass
+            # CString field_250 is always serialized for schema > 8; below the
+            # threshold 23 it is ANSI (u8 len / FF+u16 / FF FFFF+u32), which
+            # _read_flash_cstring handles too. Skipping it shifted MX tails by 1.
+            try:
+                out['frame_250'] = _read_flash_cstring(r)
+            except EOFReader:
+                pass
             # Timeline sub-object: schema-dependent dispatch
             if fs >= 19:
                 try:
-                    out['timeline'] = _read_fun_8facd0(r, ar)
+                    out['timeline'] = _read_fun_8facd0(r, ar, fs)
                 except EOFReader:
                     out['_timeline_truncated'] = True
             elif fs >= 10:
@@ -1146,8 +1150,7 @@ def read_cpicframe(r: Reader, ar: ArchiveReader) -> dict:
                             r.pos -= 2
                             out['_frame_oblist_tag'] = oblist_tag
                     if fs > 15:
-                        if fs >= 23:
-                            out['frame_298'] = _read_flash_cstring(r)
+                        out['frame_298'] = _read_flash_cstring(r)  # ANSI below 23
                     if fs > 19:
                         out['frame_294'] = r.u32()
                     if fs > 20:
