@@ -1,0 +1,41 @@
+# anything2text (`a2t`)
+
+Convert files into complete, AI-readable text: **JSON** (complete, lossless) and **Markdown**
+(readable summary first, then every detail). Undecoded bytes are never dropped — they are carried
+as blobs (base64/hex + offset + sha256).
+
+```bash
+cd /workspace/anything2text
+export PYTHONPATH=$PWD/src            # or: pip install -e .
+python3 -m a2t.cli convert song.mid                    # Markdown to stdout
+python3 -m a2t.cli convert project.flp -f both -o out/ # out/project.flp.json + .md
+python3 -m a2t.cli convert some_dir/ -o out/           # one report per file (unpacked XFL folders = one doc)
+python3 -m a2t.cli convert some_dir/ --bundle -o out/  # one report for the whole folder
+python3 -m a2t.cli formats                             # list converters
+python3 -m a2t.cli sniff file.bin                      # which converter would be used
+```
+
+Options: `--blob-mode base64|hex|summary` (summary is NOT lossless), `--max-blob N`, `--md-preview N`,
+`--md-max-rows N`, `--pretty`, `-c <converter-id>` (force), `--no-bridge` (don't call q0dump).
+
+## Formats
+
+| id | extensions | what you get |
+|---|---|---|
+| q0s / q1s | .q0s .q1s | q0idmation movies/projects, every version (q0s v1, v2–41, packed v42; q1s v1, v2–51, container 900). Exact decode via the `q0dump` Rust bridge built from the real `q0s-format` crate; native Python decode of v1 + containers + body header without it. |
+| midi | .mid .midi .smf .kar .rmi | header, every chunk & event (delta/abs ticks, seconds via tempo map, raw bytes), meta/sysex decoding, paired notes, bar:beat:tick, per-track/channel stats |
+| flp | .flp .fst .fsc .fpc .fnv | FL Studio: full FLhd/FLdt event stream (every event, unknown ids kept raw), project/channels/patterns+notes/arrangements/playlist/time markers/mixer/slots/plugins (native plugin structs, VST wrapper, NoteBook) |
+| fla | .fla .xfl (+ unpacked XFL folders) | XFL zip/folder: full DOM (timelines, layers, frames, elements, shapes with decoded edges, text, symbols, media, fonts, filters, tweens), ActionScript, settings, XMP, bin/*.dat bitmaps decoded (ASCII preview). Legacy OLE2 binary FLA: own CFB reader, streams, MFC object trees (vendored fla-decoder), library, publish settings, all strings & scripts |
+| qvs | .qvs | Qlik load script: tabs, every statement classified, LOAD fields/sources/clauses, SQL tables, variables, subs/calls, includes, connections, tables & lineage, full numbered text |
+| generic | anything | magic sniffing, entropy, text decoding, strings, full content blob |
+
+## Layout
+
+- `src/a2t/core.py` – Report/Blob/Options/BinReader; `registry.py` – plug-in registry; `markdown.py` – renderer; `cli.py`
+- `src/a2t/formats/*.py` – one module per format; `cfb.py` (OLE2) and `zipread.py` (tolerant ZIP) readers; `imaging.py`
+- `src/a2t/vendor/fla_decoder/` – vendored MIT decoder for legacy binary FLA (see its LICENSE/NOTICE)
+- `bridges/q0dump/` – Rust bridge (build: `tools/build_q0dump.sh`, binaries land in ignored `bin/`)
+- `tools/` – sample generators and cross-checkers (`crosscheck_flp.py` needs `/workspace/venv310` with PyFLP)
+- `tests/` – pytest suite on real and spec-built samples (`python3 -m pytest -q tests/`)
+
+See `PROGRESS.md` for status, gaps and the prioritized TODO.
