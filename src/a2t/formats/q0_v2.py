@@ -952,6 +952,187 @@ def read_runtime_prefix(c: Cursor, version: int, rt: dict, done: list) -> None: 
     done += ["library_folders", "library_item_folders"]
 
 
+# ---------------------------------------------------------------- physics.rs
+
+PHYS_LAYOUT_MARK = 0xFFFF
+PHYS_LAYOUT_VERSION = 3
+WALLS_ALL = 15
+MAX_COLLISION_GROUP = 31
+MAX_OUTLINE_POINTS = 4096
+MAX_LINK_SEGMENTS = 64
+Q1S_VERSION_PARTICLES = 41
+
+
+def finite_clamp(v: float, lo: float, hi: float, fb: float) -> float:  # physics.rs 1113
+    return min(max(v, f32(lo)), f32(hi)) if math.isfinite(v) else f32(fb)
+
+
+def _trunc64(s: str) -> str:
+    return s[:64]  # chars().take(64): Python str indexes code points
+
+
+def _phys_code(code: int, names: tuple, what: str) -> str:
+    if code >= len(names):
+        raise V2Error(f"unknown {what}")
+    return names[code]
+
+
+def _opt_layer(c: Cursor):
+    return None if c.read_u8() == 0 else c.read_u16()
+
+
+def read_physics(c: Cursor, extended: bool) -> dict:  # physics.rs 957 (+ sanitize 147)
+    layout = 1
+    n = c.read_u16()
+    if extended and n == PHYS_LAYOUT_MARK:
+        layout = c.read_u8()
+        if not 2 <= layout <= PHYS_LAYOUT_VERSION:
+            raise V2Error("unknown physics layout")
+        n = c.read_u16()
+    F = c.read_f32
+    scenes, bodies, liquids, links = [], [], [], []
+    for _ in range(n):
+        s = {"q0rg_id": c.read_u16(), "start_frame": c.read_u16(), "end_frame": c.read_u16(),
+             "gravity": [F(), F()], "air_drag": F(), "substeps": c.read_u8(), "time_scale": F(),
+             "walls": c.read_u8(), "wall_bounce": F(), "wall_friction": F()}
+        s["live"] = extended and c.read_u8() != 0
+        scenes.append(s)
+    for _ in range(c.read_u16()):
+        q, iid = c.read_u16(), c.read_u32()
+        kind = _phys_code(c.read_u8(), ("Dynamic", "Static", "Animated"), "physics body kind")
+        shape = _phys_code(c.read_u8(), ("Box", "Circle", "Capsule", "Hull", "Outline"), "physics collider shape")
+        b = {"q0rg_id": q, "instance_id": iid, "kind": kind, "shape": shape, "shape_scale": F(), "mass": F(),
+             "bounce": F(), "friction": F(), "linear_damping": F(), "angular_damping": F(), "gravity_scale": F(),
+             "size": [1.0, 1.0], "offset": [0.0, 0.0], "turn": 0.0, "follow_art": False, "outline": [],
+             "bounds": None}
+        b["fixed_rotation"] = c.read_u8() != 0
+        b["group"] = c.read_u8()
+        m = c.read_u8()
+        if m == 0:
+            b["momentum"] = "FromMotion"
+        elif m == 1:
+            b["momentum"] = {"Manual": {"velocity": [F(), F()], "spin": F()}}
+        else:
+            raise V2Error("unknown physics momentum kind")
+        if extended and c.read_u8() != 0:
+            b["bounds"] = [F(), F(), F(), F()]
+        if extended and layout >= 2:
+            b["size"] = [F(), F()]
+            b["offset"] = [F(), F()]
+            b["turn"] = F()
+            b["follow_art"] = c.read_u8() != 0
+            for _ in range(c.read_u16()):
+                b["outline"].append([[F(), F()] for _ in range(c.read_u16())])
+        bodies.append(b)
+    if extended:
+        for _ in range(c.read_u16()):
+            q, lid = c.read_u16(), c.read_u16()
+            name = c.read_string_u16()
+            source = _phys_code(c.read_u8(), ("Block", "Stream"), "liquid source")
+            region = [F(), F(), F(), F()]
+            lq = {"q0rg_id": q, "liquid_id": lid, "name": name, "source": source, "region": region,
+                  "stream_velocity": [F(), F()], "stream_rate": F(), "max_particles": c.read_u16(), "spacing": F(),
+                  "color": rgba(c.read_exact(4)), "viscosity": F(), "stiffness": F(), "cohesion": F(),
+                  "gravity_scale": F(), "buoyancy": F(), "group": c.read_u8(), "smoothness": F()}
+            lq["layer_id"] = _opt_layer(c)
+            liquids.append(lq)
+    if extended and layout >= 3:
+        for _ in range(c.read_u16()):
+            q, lid = c.read_u16(), c.read_u16()
+            name = c.read_string_u16()
+            kind = _phys_code(c.read_u8(), ("Rope", "Spring", "Hinge", "Weld"), "link kind")
+            fr, to = c.read_u32(), c.read_u32()
+            lk = {"q0rg_id": q, "link_id": lid, "name": name, "kind": kind, "from": fr, "to": to,
+                  "from_anchor": [F(), F()], "to_anchor": [F(), F()], "length": F(), "stiffness": F(),
+                  "damping": F(), "stretch": F(), "segments": c.read_u8(), "mass": F(), "swing_limit": F(),
+                  "break_force": F(), "collide": c.read_u8() != 0, "group": c.read_u8()}
+            lk["look"] = _phys_code(c.read_u8(), ("Hidden", "Line", "Chain", "Coil"), "link look")
+            lk["color"] = rgba(c.read_exact(4))
+            lk["width"] = F()
+            lk["layer_id"] = _opt_layer(c)
+            links.append(lk)
+    # PhysicsData::sanitize (physics.rs 147)
+    fc = finite_clamp
+    seen = set()
+    scenes = [s for s in scenes if not (s["q0rg_id"] in seen or seen.add(s["q0rg_id"]))]
+    for s in scenes:  # 219
+        if s["end_frame"] < s["start_frame"]:
+            s["start_frame"], s["end_frame"] = s["end_frame"], s["start_frame"]
+        s["gravity"] = [fc(v, -100000.0, 100000.0, 0.0) for v in s["gravity"]]
+        s["air_drag"] = fc(s["air_drag"], 0.0, 100.0, 0.0)
+        s["substeps"] = min(max(s["substeps"], 1), 16)
+        s["time_scale"] = fc(s["time_scale"], 0.05, 8.0, 1.0)
+        s["walls"] &= WALLS_ALL
+        s["wall_bounce"] = fc(s["wall_bounce"], 0.0, 1.0, 0.3)
+        s["wall_friction"] = fc(s["wall_friction"], 0.0, 4.0, 0.5)
+    seen = set()
+    bodies = [b for b in bodies if b["instance_id"] != 0
+              and not ((b["q0rg_id"], b["instance_id"]) in seen or seen.add((b["q0rg_id"], b["instance_id"])))]
+    for b in bodies:  # 412
+        b["shape_scale"] = fc(b["shape_scale"], 0.05, 20.0, 1.0)
+        b["size"] = [fc(v, 0.05, 20.0, 1.0) for v in b["size"]]
+        b["offset"] = [fc(v, -100000.0, 100000.0, 0.0) for v in b["offset"]]
+        b["turn"] = fc(b["turn"], -36000.0, 36000.0, 0.0)
+        parts = [p for p in b["outline"] if len(p) >= 3 and all(math.isfinite(v) for pt in p for v in pt)]
+        kept, pts = [], 0
+        for p in parts:
+            pts += len(p)
+            if pts <= MAX_OUTLINE_POINTS:
+                kept.append(p)
+        b["outline"] = kept
+        b["mass"] = fc(b["mass"], 0.001, 100000.0, 1.0)
+        b["bounce"] = fc(b["bounce"], 0.0, 1.0, 0.3)
+        b["friction"] = fc(b["friction"], 0.0, 4.0, 0.5)
+        b["linear_damping"] = fc(b["linear_damping"], 0.0, 100.0, 0.0)
+        b["angular_damping"] = fc(b["angular_damping"], 0.0, 100.0, 0.05)
+        b["gravity_scale"] = fc(b["gravity_scale"], -20.0, 20.0, 1.0)
+        b["group"] = min(b["group"], MAX_COLLISION_GROUP)
+        bd = b["bounds"]
+        if bd is not None and (not all(math.isfinite(v) for v in bd) or bd[2] < bd[0] or bd[3] < bd[1]):
+            b["bounds"] = None
+        if isinstance(b["momentum"], dict):
+            mm = b["momentum"]["Manual"]
+            mm["velocity"] = [fc(v, -1000000.0, 1000000.0, 0.0) for v in mm["velocity"]]
+            mm["spin"] = fc(mm["spin"], -100000.0, 100000.0, 0.0)
+    seen = set()
+    liquids = [x for x in liquids
+               if not ((x["q0rg_id"], x["liquid_id"]) in seen or seen.add((x["q0rg_id"], x["liquid_id"])))]
+    for x in liquids:  # 546
+        r = [fc(v, -100000.0, 100000.0, 0.0) for v in x["region"]]
+        r[2], r[3] = max(r[2], 1.0), max(r[3], 1.0)
+        x["region"] = r
+        x["stream_velocity"] = [fc(v, -100000.0, 100000.0, 0.0) for v in x["stream_velocity"]]
+        x["stream_rate"] = fc(x["stream_rate"], 0.0, 10000.0, 120.0)
+        x["max_particles"] = min(max(x["max_particles"], 1), 20000)
+        x["spacing"] = fc(x["spacing"], 1.0, 200.0, 8.0)
+        x["viscosity"] = fc(x["viscosity"], 0.0, 20.0, 0.1)
+        x["stiffness"] = fc(x["stiffness"], 0.05, 20.0, 1.0)
+        x["cohesion"] = fc(x["cohesion"], 0.0, 5.0, 0.5)
+        x["gravity_scale"] = fc(x["gravity_scale"], -20.0, 20.0, 1.0)
+        x["buoyancy"] = fc(x["buoyancy"], 0.0, 10.0, 0.5)
+        x["group"] = min(x["group"], MAX_COLLISION_GROUP)
+        x["smoothness"] = fc(x["smoothness"], 0.3, 4.0, 1.0)
+        x["name"] = _trunc64(x["name"])
+    seen = set()
+    links = [k for k in links if k["to"] != 0 and k["from"] != k["to"]
+             and not ((k["q0rg_id"], k["link_id"]) in seen or seen.add((k["q0rg_id"], k["link_id"])))]
+    for k in links:  # 754
+        k["from_anchor"] = [fc(v, -100000.0, 100000.0, 0.0) for v in k["from_anchor"]]
+        k["to_anchor"] = [fc(v, -100000.0, 100000.0, 0.0) for v in k["to_anchor"]]
+        k["length"] = fc(k["length"], 1.0, 100000.0, 100.0)
+        k["stiffness"] = fc(k["stiffness"], 0.0, 1.0, 0.0)
+        k["damping"] = fc(k["damping"], 0.0, 1.0, 0.15)
+        k["stretch"] = fc(k["stretch"], 0.0, 1.0, 0.0)
+        k["segments"] = min(k["segments"], MAX_LINK_SEGMENTS)
+        k["mass"] = fc(k["mass"], 0.001, 100000.0, 0.2)
+        k["swing_limit"] = fc(k["swing_limit"], 0.0, 180.0, 0.0)
+        k["break_force"] = fc(k["break_force"], 0.0, 1.0e9, 0.0)
+        k["group"] = min(k["group"], MAX_COLLISION_GROUP)
+        k["width"] = fc(k["width"], 0.1, 500.0, 3.0)
+        k["name"] = _trunc64(k["name"])
+    return {"scenes": scenes, "bodies": bodies, "liquids": liquids, "links": links}
+
+
 # ---------------------------------------------------------------- body
 
 def parse_body(body: bytes, version: int) -> dict:  # v2.rs 7768
@@ -1003,7 +1184,12 @@ def parse_body(body: bytes, version: int) -> dict:  # v2.rs 7768
         rt: dict = {}
         project["runtime"] = rt  # partial: see out["runtime_complete"]
         read_runtime_prefix(c, version, rt, out["runtime_complete"])
-        raise Unported("runtime.physics (physics.rs read, v2.rs 8181-)", c.offset)
+        if version >= Q1S_VERSION_PHYSICS:
+            rt["physics"] = read_physics(c, version >= Q1S_VERSION_PARTICLES)
+        else:
+            rt["physics"] = {"bodies": [], "liquids": [], "links": [], "scenes": []}
+        out["runtime_complete"].append("physics")
+        raise Unported("runtime.particles (particles.rs read 548, v2.rs 8191-)", c.offset)
     except Unported as u:
         out["stopped_at"] = {"section": u.section, "body_offset": u.pos}
         out["rest"] = body[u.pos:]
