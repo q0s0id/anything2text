@@ -33,6 +33,8 @@ FORMAT_MODULES = [
     "a2t.formats.audio",
     "a2t.formats.video",
     "a2t.formats.structured",
+    "a2t.formats.sqlite",
+    "a2t.formats.executables",
     "a2t.formats.generic",
 ]
 

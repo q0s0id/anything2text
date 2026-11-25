@@ -393,7 +393,7 @@ class QirConverter:
     def sniff_tail(self, tail, size, path):
         """Registry trailer hook: only the last bytes are looked at (40-byte Q0QIR trailer)."""
         if size >= QIR_TRAILER and len(tail) >= QIR_TRAILER and tail[-QIR_TRAILER:-QIR_TRAILER + 8] == QIR_MAGIC:
-            return 0.97
+            return 1.3  # a valid trailer outranks head magic (+ .exe/.AppImage extension hint) of the prefix program
         return 0.0
 
     def convert(self, data, path, opts) -> Report:

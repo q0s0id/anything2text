@@ -38,6 +38,9 @@ binds to localhost by default, limits uploads (`--max-bytes`, default 64 MiB) an
 | swf | .swf | Flash movies: every tag, shapes as SVG, text, fonts, bitmaps, sounds, buttons, filters, AVM1 + AVM2 disassembly, per-frame display list |
 | zip, compressed, tar, cfb, png, gif, jpeg, riff | archives & media | recursive archive members, image chunks/pixels/previews, WAV levels |
 | qlik | .qlik (and text .qvs that is clearly Qlik) | fallback Qlik load script: tabs, every statement classified, LOAD fields/sources/clauses, SQL tables, variables, subs/calls, includes, connections, tables & lineage, full numbered text |
+| sqlite | .sqlite .sqlite3 .db .db3 .s3db .sl3 | SQLite 3: full 100-byte header, own page walk (b-tree types, cell counts, freelist, overflow), schema, every table's columns + rows (cap `Options.max_table_rows`, default 100000), BLOBs as base64 or child reports (≥4 KiB), indexes, views, triggers, quick_check; WAL/journal side files noted; header + page walk fallback for corrupt files |
+| elf | .so .o .elf .ko (any `\x7fELF`) | ELF 32/64 LE/BE: header, program headers, interpreter, sections (offset/size/sha256), .symtab/.dynsym, dynamic (NEEDED/SONAME/RPATH/RUNPATH), notes (build-id, ABI tag), .comment |
+| pe | .exe .dll .sys .ocx .scr .cpl .efi .mui | PE32/PE32+: DOS header + stub, Rich header (checksum verified), COFF + optional header, 16 data directories, sections, imports (names/ordinals), exports (forwarders), resource tree (VS_VERSION_INFO strings, manifest, string tables, PNG etc. as children), debug CodeView PDB path/GUID, relocations, PE checksum, overlay as a child (a Q0QIR trailer still wins detection) |
 | generic | anything | magic sniffing, entropy, text decoding, strings, full content blob |
 
 ## Layout
