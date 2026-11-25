@@ -48,11 +48,9 @@ Last updated: 2026-11-25 22:08 MSK (session 1). Test suite: `python3 -m pytest -
 ## Known gaps
 
 - q0: native (bridge-free) decoding of the q1s v2+ body is not ported; without `bin/q0dump` the body is a raw blob.
-  Not yet handled q0idmation files: `.q7s` themes (serde JSON with `magic:"q7s"`, `kind:"theme"`, optional base64
-  canvas backdrop; `q0editor/src/settings.rs` `write_q7s`/`read_q7s`, also `q0player/src/ui/theme.rs`) and `.q0build`
-  profiles (`q0build/src/profile.rs`) currently fall to the generic JSON converter (no schema-aware view).
+  `.q7s` themes and `.q0build` profiles: done in src/a2t/formats/q7s.py (2026-11-25), see TODO #1.
   `.qx`/`.q0ex` plugins are q0ex source text (like .q0l: no converter). QIR is only auto-detected for `.qir`
-  names (trailer is at the end); a bundle appended to an exe/AppImage needs `-f qir`.
+  names (trailer is at the end); a bundle appended to an exe/AppImage is now detected by its trailer (no `-f qir` needed).
 - QVM: disassembly is a linear sweep (correct for compiler output; hand-crafted data hidden behind jumps is shown as
   instructions anyway).
 - q0v: frame pixels are decoded within a 12 Mpixel budget per file (beyond that: offset, length, sha256 only).
@@ -68,13 +66,19 @@ Last updated: 2026-11-25 22:08 MSK (session 1). Test suite: `python3 -m pytest -
 
 ## Prioritized TODO (next sessions)
 
-1. (done: QVM bytecode, QIR bundles — tests/test_qvm.py, suite 204 passed) — next: schema-aware `.q7s` theme view
-   (decode backdrop base64 to an image child) and `.q0build` profile view; QIR detection by trailer for exe/AppImage.
+1. (done: QVM bytecode, QIR bundles — tests/test_qvm.py; `.q7s` themes + `.q0build` profiles in
+   src/a2t/formats/q7s.py — every field of editor settings.rs `Theme` (+ ThemeGradients/CursorColors) and player
+   theme.rs `Theme`, set/default state, hex+rgba, unknown keys, read_q7s checks (magic/kind/version, backdrop ext,
+   base64, 64 MiB limit, image decodes -> image child), separate editor/player validity; Profile with serde
+   defaults, type errors as Profile::load would, file stems via Target::slug, Manifest::problems. q7s wins over JSON
+   only on magic "q7s"+kind "theme" or .q7s ext. QIR found by trailer on any name via registry `sniff_tail(tail,
+   size, path)` hook (last 64 bytes). Samples hand-made to the Rust structs (q0editor/q0build need egui, no
+   bridge); tests/test_q7s.py; suite 211 passed).
    Skip .q0l/.q0lang and .qx/.q0ex: plain code.
 2. (done: MP3/Ogg/FLAC) — next media: MP4/MOV atoms, AVI index, FLV tags (FLA video media).
 3. SWF polish: font glyph SVGs, AVM1 decompile-to-pseudocode, cross-check against FLA scenes/labels.
 4. Native Python port of q1s v2 body decoding, differential-tested against q0dump on every gen/ sample.
-   - Status (2026-11-25 session): NOT started in code; scoped only. Already native: container (unpacked/packed q1s 900, q0s v42 deflate), body header (flags, counts, name, fps, stage, entry id, background v24+). Remaining = everything from the asset table on.
+   - Status (2026-11-25, 2 sessions): NOT started in code; scoped only (2nd session spent on TODO #1). Already native: container (unpacked/packed q1s 900, q0s v42 deflate), body header (flags, counts, name, fps, stage, entry id, background v24+). Remaining = everything from the asset table on.
    - Decoder map (q0-ref v0.1.0-beta.7, q0s-format/src/v2.rs): `parse_body` 7768–8285 (assets -> q0rgs -> layer metadata v6+ -> runtime/labels/camera/scenes/library/... sections), `parse_asset` 8286–8482 (bitmap/vector/q0v/audio/raster/3D kinds, MediaPayloads sharing v38+), `read_packed_path` 6671–6775 (+ `packed_value`/`nudged`/`quadratic_handle` 6471–6538, needed when body flag PACKED_PATHS), `read_rig_asset` 8483–8803, `read_placement_fx` 7360–7571, `parse_q0rg` 8912–end of reader, `read_camera_track` 6224, `read_camera_lengths` 6167; helpers 8804–8911. Section readers also live in physics.rs (~90 reads) and particles.rs (~78 reads). Roughly 4–5k lines of Rust reader.
    - Output must match q0dump's JSON, which is serde_json of `ProjectV2` (14 `#[serde(...)]` attrs in v2.rs + serde_support.rs: bytes as base64, enum tagging, HashMap key order). Plan: port in order header -> assets(bitmap, vector unpacked, packed paths) -> q0rg/layers/placements -> sections, with a differential test that compares the native result to `bin/q0dump dump` per sample and per top-level key, so partial ports can land with key-level xfails; keep the undecoded tail as a raw Blob with body offset.
 5. FLA binary: decode CPicFrame tails (durations, labels, tweens) using fla-decoder docs; Media sound → WAV info.
