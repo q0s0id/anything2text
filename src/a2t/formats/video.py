@@ -1173,3 +1173,238 @@ class AviConverter:
                                                              **{("fmt_" + k): v for k, v in st.get("format", {}).items() if not isinstance(v, (list, dict))},
                                                              "chunks": sum(st["chunks_in_movi"].values()), "bitrate": st.get("bitrate")} for st in streams], opts)))
         return rep
+
+
+# ------------------------------------------------------------------ Matroska / WebM (EBML)
+
+# id -> (name, type) ; types: m master, u uint, i int, f float, s ascii, 8 utf-8, d date, b binary
+EBML_IDS = {
+    0x1A45DFA3: ("EBML", "m"), 0x4286: ("EBMLVersion", "u"), 0x42F7: ("EBMLReadVersion", "u"), 0x42F2: ("EBMLMaxIDLength", "u"),
+    0x42F3: ("EBMLMaxSizeLength", "u"), 0x4282: ("DocType", "s"), 0x4287: ("DocTypeVersion", "u"), 0x4285: ("DocTypeReadVersion", "u"),
+    0xEC: ("Void", "b"), 0xBF: ("CRC-32", "b"),
+    0x18538067: ("Segment", "m"), 0x114D9B74: ("SeekHead", "m"), 0x4DBB: ("Seek", "m"), 0x53AB: ("SeekID", "b"), 0x53AC: ("SeekPosition", "u"),
+    0x1549A966: ("Info", "m"), 0x73A4: ("SegmentUUID", "b"), 0x7384: ("SegmentFilename", "8"), 0x2AD7B1: ("TimestampScale", "u"),
+    0x4489: ("Duration", "f"), 0x4461: ("DateUTC", "d"), 0x7BA9: ("Title", "8"), 0x4D80: ("MuxingApp", "8"), 0x5741: ("WritingApp", "8"),
+    0x1F43B675: ("Cluster", "m"), 0xE7: ("Timestamp", "u"), 0xA7: ("Position", "u"), 0xAB: ("PrevSize", "u"), 0xA3: ("SimpleBlock", "b"),
+    0xA0: ("BlockGroup", "m"), 0xA1: ("Block", "b"), 0x9B: ("BlockDuration", "u"), 0xFB: ("ReferenceBlock", "i"), 0x75A2: ("DiscardPadding", "i"),
+    0x75A1: ("BlockAdditions", "m"),
+    0x1654AE6B: ("Tracks", "m"), 0xAE: ("TrackEntry", "m"), 0xD7: ("TrackNumber", "u"), 0x73C5: ("TrackUID", "u"), 0x83: ("TrackType", "u"),
+    0xB9: ("FlagEnabled", "u"), 0x88: ("FlagDefault", "u"), 0x55AA: ("FlagForced", "u"), 0x9C: ("FlagLacing", "u"), 0x23E383: ("DefaultDuration", "u"),
+    0x536E: ("Name", "8"), 0x22B59C: ("Language", "s"), 0x22B59D: ("LanguageBCP47", "s"), 0x86: ("CodecID", "s"), 0x63A2: ("CodecPrivate", "b"),
+    0x258688: ("CodecName", "8"), 0x56AA: ("CodecDelay", "u"), 0x56BB: ("SeekPreRoll", "u"), 0x23314F: ("TrackTimestampScale", "f"),
+    0xE0: ("Video", "m"), 0x9A: ("FlagInterlaced", "u"), 0xB0: ("PixelWidth", "u"), 0xBA: ("PixelHeight", "u"), 0x54B0: ("DisplayWidth", "u"),
+    0x54BA: ("DisplayHeight", "u"), 0x54B2: ("DisplayUnit", "u"), 0x53C0: ("AlphaMode", "u"), 0x55B0: ("Colour", "m"), 0x2383E3: ("FrameRate", "f"),
+    0xE1: ("Audio", "m"), 0xB5: ("SamplingFrequency", "f"), 0x78B5: ("OutputSamplingFrequency", "f"), 0x9F: ("Channels", "u"), 0x6264: ("BitDepth", "u"),
+    0x6D80: ("ContentEncodings", "m"), 0x6240: ("ContentEncoding", "m"),
+    0x1C53BB6B: ("Cues", "m"), 0xBB: ("CuePoint", "m"), 0xB3: ("CueTime", "u"), 0xB7: ("CueTrackPositions", "m"), 0xF7: ("CueTrack", "u"),
+    0xF1: ("CueClusterPosition", "u"), 0xF0: ("CueRelativePosition", "u"), 0xB2: ("CueDuration", "u"), 0x5378: ("CueBlockNumber", "u"),
+    0x1254C367: ("Tags", "m"), 0x7373: ("Tag", "m"), 0x63C0: ("Targets", "m"), 0x68CA: ("TargetTypeValue", "u"), 0x63CA: ("TargetType", "s"),
+    0x63C5: ("TagTrackUID", "u"), 0x67C8: ("SimpleTag", "m"), 0x45A3: ("TagName", "8"), 0x447A: ("TagLanguage", "s"), 0x4484: ("TagDefault", "u"),
+    0x4487: ("TagString", "8"), 0x4485: ("TagBinary", "b"),
+    0x1941A469: ("Attachments", "m"), 0x61A7: ("AttachedFile", "m"), 0x467E: ("FileDescription", "8"), 0x466E: ("FileName", "8"),
+    0x4660: ("FileMediaType", "s"), 0x465C: ("FileData", "b"), 0x46AE: ("FileUID", "u"),
+    0x1043A770: ("Chapters", "m"), 0x45B9: ("EditionEntry", "m"), 0xB6: ("ChapterAtom", "m"), 0x73C4: ("ChapterUID", "u"), 0x91: ("ChapterTimeStart", "u"),
+    0x92: ("ChapterTimeEnd", "u"), 0x80: ("ChapterDisplay", "m"), 0x85: ("ChapString", "8"), 0x437C: ("ChapLanguage", "s"),
+}
+TRACK_TYPES = {1: "video", 2: "audio", 3: "complex", 0x10: "logo", 0x11: "subtitle", 0x12: "buttons", 0x20: "control", 0x21: "metadata"}
+
+
+class EbmlError(Exception):
+    pass
+
+
+def vint(b: bytes, p: int, keep_marker: bool = False):
+    if p >= len(b):
+        raise EbmlError(f"truncated variable-length integer at offset {p}")
+    x = b[p]
+    if x == 0:
+        raise EbmlError(f"invalid variable-length integer (0x00) at offset {p}")
+    n = 1
+    while not x & (0x80 >> (n - 1)):
+        n += 1
+    if p + n > len(b):
+        raise EbmlError(f"truncated variable-length integer at offset {p}")
+    v = x if keep_marker else x & (0xFF >> n)
+    for i in range(1, n):
+        v = v << 8 | b[p + i]
+    unknown = not keep_marker and v == (1 << (7 * n)) - 1
+    return v, n, unknown
+
+
+class Ebml:
+    def __init__(self, d: bytes, rep: Report):
+        self.d, self.rep = d, rep
+        self.blocks = {}
+        self.count = 0
+
+    def parse(self, start, end, depth=0, parent=""):
+        d, out, p = self.d, [], start
+        while p < end:
+            try:
+                eid, idn, _ = vint(d, p, True)
+                size, szn, unknown = vint(d, p + idn)
+            except EbmlError as ex:
+                self.rep.warn(f"{ex} (inside {parent or 'file'}); remaining {end - p} bytes kept raw")
+                self.rep.unparsed.append(Blob(d[p:end], p, f"undecodable EBML in {parent or 'file'}"))
+                break
+            name, typ = EBML_IDS.get(eid, (f"0x{eid:X}", "?"))
+            ds = p + idn + szn
+            el = {"offset": p, "id": f"0x{eid:X}", "name": name, "size": None if unknown else size, "data_offset": ds}
+            if unknown:
+                de = end
+                el["unknown_size"] = True
+            else:
+                de = ds + size
+                if de > end:
+                    self.rep.warn(f"element {name} at offset {p} declares {size} bytes but only {end - ds} remain (truncated)")
+                    el["truncated"] = True
+                    de = end
+            body = d[ds:de]
+            self.count += 1
+            if typ == "m":
+                el["children"] = self.parse(ds, de, depth + 1, name)
+                if unknown and el["children"]:
+                    last = el["children"][-1]
+                    de = last["data_offset"] + (last["size"] or 0)
+            elif typ == "u":
+                el["value"] = int.from_bytes(body, "big")
+            elif typ == "i":
+                el["value"] = int.from_bytes(body, "big", signed=True)
+            elif typ == "f":
+                el["value"] = struct.unpack(">f", body)[0] if len(body) == 4 else struct.unpack(">d", body)[0] if len(body) == 8 else None
+            elif typ == "s":
+                el["value"] = body.split(b"\0")[0].decode("latin-1")
+            elif typ == "8":
+                el["value"] = body.split(b"\0")[0].decode("utf-8", "replace")
+            elif typ == "d" and len(body) == 8:
+                import datetime
+                ns = int.from_bytes(body, "big", signed=True)
+                el["value"] = (datetime.datetime(2001, 1, 1) + datetime.timedelta(microseconds=ns // 1000)).isoformat() + "Z"
+            elif name in ("SimpleBlock", "Block"):
+                try:
+                    tn, n, _ = vint(body, 0)
+                    tc = struct.unpack_from(">h", body, n)[0]
+                    fl = body[n + 2]
+                    el["block"] = {"track": tn, "timestamp": tc, "keyframe": bool(fl & 0x80) if name == "SimpleBlock" else None,
+                                   "lacing": ["none", "Xiph", "fixed", "EBML"][fl >> 1 & 3], "invisible": bool(fl & 8), "discardable": bool(fl & 1)}
+                    el["payload"] = {"offset": ds + n + 3, "size": len(body) - n - 3}
+                    st = self.blocks.setdefault(tn, {"blocks": 0, "keyframes": 0, "bytes": 0, "first_ts": None, "last_ts": None})
+                    st["blocks"] += 1; st["bytes"] += len(body) - n - 3; st["keyframes"] += bool(fl & 0x80) and name == "SimpleBlock"
+                    el["_rel_ts"] = tc
+                except (EbmlError, struct.error, IndexError) as ex:
+                    self.rep.warn(f"{name} at offset {p}: header undecodable ({ex})")
+                    el["data"] = Blob(body, ds)
+            elif name == "Void":
+                el["zero_bytes" if not any(body) else "data"] = len(body) if not any(body) else Blob(body, ds)
+            else:
+                el["data"] = Blob(body, ds)
+            out.append(el)
+            p = de
+        return out
+
+
+def _ebml_find(els, name):
+    return [e for e in els if e["name"] == name]
+
+
+def _ebml_dict(el):
+    out = {}
+    for c in el.get("children", []):
+        if "value" in c:
+            out.setdefault(c["name"], c["value"])
+        elif "children" in c:
+            out.setdefault(c["name"], _ebml_dict(c))
+        elif isinstance(c.get("data"), Blob):
+            out.setdefault(c["name"], c["data"])
+    return out
+
+
+@register
+class MatroskaConverter:
+    id = "matroska"
+    name = "Matroska / WebM (EBML)"
+    extensions = (".mkv", ".webm", ".mka", ".mks", ".mk3d")
+    description = "EBML element tree with known IDs; EBML header, Info, Tracks, Tags, Cues summary, per-track block/keyframe stats."
+
+    def sniff(self, head, path):
+        return 0.95 if head[:4] == b"\x1a\x45\xdf\xa3" else 0.0
+
+    def convert(self, data, path, opts) -> Report:
+        rep = Report(self.id, self.name)
+        e = Ebml(data, rep)
+        tree = e.parse(0, len(data))
+        hdr = _ebml_dict(_ebml_find(tree, "EBML")[0]) if _ebml_find(tree, "EBML") else {}
+        seg = (_ebml_find(tree, "Segment") or [{}])[0]
+        sk = seg.get("children", [])
+        info = _ebml_dict(_ebml_find(sk, "Info")[0]) if _ebml_find(sk, "Info") else {}
+        tsscale = info.get("TimestampScale", 1000000)
+        tracks = []
+        for tr in _ebml_find(sk, "Tracks"):
+            for te in _ebml_find(tr.get("children", []), "TrackEntry"):
+                t = _ebml_dict(te)
+                t["TrackTypeName"] = TRACK_TYPES.get(t.get("TrackType"), t.get("TrackType"))
+                if isinstance(t.get("CodecPrivate"), Blob):
+                    cp = t["CodecPrivate"].data
+                    t["CodecPrivate"] = {"length": len(cp), "hex": cp[:256].hex()}
+                    if t.get("CodecID") == "V_MPEG4/ISO/AVC" and cp:
+                        try:
+                            t["avcC"] = decode_avcc(cp)
+                        except (IndexError, struct.error):
+                            pass
+                if t.get("DefaultDuration"):
+                    t["fps"] = round(1e9 / t["DefaultDuration"], 3)
+                tracks.append(t)
+        tags = []
+        for tg in _ebml_find(sk, "Tags"):
+            for tag in _ebml_find(tg.get("children", []), "Tag"):
+                tgt = _ebml_dict(_ebml_find(tag["children"], "Targets")[0]) if _ebml_find(tag["children"], "Targets") else {}
+                for st in _ebml_find(tag["children"], "SimpleTag"):
+                    sd = _ebml_dict(st)
+                    tags.append({"name": sd.get("TagName"), "value": sd.get("TagString", sd.get("TagBinary")), **({"targets": tgt} if tgt else {})})
+        cues = []
+        for cs in _ebml_find(sk, "Cues"):
+            for cp in _ebml_find(cs.get("children", []), "CuePoint"):
+                dct = _ebml_dict(cp)
+                ctp = dct.get("CueTrackPositions", {})
+                cues.append({"time": dct.get("CueTime"), "track": ctp.get("CueTrack"), "cluster_position": ctp.get("CueClusterPosition")})
+        clusters = _ebml_find(sk, "Cluster")
+        for cl in clusters:
+            base = next((c["value"] for c in cl.get("children", []) if c["name"] == "Timestamp"), 0)
+            stack = list(cl.get("children", []))
+            while stack:
+                c = stack.pop(0)
+                if "_rel_ts" in c:
+                    ts = base + c.pop("_rel_ts")
+                    st = e.blocks[c["block"]["track"]]
+                    st["first_ts"] = ts if st["first_ts"] is None else min(st["first_ts"], ts)
+                    st["last_ts"] = ts if st["last_ts"] is None else max(st["last_ts"], ts)
+                stack.extend(c.get("children", []))
+        for tn, st in e.blocks.items():
+            st["first_s"] = round(st["first_ts"] * tsscale / 1e9, 6) if st["first_ts"] is not None else None
+            st["last_s"] = round(st["last_ts"] * tsscale / 1e9, 6) if st["last_ts"] is not None else None
+        dur = info.get("Duration")
+        rep.data = {"ebml_header": hdr, "info": info, "duration_s": round(dur * tsscale / 1e9, 6) if dur else None, "tracks": tracks, "tags": tags,
+                    "cues": {"count": len(cues), "points": cues[:5000]}, "clusters": len(clusters), "block_stats": e.blocks,
+                    "element_count": e.count, "elements": tree}
+        s = {"doctype": hdr.get("DocType"), "duration_s": rep.data["duration_s"], "clusters": len(clusters), "cue_points": len(cues)}
+        if info.get("Title"):
+            s["title"] = info["Title"]
+        s["tracks"] = [", ".join(str(x) for x in (t["TrackTypeName"], t.get("CodecID"),
+                                                   f"{t['Video'].get('PixelWidth')}x{t['Video'].get('PixelHeight')}" if isinstance(t.get("Video"), dict) else None,
+                                                   f"{t['Audio'].get('SamplingFrequency')} Hz {t['Audio'].get('Channels', 1)} ch" if isinstance(t.get("Audio"), dict) else None) if x) for t in tracks]
+        rep.summary = s
+        rep.markdown_sections.append(("Tracks", table([{k: v for k, v in t.items() if not isinstance(v, (dict, list, Blob))} for t in tracks], opts)))
+        if tags:
+            rep.markdown_sections.append(("Tags", table([{"name": t["name"], "value": t["value"]} for t in tags], opts)))
+        rep.markdown_sections.append(("Block stats", table([{"track": k, **v} for k, v in e.blocks.items()], opts)))
+
+        def rows(els, dep=0):
+            for el in els:
+                if el["name"] in ("SimpleBlock", "Block") and dep > 1:
+                    continue
+                v = el.get("value", "")
+                yield {"offset": el["offset"], "element": "  " * dep + el["name"], "size": el["size"], "value": str(v)[:120] + (" TRUNCATED" if el.get("truncated") else "")}
+                yield from rows(el.get("children", []), dep + 1)
+        rep.markdown_sections.append(("Element tree (blocks omitted)", table(list(rows(tree))[:5000], opts)))
+        rep._md_skip_full = True
+        return rep
