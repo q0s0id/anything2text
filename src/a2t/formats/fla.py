@@ -566,6 +566,8 @@ def summarize_tree(node, out=None, depth=0):
                                   "locked": bool(node.get("layer_locked")), "outline": bool(node.get("layer_visible")),
                                   "color": f"#{node['layer_field_8c'] & 0xFFFFFF:06X}" if isinstance(node.get("layer_field_8c"), int) else None,
                                   "keyframes": len(frames)})
+            from .fla_timeline import layer_semantics
+            out.setdefault("timeline_layers", []).append(layer_semantics(node, frames, lname))
             for fi, fr in enumerate(frames):
                 for c in fr.get("children", []):
                     c = _unwrap(c)
@@ -627,6 +629,8 @@ def convert_cfb_fla(data: bytes, rep: Report, opts) -> None:
                 s["layers"] = summ["layers"]
                 s["instances"] = summ["instances"]
                 s["classes"] = dict(summ["classes"])
+                if summ.get("timeline_layers"):
+                    s["timeline"] = summ["timeline_layers"]
             except Exception as ex:
                 s["decode_error"] = f"{type(ex).__name__}: {ex}"
                 rep.warn(f"{s['name']}: object tree decode failed ({ex}); raw bytes kept")
@@ -658,6 +662,7 @@ def convert_cfb_fla(data: bytes, rep: Report, opts) -> None:
                 contents_info["library"] = al
                 contents_info["library_source"] = "a2t ANSI (Flash 5/MX) scan"
     ps = contents_info.get("publish_settings", {})
+    _attach_sounds(streams, rep, opts)
     # summary-information property sets
     props = {}
     from ..cfb import SUMMARY_NAMES, read_property_set
@@ -665,9 +670,12 @@ def convert_cfb_fla(data: bytes, rep: Report, opts) -> None:
         if s["name"].lstrip("\x05").endswith("SummaryInformation"):
             ps_ = read_property_set(s["raw"].data)
             props[s["name"].lstrip("\x05")] = ps_
+    scenes = [{"stream": s["name"], "number": s["number"], "layers": len(s.get("timeline") or []),
+               "frame_count": max([l["frame_count"] for l in s.get("timeline") or []] or [0])}
+              for s in sorted((x for x in streams if x["kind"] == "page"), key=lambda x: x["number"] or 0)]
     data_out = {"container": "cfb", "cfb": {"header": cf.header, "entries": [e.to_json() for e in cf.entries], "warnings": cf.warnings},
                 "document": {k: contents_info.get(k) for k in ("frame_rate", "background_color") if k in contents_info},
-                "contents_analysis": contents_info, "streams": streams, "scripts": all_scripts}
+                "contents_analysis": contents_info, "streams": streams, "scripts": all_scripts, "scenes": scenes}
     if props:
         data_out["property_sets"] = props
     w = ps.get("stage_width")
@@ -737,6 +745,37 @@ def convert_cfb_fla(data: bytes, rep: Report, opts) -> None:
         md.append((name, table(rows, opts)))
     md.append(("Compound file header", table([{"field": k, "value": v} for k, v in cf.header.items()], opts)))
     rep._md_skip_full = True
+
+
+def _attach_sounds(streams, rep, opts) -> None:
+    """CMediaSound records (Contents) + Media N streams -> sound info; WAV/MP3 child reports."""
+    from .fla_timeline import describe_sound, sound_records, wav_bytes
+    from .containers import convert_child
+    cs = next((s for s in streams if s["kind"] == "contents"), None)
+    if not cs:
+        return
+    recs = [r for r in sound_records(cs["raw"].data) if "error" not in r]
+    media = {f"Media {s['number']}": s for s in streams if s["kind"] == "media" and s["name"].split("/")[-1].startswith("Media ")}
+    for rec in recs:
+        s = media.get(rec.get("media_label"))
+        if not s or "sound" in s:
+            continue
+        b = s["raw"].data
+        info = describe_sound(rec, b)
+        s["sound"] = info
+        s["decoded"] = {"kind": f"sound ({info['encoding']})", **{k: v for k, v in info.items() if not isinstance(v, (dict, list))}}
+        try:
+            if info["encoding"] == "mp3":
+                child = convert_child(b, f"{s['name']}.mp3", opts)
+            elif info.get("sample_rate") and info.get("channels"):
+                child = convert_child(wav_bytes(b, info["sample_rate"], info["channels"], info["bits_per_sample"]), f"{s['name']}.wav", opts)
+            else:
+                continue
+            rep.children.append(child)
+            info["child_index"] = len(rep.children) - 1
+            info["child_format"] = child.format_id
+        except Exception as e:
+            rep.warn(f"{s['name']}: sound child failed ({e})")
 
 
 # ------------------------------------------------------------------ converter

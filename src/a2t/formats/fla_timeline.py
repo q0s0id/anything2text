@@ -1,0 +1,130 @@
+"""Timeline semantics for legacy binary FLA object trees (TODO #5).
+
+fla-decoder (vendored) yields raw CPicLayer / CPicFrame fields named after
+their in-memory offsets (frame_18c, frame_250, ...). This module maps them to
+meaning where the meaning is established, and marks everything else as raw:
+
+* CPicFrame (schema >= 23, timeline sub-object type 4/5, format 1 — Flash 8/CS3):
+  frame_18c = keyframe span (duration in frames; verified: per-layer spans sum to
+  the SWF twin's frame count), timeline.tl_label = frame ActionScript (verified:
+  script count equals the SWF twin's DoAction/DoInitAction count),
+  frame_250 = frame label / name, frame_298 = second string (comment/anchor slot),
+  frame_sound_id = CMediaSound reference (0 = none). Every serialized CPicFrame is a
+  keyframe (in-between frames are not stored), so start = sum of previous spans.
+* Other schemas (MX 22, CS4 29, some 24): the decoder's tail alignment is not
+  reliable (fields read UTF-16 text as integers). Those frames are flagged
+  `alignment: "suspect"` and only span/script are reported when plausible.
+* Tween type / easing (frame_188, frame_238/244/248, frame_25c...) are NOT
+  established: observed constants are listed raw with their field names.
+* Media sound: the `0a <fmt> 00 <u32 samples>` byte from CMediaSound records is the
+  SWF SoundInfo-style format byte (rate bits 2-3, 16-bit bit 1, stereo bit 0),
+  consistent with fla-decoder's rate table (0x0a 22050, 0x0e 44100, 0x0f 44100 stereo).
+"""
+from __future__ import annotations
+
+import struct
+
+SWF_RATES = (5512, 11025, 22050, 44100)
+LAYER_TYPES = {0: "normal", 1: "normal", 2: "guide", 3: "mask", 4: "masked", 5: "folder"}
+RAW_FRAME_KEYS = ("frame_188", "frame_190", "frame_238", "frame_23c", "frame_240", "frame_244", "frame_248",
+                  "frame_258", "frame_25c", "frame_254", "frame_1e4", "frame_294", "frame_24c", "frame_264",
+                  "frame_194", "frame_198", "frame_entries")
+
+
+def frame_aligned(fr: dict) -> bool:
+    tl = fr.get("timeline")
+    return (isinstance(tl, dict) and fr.get("frame_schema", 0) >= 23 and tl.get("type_id") in (4, 5)
+            and tl.get("format_type") in (0, 1, 2) and "_frame_tail_truncated" not in fr)
+
+
+def frame_semantics(fr: dict, start: int) -> dict:
+    ok = frame_aligned(fr)
+    out: dict = {"start_frame": start, "keyframe": True, "schema": fr.get("frame_schema"),
+                 "alignment": "ok" if ok else "suspect"}
+    span = fr.get("frame_18c")
+    if isinstance(span, int) and (ok or 0 < span < 100000):
+        out["duration"] = max(span, 1) if ok else span
+    tl = fr.get("timeline") if isinstance(fr.get("timeline"), dict) else {}
+    if ok:
+        if tl.get("tl_label"):
+            out["script"] = tl["tl_label"]
+        if fr.get("frame_250"):
+            out["label"] = fr["frame_250"]
+        if fr.get("frame_298"):
+            out["label_or_comment_2"] = fr["frame_298"]
+        if fr.get("frame_sound_id"):
+            out["sound_ref"] = fr["frame_sound_id"]
+        if tl.get("tl_char_ids"):
+            out["timeline_char_ids"] = tl["tl_char_ids"]
+    out["raw_fields"] = {k: fr[k] for k in RAW_FRAME_KEYS if k in fr}
+    return out
+
+
+def layer_semantics(node: dict, frames: list[dict], name) -> dict:
+    lt = node.get("layer_type")
+    out = {"name": name, "schema": node.get("layer_schema"),
+           "type": LAYER_TYPES.get(lt, lt) if lt is not None else None,
+           "locked": bool(node.get("layer_locked")) if "layer_locked" in node else None,
+           "hidden_or_outline": bool(node.get("layer_visible")) if "layer_visible" in node else None,
+           "outline_color": f"#{node['layer_field_8c'] & 0xFFFFFF:06X}" if isinstance(node.get("layer_field_8c"), int) else None,
+           "parent": "none" if "layer_parent" in node and node["layer_parent"] is None else
+                     (f"object tag 0x{node['_layer_parent_tag']:04X}" if "_layer_parent_tag" in node else None)}
+    start, rows = 0, []
+    for fr in frames:
+        s = frame_semantics(fr, start)
+        rows.append(s)
+        start += s.get("duration") or 1
+    out["keyframes"] = rows
+    out["frame_count"] = start if rows else 0
+    out["alignment"] = "ok" if rows and all(r["alignment"] == "ok" for r in rows) else ("suspect" if rows else "n/a")
+    return out
+
+
+def sound_format(fmt: int | None) -> dict:
+    if fmt is None:
+        return {}
+    return {"format_byte": fmt, "codec_bits": fmt >> 4, "sample_rate": SWF_RATES[(fmt >> 2) & 3],
+            "bits_per_sample": 16 if fmt & 2 else 8, "channels": 2 if fmt & 1 else 1}
+
+
+def wav_bytes(pcm: bytes, rate: int, channels: int, bits: int) -> bytes:
+    ba = channels * bits // 8
+    return (b"RIFF" + struct.pack("<I", 36 + len(pcm)) + b"WAVEfmt " +
+            struct.pack("<IHHIIHH", 16, 1, channels, rate, rate * ba, ba, bits) + b"data" + struct.pack("<I", len(pcm)) + pcm)
+
+
+def sound_records(contents: bytes) -> list[dict]:
+    from ..vendor.fla_decoder import audio
+    out = []
+    try:
+        for rec in audio.parse_sound_records(contents):
+            out.append({k: rec[k] for k in ("media_label", "filename", "path", "linkage", "sample_count", "rate_tag", "record_off")})
+    except Exception as e:  # heuristic scan; never fatal
+        out.append({"error": f"{type(e).__name__}: {e}"})
+    return out
+
+
+def describe_sound(rec: dict, stream: bytes) -> dict:
+    """Combine a CMediaSound record with its Media stream bytes."""
+    info = {"filename": rec.get("filename"), "import_path": rec.get("path"), "linkage": rec.get("linkage") or None,
+            "record_offset_in_contents": rec.get("record_off")}
+    fn = (rec.get("filename") or "").lower()
+    is_mp3 = fn.endswith(".mp3") or (len(stream) > 2 and (stream[:3] == b"ID3" or (stream[0] == 0xFF and stream[1] & 0xE0 == 0xE0)))
+    f = sound_format(rec.get("rate_tag"))
+    info.update(f)
+    n = rec.get("sample_count")
+    info["sample_count"] = n
+    if is_mp3:
+        info["encoding"] = "mp3"
+    else:
+        info["encoding"] = "pcm"
+        if n and f:
+            per = len(stream) / n
+            ch = round(per / 2) if f["bits_per_sample"] == 16 else round(per)
+            if ch in (1, 2) and ch != f["channels"]:
+                info["channels_from_size"] = ch
+                info["channels"] = ch
+            info["bytes_per_sample_frame"] = per
+    if n and f.get("sample_rate"):
+        info["duration_s"] = round(n / f["sample_rate"], 6)
+    return info
