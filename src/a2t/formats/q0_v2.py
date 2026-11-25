@@ -848,6 +848,110 @@ def read_audio_clips(c: Cursor, version: int) -> list:  # v2.rs 8022-8080
     return clips
 
 
+Q1S_VERSION_PROJECT_RUNTIME = 21
+Q1S_VERSION_FRAME_LABELS = 22
+Q1S_VERSION_CAMERA_TRACK = 23
+Q1S_VERSION_SCENES = 29
+Q1S_VERSION_LIBRARY_FOLDERS = 30
+Q1S_VERSION_PHYSICS = 40
+Q1S_VERSION_CAMERA_LENGTHS = 48
+
+
+def read_camera_track(c: Cursor) -> dict:  # v2.rs 6224 (frame_count comes from read_camera_lengths, v48+)
+    enabled = c.read_bool("camera enabled")
+    keys = []
+    for _ in range(c.read_u16()):
+        frame = c.read_u16()
+        cx, cy, zoom, rot = (_f(c) for _ in range(4))
+        tw = c.read_u8()
+        if tw == 0:
+            tween = "None"
+        elif tw == 1:
+            tween = {"Linear": {"to_frame": c.read_u16()}}
+        elif tw == 2:
+            to = c.read_u16()
+            tween = {"Eased": {"easing": read_easing(c), "to_frame": to}}
+        else:
+            raise V2Error("invalid camera tween kind")
+        keys.append({"frame": frame, "state": {"center_x": cx, "center_y": cy, "rotation": rot, "zoom": zoom},
+                     "tween": tween})
+    return {"enabled": enabled, "keys": keys}
+
+
+def read_runtime_prefix(c: Cursor, version: int, rt: dict, done: list) -> None:  # v2.rs 8082-8180
+    """Fills ``rt`` with the runtime sub-keys before physics; appends finished ones to ``done``."""
+    nodes, scripts, inames = [], [], []
+    if version >= Q1S_VERSION_PROJECT_RUNTIME:
+        for _ in range(c.read_u16()):
+            node_id = c.read_u16()
+            pf = c.read_u8()
+            if pf not in (0, 1):
+                raise V2Error("invalid project dependency parent flag")
+            parent = c.read_u16() if pf else None
+            alias = c.read_string_u16()
+            k = c.read_u8()
+            if k not in (0, 1):
+                raise V2Error("invalid project dependency kind")
+            s = c.read_u8()
+            if s == 0:
+                source = {"External": c.read_string_u16()}
+            elif s == 1:
+                source = {"Embedded": list(c.read_exact(c.read_u32()))}  # Vec<u8>, no b64 attr
+            else:
+                raise V2Error("invalid project dependency source kind")
+            nodes.append({"alias": alias, "kind": ("Movie", "Q0lang")[k], "node_id": node_id,
+                          "parent_node_id": parent, "source": source})
+        for _ in range(c.read_u16()):
+            q, l, f = c.read_u16(), c.read_u16(), c.read_u16()
+            scripts.append({"frame": f, "layer_id": l, "q0rg_id": q, "source": c.read_string_u16()})
+        seen = set()
+        for _ in range(c.read_u16()):
+            q, i = c.read_u16(), c.read_u32()
+            if (q, i) in seen:
+                raise V2Error("duplicate runtime instance name entry")
+            seen.add((q, i))
+            inames.append([{"instance_id": i, "q0rg_id": q}, c.read_string_u16()])
+    rt.update(project_graph={"nodes": nodes}, frame_scripts=scripts, instance_names=inames)
+    done += ["project_graph", "frame_scripts", "instance_names"]
+    labels = []
+    if version >= Q1S_VERSION_FRAME_LABELS:
+        seen = set()
+        for _ in range(c.read_u16()):
+            q, f = c.read_u16(), c.read_u16()
+            if (q, f) in seen:
+                raise V2Error("duplicate frame label entry")
+            seen.add((q, f))
+            labels.append([{"frame": f, "q0rg_id": q}, c.read_string_u16()])
+    rt["frame_labels"] = labels
+    done.append("frame_labels")
+    rt["camera"] = read_camera_track(c) if version >= Q1S_VERSION_CAMERA_TRACK else {"enabled": False, "keys": []}
+    if version < Q1S_VERSION_CAMERA_LENGTHS:  # else frame_count is set after physics/particles/...
+        done.append("camera")
+    if version >= Q1S_VERSION_SCENES:
+        n = c.read_u16()
+        if n == 0:
+            raise V2Error("at least one project scene is required")
+        rt["scenes"] = []
+        for _ in range(n):
+            sid, q = c.read_u16(), c.read_u16()
+            rt["scenes"].append({"name": c.read_string_u16(), "q0rg_id": q, "scene_id": sid})
+        done.append("scenes")  # older files: ProjectV2 post-processing fills scenes (not ported)
+    folders, items = [], []
+    if version >= Q1S_VERSION_LIBRARY_FOLDERS:
+        folders = [c.read_string_u16() for _ in range(c.read_u16())]
+        seen = set()
+        for _ in range(c.read_u16()):
+            k, i = c.read_u8(), c.read_u16()
+            if k not in (0, 1):
+                raise V2Error("invalid library item reference kind")
+            if (k, i) in seen:
+                raise V2Error("duplicate library item folder entry")
+            seen.add((k, i))
+            items.append([{("Q0rg", "Asset")[k]: i}, c.read_string_u16()])
+    rt.update(library_folders=folders, library_item_folders=items)
+    done += ["library_folders", "library_item_folders"]
+
+
 # ---------------------------------------------------------------- body
 
 def parse_body(body: bytes, version: int) -> dict:  # v2.rs 7768
@@ -873,7 +977,8 @@ def parse_body(body: bytes, version: int) -> dict:  # v2.rs 7768
     project: dict = {"meta": meta, "assets": []}
     complete = ["meta"]
     out = {"project": project, "complete_keys": complete, "asset_count": asset_count, "q0rg_count": q0rg_count,
-           "packed_paths": packed, "header_end": c.offset, "stopped_at": None}
+           "packed_paths": packed, "header_end": c.offset, "stopped_at": None,
+           "runtime_complete": []}
     names: dict = {}
     media: dict = {"by_id": {}, "tiles": []}  # MediaPayloads: shared q0v bytes + raster tiles
     try:
@@ -895,7 +1000,10 @@ def parse_body(body: bytes, version: int) -> dict:  # v2.rs 7768
         complete.append("asset_appearances")
         project["audio_clips"] = read_audio_clips(c, version) if version >= Q1S_VERSION_AUDIO_TIMELINE_CLIPS else []
         complete.append("audio_clips")
-        raise Unported("runtime (v2.rs 8082-)", c.offset)
+        rt: dict = {}
+        project["runtime"] = rt  # partial: see out["runtime_complete"]
+        read_runtime_prefix(c, version, rt, out["runtime_complete"])
+        raise Unported("runtime.physics (physics.rs read, v2.rs 8181-)", c.offset)
     except Unported as u:
         out["stopped_at"] = {"section": u.section, "body_offset": u.pos}
         out["rest"] = body[u.pos:]

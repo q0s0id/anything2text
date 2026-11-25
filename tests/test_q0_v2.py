@@ -54,7 +54,7 @@ def exact(path):
     return d["project"]
 
 
-UNORDERED = {"layer_metadata"}  # HashMap serialized as pairs (serde_support::pairs): order is arbitrary
+UNORDERED = {"layer_metadata", "instance_names", "frame_labels", "library_item_folders"}  # HashMap serialized as pairs (serde_support::pairs): order is arbitrary
 
 
 def canon(key, value):
@@ -71,6 +71,9 @@ def compare(path):
         if k == "assets":
             continue
         (same if canon(k, norm(np_[k])) == canon(k, norm(e[k])) else diff).append(k)
+    for k in n.get("runtime_complete", []):
+        rk = "runtime." + k
+        (same if canon(k, norm(np_["runtime"][k])) == canon(k, norm(e["runtime"][k])) else diff).append(rk)
     for i, a in enumerate(np_["assets"]):
         (same if norm(a) == norm(e["assets"][i]) else diff).append(f"assets[{i}]")
     if "assets" not in n["complete_keys"]:
@@ -103,7 +106,7 @@ def test_differential_summary(capsys):
         n, e, same, diff, skipped = compare(p)
         total += len(e["assets"])
         ok += sum(1 for s in same if s.startswith("assets["))
-        for k in e:
+        for k in list(e) + ["runtime." + r for r in e["runtime"]]:
             t = keys.setdefault(k, [0, 0])
             t[1] += 1
             t[0] += k in same or (k == "assets" and "assets" in n["complete_keys"] and not diff)
