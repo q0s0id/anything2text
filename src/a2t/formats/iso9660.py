@@ -571,8 +571,12 @@ class IsoConverter:
         listing = []
         converted = 0
         boot_cat = iso["el_torito"]["sector"] if iso["el_torito"] else None
+        from .psp import KEEP_BODIES, psp_disc_info
+        psp_bodies = {}
         for f in iso["files"]:
             body = b"".join(img.extent(lba, size, f["path"]) for lba, size in f["extents"])
+            if f["path"].upper() in KEEP_BODIES:
+                psp_bodies[f["path"].upper()] = body
             for lba, size in f["extents"]:
                 cov.mark(lba * bs, size, f"file {f['path']}")
             item = {"path": f["path"], "size": f["size"], "extent": f["extent"], "offset": f["extent"] * bs, "recorded": f["recorded"],
@@ -592,6 +596,8 @@ class IsoConverter:
                 item["truncated"] = True
             if boot_cat is not None and f["extent"] == boot_cat:
                 item["el_torito_boot_catalog"] = True
+            if f["path"].upper() == "/PSP_GAME/SYSDIR/BOOT.BIN" and body and body.count(0) == len(body):
+                item["zero_filled"] = True
             if "symlink" in rr or f["size"] == 0:
                 listing.append(item)
                 continue
@@ -651,6 +657,9 @@ class IsoConverter:
             data_out["system_area"] = Blob(sysarea, 0, "system area (sectors 0-15)")
             if sysarea[510:512] == b"\x55\xaa":
                 data_out["system_area_note"] = "MBR boot signature present (isohybrid / hybrid disk image)"
+        psp = psp_disc_info(pvd, listing, psp_bodies, iso["dirs"])
+        if psp:
+            data_out["psp"] = psp
         rep.data = data_out
         for a, b in cov.gaps():
             chunk = view[a:b]
@@ -665,6 +674,12 @@ class IsoConverter:
                        "formats": dict(sorted(collections.Counter(c.format_id for c in rep.children).items()))}
         if raw_mode:
             rep.summary["raw_sector_mode"] = raw_mode
+        if psp:
+            rep.summary["psp"] = psp["summary"]
+            for c in psp["checks"]:
+                rep.warn(f"PSP: {c}")
+            rep.markdown_sections.insert(0, ("PSP disc", "\n".join(f"- **{k}**: {v}" for k, v in psp["summary"].items()) + "\n\n"
+                                             + table(psp["layout"], opts)))
         if boot:
             rep.summary["boot"] = [{k: e.get(k) for k in ("bootable", "media", "sector_count", "load_rba", "file") if e.get(k) is not None} for e in boot["entries"]]
         rows = [{k: x.get(k) for k in ("path", "size", "offset", "mode", "symlink", "joliet_path", "detected") if k in x} for x in listing]
