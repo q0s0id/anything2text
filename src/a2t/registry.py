@@ -31,6 +31,7 @@ FORMAT_MODULES = [
     "a2t.formats.q7s",
     "a2t.formats.containers",
     "a2t.formats.audio",
+    "a2t.formats.video",
     "a2t.formats.structured",
     "a2t.formats.generic",
 ]
