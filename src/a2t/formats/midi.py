@@ -29,10 +29,11 @@ def _text(b: bytes) -> dict:
     except UnicodeDecodeError:
         for enc in ("shift_jis", "cp1251", "cp1252"):
             try:
-                return {"text": b.decode(enc), "encoding": enc, "raw_hex": b.hex()}
+                # SMF text has no declared charset: keep the guess, the raw bytes and the latin-1 reading (what mido uses)
+                return {"text": b.decode(enc), "encoding": enc, "raw_hex": b.hex(), "text_latin1": b.decode("latin-1")}
             except UnicodeDecodeError:
                 continue
-        return {"text": b.decode("latin-1"), "encoding": "latin-1", "raw_hex": b.hex()}
+        return {"text": b.decode("latin-1"), "encoding": "latin-1", "raw_hex": b.hex(), "text_latin1": b.decode("latin-1")}
 
 
 def decode_meta(mtype: int, d: bytes) -> dict:
@@ -181,7 +182,7 @@ class TempoMap:
             self.ticks_per_second = fps * (division & 0xFF)
         self.tpq = division if not self.smpte else None
         changes = {}
-        for tick, us in sorted(tempo_events):
+        for tick, us in sorted(tempo_events, key=lambda x: x[0]):  # stable: file order decides at equal ticks
             changes[tick] = us  # last at the same tick wins
         self.ticks = [0]
         self.us = [500000]

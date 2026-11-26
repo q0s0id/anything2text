@@ -97,15 +97,16 @@ def run_one(data: bytes, name: str, limit_s: float):
         signal.signal(signal.SIGALRM, old)
 
 
-def samples(exts=None):
+def samples(exts=None, roots=None):
     out = []
-    for root, _, files in os.walk(SAMPLES):
+    for base in roots or [SAMPLES]:
+      for root, _, files in os.walk(base):
         for fn in sorted(files):
             p = os.path.join(root, fn)
             if exts and os.path.splitext(fn)[1].lower() not in exts:
                 continue
             out.append(p)
-    return sorted(out)
+    return sorted(set(out))
 
 
 def main():
@@ -114,6 +115,8 @@ def main():
     ap.add_argument("--limit-s", type=float, default=10.0)
     ap.add_argument("--ext", default="")
     ap.add_argument("--max-size", type=int, default=3_000_000)
+    ap.add_argument("--dir", action="append", help="extra sample directory (repeatable); replaces tests/samples when given")
+    ap.add_argument("--every", type=int, default=1, help="only every Nth file (for big corpora)")
     ap.add_argument("--json")
     ap.add_argument("-v", action="store_true")
     a = ap.parse_args()
@@ -122,7 +125,7 @@ def main():
     classes = collections.defaultdict(collections.Counter)  # ext -> signature -> count
     examples = {}
     t0 = time.time()
-    for p in samples(exts):
+    for p in samples(exts, a.dir)[:: a.every]:
         data = open(p, "rb").read()
         if len(data) > a.max_size:
             continue
