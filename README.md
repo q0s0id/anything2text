@@ -47,6 +47,11 @@ binds to localhost by default, limits uploads (`--max-bytes`, default 64 MiB) an
 | pbp | .pbp (EBOOT.PBP) | PBP header + 8 sections as children (PARAM.SFO, ICON0/PIC0/PIC1 PNG, ICON1.PMF, SND0.AT3, DATA.PSP ~PSP or plain ELF with sceModuleInfo, DATA.PSAR) |
 | psp-prx | .prx, EBOOT.BIN (`~PSP`) | 0x150-byte ~PSP header of encrypted PSP modules (name, attributes, sizes, segments, devkit, decrypt mode, tag, keys/hashes); payload kept raw (not decrypted) |
 | psar | DATA.PSAR | PS1 classics: PSISOIMG / PSTITLEIMG (disc ids, block index, unencrypted blocks inflated, raw disc image converted, STARTDAT PNG); NPUMDIMG recognised |
+| eml / mht / mbox | .eml .mht .mhtml .mbox .mbx .emlx | e-mail: decoded headers (RFC 2047/2231), MIME tree with coverage, plain/HTML bodies as Markdown, attachments + nested messages as children; MHT web archives; mbox mailboxes; Apple .emlx |
+| msg | .msg .oft | Outlook items: MAPI properties (named too), sender/recipients, plain/HTML/compressed-RTF bodies, transport headers, attachments, embedded messages, OLE packages |
+| rtf | .rtf | RTF: text with formatting/headings/lists/tables, codepages, document info, fonts/colors/styles, footnotes, links, pictures and OLE objects as children, Outlook HTML-in-RTF |
+| epub | .epub | EPUB 2/3: metadata, manifest/spine, table of contents (nav/NCX), chapters as Markdown in reading order, font de-obfuscation, every part kept |
+| html | .html .htm .xhtml | HTML pages as Markdown + title/meta/links/images/tables/scripts/forms, charset detection, data: URIs as children |
 | generic | anything | magic sniffing, entropy, text decoding, strings, full content blob |
 
 ## Layout
