@@ -156,7 +156,7 @@ def test_detection_does_not_steal():
     for root, _, files in os.walk(SAMPLES):
         for f in files:
             p = os.path.join(root, f)
-            if os.path.dirname(p) in (D, os.path.join(SAMPLES, "sqlite")):
+            if os.path.dirname(p) in (D, os.path.join(SAMPLES, "sqlite"), os.path.join(SAMPLES, "pspbin", "game")):  # real ELF there
                 continue
             with open(p, "rb") as fh:
                 assert pick(fh.read(), p).id not in ("elf", "pe", "sqlite"), p

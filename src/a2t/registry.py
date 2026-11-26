@@ -34,6 +34,7 @@ FORMAT_MODULES = [
     "a2t.formats.macho",
     "a2t.formats.ios",
     "a2t.formats.psp",
+    "a2t.formats.psp_bin",
     "a2t.formats.iso9660",
     "a2t.formats.udf",
     "a2t.formats.psd",

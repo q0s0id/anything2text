@@ -20,6 +20,7 @@ A Q0QIR bundle appended to an exe is still detected by the QIR converter's trail
 from __future__ import annotations
 
 import hashlib
+import os
 import struct
 
 from ..core import Blob, Coverage, Report
@@ -775,6 +776,13 @@ class ElfConverter:
     def convert(self, data, path, opts) -> Report:
         rep = Report(self.id, self.name)
         convert_elf(data, path, opts, rep)
+        if data[4:6] == b"\x01\x01" and data[18:20] == b"\x08\x00":  # ELF32 LE MIPS: maybe a PSP EBOOT.BIN / PRX
+            from .psp import psp_elf_module_info
+            mi = psp_elf_module_info(data)
+            if mi and (mi.get("module_info") or os.path.basename(path).upper() in ("EBOOT.BIN", "BOOT.BIN")):
+                if isinstance(rep.data, dict):
+                    rep.data["psp"] = mi
+                rep.summary["psp_module"] = (mi.get("module_info") or {}).get("name") or mi["kind"]
         return rep
 
 
