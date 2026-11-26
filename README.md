@@ -62,6 +62,12 @@ binds to localhost by default, limits uploads (`--max-bytes`, default 64 MiB) an
 | ppt | .ppt .pps .pot | PowerPoint 97–2003: record tree, persist directory / incremental saves, slides in order with texts/titles/placeholders, notes, hidden slides, masters, headers/footers, hyperlinks, pictures + OLE objects as children; PowerPoint 95 via Text_Content; RC4 CryptoAPI encrypted decks decrypted incl. Pictures (`--password`) |
 | epub | .epub | EPUB 2/3: metadata, manifest/spine, table of contents (nav/NCX), chapters as Markdown in reading order, font de-obfuscation, every part kept |
 | html | .html .htm .xhtml | HTML pages as Markdown + title/meta/links/images/tables/scripts/forms, charset detection, data: URIs as children |
+| gltf / obj / mtl | .gltf .glb .vrm .obj .mtl | glTF 2.0 scenes (node tree, meshes, materials, skins, animations with keyframe values, cameras, lights, embedded images as children); OBJ groups/counts/faces/bounds; MTL materials |
+| fbx | .fbx | Autodesk FBX binary (7.x incl. 7.5+ 64-bit records, zlib arrays; 6.x shares the 32-bit record path, untested) and ASCII: full typed node tree (big arrays summarised + kept as stored bytes), creator/version, axes/units/frame rate, models with transforms, geometry counts/bounds/layers, materials, textures, embedded media as children, skins/clusters, poses, animation curves (key times in seconds), connections resolved into the scene hierarchy |
+| stl | .stl | ASCII and binary STL (binary with a "solid" header detected): solids, triangles, bounds, area, volume, closed/boundary edges, normal sanity, degenerate triangles, attribute colours |
+| ply | .ply | PLY ascii / binary little / big endian: header (comments, obj_info, list properties), every element decoded, bounds, colours/normals/uv, face sizes |
+| collada | .dae | COLLADA: asset/unit/up axis, geometries, materials/effects, images, cameras, lights, controllers, animations, visual scene node tree |
+| 3ds | .3ds | 3D Studio: chunk tree, meshes (vertices/faces/uvs/face materials), materials + maps, lights, cameras, keyframer tracks |
 | generic | anything | magic sniffing, entropy, text decoding, strings, full content blob |
 
 ## Layout
