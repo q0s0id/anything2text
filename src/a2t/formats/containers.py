@@ -566,6 +566,9 @@ class PngConverter:
                     image.update(stats_and_preview(ihdr["width"], ihdr["height"], png_pixels(ihdr, raw, palette, trns)))
                 elif ihdr["interlace"] != "none":
                     image["note"] = "Adam7 interlaced: pixel preview not implemented"
+                else:
+                    image["note"] = "pixel preview skipped: image larger than the pixel-decode budget (IDAT kept raw)"
+                    budget.note(rep, "decoded image pixels", budget.MAX_DECODE_PIXELS, pixels=ihdr["width"] * ihdr["height"])
             except Exception as ex:
                 image["error"] = f"pixel decode failed: {ex}"
                 rep.warn(image["error"])
@@ -722,6 +725,9 @@ class GifConverter:
                             fr["decoded_pixels"] = len(idx)
                         except Exception as ex:
                             fr["decode_error"] = str(ex)
+                    elif first_rgba is None:
+                        fr["note"] = "pixel preview skipped: frame larger than the GIF pixel-decode budget (LZW data kept)"
+                        budget.note(rep, "decoded GIF frame pixels", 4_000_000, pixels=fw * fh)
                     frames.append(fr)
                     blocks.append({"offset": p, "type": "image", "frame": len(frames) - 1})
                     gce = None
