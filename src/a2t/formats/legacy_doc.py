@@ -14,7 +14,8 @@
   children; fonts (SttbfFfn), bookmarks, Summary/DocumentSummary properties;
 * every stream kept raw (decoded ones too); budgets on pieces, FKPs, paragraphs, text and Markdown.
 Not decoded (kept raw): DOP, section properties beyond breaks, table geometry (TAP), list number text patterns,
-OLE objects' native data, macros, encrypted documents (reported, no text).
+OLE objects' native data, macros, Word XOR-obfuscated files and encrypted documents whose password is unknown (reported,
+no text); RC4 / RC4 CryptoAPI documents are decrypted (a2t.msocrypt) with supplied or default passwords.
 """
 from __future__ import annotations
 
@@ -662,17 +663,52 @@ class Doc:
         cps = list(struct.unpack_from(f"<{n + 1}I", b, 0))
         return cps, b[4 * (n + 1):]
 
+    def try_decrypt(self, tbl: bytes) -> None:
+        """RC4 / RC4 CryptoAPI ([MS-DOC] 2.2.6.2): the EncryptionHeader opens the table stream (lKey bytes); the
+        WordDocument stream after the 68-byte FibBase, the whole table stream and the Data stream are encrypted with
+        512-byte RC4 blocks counted from stream offset 0."""
+        from .. import msocrypt
+        try:
+            ci = msocrypt.parse_encryption_info(tbl, 0)
+        except msocrypt.CryptoError as ex:
+            self.decryption = {"status": "unsupported", "error": str(ex)}
+            return
+        info = ci.describe()
+        if not ci.unlock(msocrypt.password_list(self.opts)):
+            self.decryption = {**info, "status": "password required (supply with --password)"}
+            return
+        w = ci.decrypt_stream(self.w, 512)
+        self.w = self.w[:68] + w[68:]
+        lkey = self.fib.get("lKey") or 0
+        self.fib = self.read_fib()  # FibRgW/FibRgLw/FibRgFcLcb were ciphertext
+        t = ci.decrypt_stream(tbl, 512)
+        self.dec["table"] = tbl[:lkey] + t[lkey:]
+        d = self.st.get("Data")
+        if d:
+            self.dec["data"] = ci.decrypt_stream(d, 512)
+        pw = ci.password
+        self.decryption = {**info, "status": "decrypted", "password": "(empty)" if pw == "" else "VelvetSweatshop" if pw == "VelvetSweatshop" else "(supplied)"}
+        if self.st.get("encryption") is not None:
+            self.decryption["encrypted_summary_stream"] = "kept raw (CryptoAPI encrypted property sets not decoded)"
+        self.rep.warn(f"document was encrypted ({info['method']}); decrypted with {self.decryption['password']} password")
+
     # -- main
     def run(self) -> dict:
         rep, fib = self.rep, self.fib
+        self.dec: dict = {}
+        self.decryption = None
         if fib["encrypted"]:
             kind = "XOR obfuscation" if fib["obfuscated"] else "RC4 / CryptoAPI"
             tbl = self.st.get(fib["table_stream"], "table stream (encrypted)")
             if tbl and not fib["obfuscated"] and len(tbl) >= 4:
                 vmaj, vmin = u16(tbl, 0), u16(tbl, 2)
                 kind = {1: "RC4", 2: "RC4 CryptoAPI", 3: "RC4 CryptoAPI", 4: "RC4 CryptoAPI"}.get(vmaj, f"v{vmaj}.{vmin}") + f" (EncryptionHeader {vmaj}.{vmin})"
-            rep.warn(f"document is encrypted ({kind}); text not decoded, streams kept raw")
-            return {"fib": fib, "encrypted": True, "encryption": kind}
+                self.try_decrypt(tbl)
+            if not self.dec:
+                rep.warn(f"document is encrypted ({kind}); text not decoded, streams kept raw"
+                         + (f" ({self.decryption['status']})" if self.decryption else ""))
+                return {"fib": fib, "encrypted": True, "encryption": self.decryption or kind}
+            fib = self.fib
         self.codepage = codepage_of(self.props)
         self.ansi_codec = "cp1252"
         if self.word6:
@@ -681,7 +717,7 @@ class Doc:
             rep.warn(f"{fib['version']} (pre-Word 97) file: text decoded best effort from fcMin..fcMac / its piece table "
                      f"({self.ansi_codec}); no paragraph/character properties")
         else:
-            t = self.st.get(fib["table_stream"], "table stream (CLX, STSH, PLCs)")
+            t = self.dec.get("table") or self.st.get(fib["table_stream"], "table stream (CLX, STSH, PLCs)")
             if t is None:
                 raise DocError(f"FIB names {fib['table_stream']} but the stream is missing")
             self.table = t
@@ -708,7 +744,7 @@ class Doc:
             self.lsts, self.lfos = self.read_lists()
             self.papx = self.read_bte("PlcfBtePapx", "PAPX")
             self.chpx = self.read_bte("PlcfBteChpx", "CHPX")
-            st_ = self.st.get("Data", "Data stream (pictures, form data)")
+            st_ = self.dec.get("data") or self.st.get("Data", "Data stream (pictures, form data)")
             self.data_stream = st_ or b""
         self.papx_starts = [r[0] for r in self.papx]
         self.chpx_starts = [r[0] for r in self.chpx]
@@ -722,7 +758,7 @@ class Doc:
         blocks = self.story_blocks("main")
         if self.lsts:
             self.number_lists(blocks)
-        model = {"fib": fib, "pieces": [{k: v for k, v in p.items()} for p in self.pieces[:2000]],
+        model = {"fib": fib, "encryption": self.decryption, "pieces": [{k: v for k, v in p.items()} for p in self.pieces[:2000]],
                  "piece_count": len(self.pieces), "stories": {k: {"cp": list(v), "chars": v[1] - v[0]} for k, v in bounds.items() if v[1] > v[0]},
                  "blocks": blocks}
         if len(self.pieces) > 2000:
@@ -1250,7 +1286,8 @@ class DocConverter:
         rep.summary = {k: v for k, v in {
             "kind": "doc", "version": fib.get("version"), "title": fp.get("title"), "author": fp.get("author"),
             "last_author": fp.get("last_author"), "created": fp.get("created"), "last_saved": fp.get("last_saved"),
-            "application": fp.get("application"), "encrypted": fib.get("encrypted") or None,
+            "application": fp.get("application"), "encrypted": (fib.get("encrypted") and not (model.get("encryption") or {}).get("status") == "decrypted") or None,
+            "decrypted": (model.get("encryption") or {}).get("method") if (model.get("encryption") or {}).get("status") == "decrypted" else None,
             "paragraphs": len(paras) if model.get("blocks") is not None else None,
             "headings": sum(1 for p in paras if p.get("heading")) or None,
             "tables": sum(1 for b in blocks if b.get("type") == "table") or None,

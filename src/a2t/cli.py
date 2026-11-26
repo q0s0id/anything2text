@@ -24,6 +24,7 @@ def _opts(a) -> Options:
         md_max_rows=a.md_max_rows,
         use_bridge=not a.no_bridge,
         extract_dir=a.extract,
+        passwords=tuple(a.password or ()),
     )
 
 
@@ -163,6 +164,8 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--md-max-rows", type=int, default=2000)
     c.add_argument("--no-bridge", action="store_true", help="do not call native helpers like q0dump")
     c.add_argument("--extract", metavar="DIR", help="also write embedded files/blobs into DIR")
+    c.add_argument("--password", action="append", metavar="PW",
+                   help="password for encrypted legacy Office files (repeatable; 'VelvetSweatshop' and '' are always tried)")
     c.set_defaults(func=cmd_convert)
 
     f = sub.add_parser("formats", help="list converters")

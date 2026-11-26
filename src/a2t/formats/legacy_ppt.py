@@ -12,7 +12,8 @@
 * hyperlinks (ExHyperlink), embedded OLE objects (ExOleObjStg, zlib-compressed or not) and pictures ("Pictures"
   stream BLIPs) as children; Summary/DocumentSummary properties; every stream kept raw.
 Not decoded (kept raw): text styles/bullets/indent levels (StyleTextPropAtom), animations, sounds/movies, VBA,
-tables as structure (cells come out as separate shape texts), encrypted presentations (reported).
+tables as structure (cells come out as separate shape texts), encrypted presentations whose password is unknown (reported;
+RC4 CryptoAPI files are decrypted with supplied passwords or the "/01Hannes Ruescher/01" default, Pictures too).
 """
 from __future__ import annotations
 
@@ -85,6 +86,88 @@ class Ppt:
             raise PptError("no 'PowerPoint Document' stream")
         self.b = b
         self.nrec = 0
+        self.decryption = None
+        self.cipher = None
+
+    # -- encryption ([MS-PPT] 2.3.7 / [MS-OFFCRYPTO] 2.3.5)
+    def try_decrypt(self, pmap, esid) -> bool:
+        """CryptSession10Container (persist object `esid`) holds an RC4 CryptoAPI EncryptionInfo; every other persist
+        object is one RC4 run keyed with its persist id (UserEditAtom / PersistDirectoryAtom stay plain). The default
+        password "/01Hannes Ruescher/01" (PowerPoint write protection) is tried with the supplied ones."""
+        from .. import msocrypt
+        so = pmap.get(esid) if esid else None
+        h = hdr(self.b, so) if so is not None else None
+        if h is None or h[2] != 0x2F14:
+            so = next((o for o in pmap.values() if (hdr(self.b, o) or (0, 0, 0))[2] == 0x2F14), None)
+            h = hdr(self.b, so) if so is not None else None
+        if h is None:
+            self.decryption = {"status": "CryptSession10Container not found"}
+            return False
+        try:
+            ci = msocrypt.parse_encryption_info(self.b[so + 8:so + 8 + h[3]], 0)
+        except msocrypt.CryptoError as ex:
+            self.decryption = {"status": "unsupported", "error": str(ex)}
+            return False
+        info = ci.describe()
+        if not ci.unlock(msocrypt.password_list(self.opts) + ["/01Hannes Ruescher/01"]):
+            self.decryption = {**info, "status": "password required (supply with --password)"}
+            return False
+        b = bytearray(self.b)
+        for pid, off in pmap.items():
+            if off == so or off + 8 > len(b):
+                continue
+            ln = struct.unpack_from("<I", ci.decrypt_block(bytes(b[off:off + 8]), pid), 4)[0]
+            end = min(len(b), off + 8 + ln)
+            b[off:end] = ci.decrypt_block(bytes(b[off:end]), pid)
+        self.b = bytes(b)
+        self.cipher = ci
+        pw = ci.password
+        self.decryption = {**info, "status": "decrypted",
+                           "password": "(empty)" if pw == "" else "/01Hannes Ruescher/01 (PowerPoint default: write-protected only)"
+                           if pw == "/01Hannes Ruescher/01" else "VelvetSweatshop" if pw == "VelvetSweatshop" else "(supplied)",
+                           "persist_objects_decrypted": len(pmap) - 1}
+        self.rep.warn(f"presentation was encrypted ({info['method']}); decrypted with {self.decryption['password']} password")
+        return True
+
+    def decrypt_pictures(self, pics: bytes) -> bytes:
+        """Pictures stream of an encrypted file: each BLIP field is its own RC4 run with block key 0."""
+        ci = self.cipher
+        b = bytearray(pics)
+
+        def run(o, n):
+            if n > 0 and o + n <= len(b):
+                b[o:o + n] = ci.decrypt_block(bytes(b[o:o + n]), 0)
+
+        o = 0
+        while o + 8 <= len(b):
+            run(o, 8)
+            vi, rtype, rlen = struct.unpack_from("<HHI", b, o)
+            inst = vi >> 4
+            o += 8
+            end = min(len(b), o + rlen)
+            if rtype == 0xF007:
+                for part in (1, 1, 16, 2, 4, 4, 4, 1, 1, 1, 1):
+                    run(o, part)
+                    o += part
+                cb = b[o - 3] if o - 3 < len(b) else 0
+                run(o, cb)
+                o += cb
+                if o >= end:
+                    o = end
+                    continue
+                run(o, 8)
+                vi, rtype = struct.unpack_from("<HH", b, o)
+                inst = vi >> 4
+                o += 8
+            for _ in range(2 if inst in (0x217, 0x3D5, 0x46B, 0x543, 0x6E1, 0x6E3, 0x6E5, 0x7A9) else 1):
+                run(o, 16)
+                o += 16
+            k = 34 if rtype in (0xF01A, 0xF01B, 0xF01C) else 1
+            run(o, k)
+            o += k
+            run(o, end - o)
+            o = end
+        return bytes(b)
 
     # -- records
     def children(self, o, end, depth=0):
@@ -299,17 +382,19 @@ class Ppt:
         rep = self.rep
         cu = self.current_user()
         model = {"current_user": cu}
-        if cu and cu["encrypted"]:
-            rep.warn("presentation is encrypted (CryptSession10Container); slide text not decoded, streams kept raw")
-            model["encrypted"] = True
-            return model
         edits, pmap = self.persist(cu)
         model["edits"] = edits
         model["persist_objects"] = len(pmap)
-        if edits and edits[0].get("encrypt_session_persist_id"):
-            rep.warn("presentation is encrypted (UserEditAtom names an encryption session); slide text not decoded")
-            model["encrypted"] = True
-            return model
+        esid = edits[0].get("encrypt_session_persist_id") if edits else None
+        if (cu and cu["encrypted"]) or esid:
+            if not self.try_decrypt(pmap, esid):
+                st = (self.decryption or {}).get("status")
+                rep.warn("presentation is encrypted (CryptSession10Container); slide text not decoded, streams kept raw"
+                         + (f" ({st})" if st else ""))
+                model["encrypted"] = True
+                model["encryption"] = self.decryption
+                return model
+            model["encryption"] = self.decryption
         doc_off = pmap.get(edits[0]["document_persist_id"]) if edits else None
         if doc_off is None or not hdr(self.b, doc_off) or hdr(self.b, doc_off)[2] != 1000:
             docs = [r for r in self.children(0, len(self.b)) if r[0] == 1000]
@@ -596,6 +681,8 @@ class PptConverter:
                     objs.append(rec)
                 model["ole_storages"] = objs
         pics_stream = work.get("Pictures", "Pictures stream (BLIP records -> children)")
+        if pics_stream and ppt is not None and ppt.cipher is not None:
+            pics_stream = ppt.decrypt_pictures(pics_stream)
         pics = []
         if pics_stream:
             blips, o = [], 0
@@ -617,7 +704,9 @@ class PptConverter:
         rep.summary = {k: v for k, v in {
             "kind": "ppt", "title": fp.get("title"), "author": fp.get("author"), "last_author": fp.get("last_author"),
             "created": fp.get("created"), "last_saved": fp.get("last_saved"), "application": fp.get("application"),
-            "encrypted": model.get("encrypted"), "slides": len(slides) if "slides" in model else None,
+            "encrypted": model.get("encrypted"),
+            "decrypted": (model.get("encryption") or {}).get("method") if (model.get("encryption") or {}).get("status") == "decrypted" else None,
+            "slides": len(slides) if "slides" in model else None,
             "hidden_slides": sum(1 for s in slides if s.get("hidden")) or None,
             "with_notes": sum(1 for s in slides if s.get("notes")) or None,
             "edits": len(model.get("edits", [])) or None, "pictures": len(pics) or None,

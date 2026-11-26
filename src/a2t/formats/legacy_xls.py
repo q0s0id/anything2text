@@ -2,7 +2,7 @@
 reader ([MS-XLS]); stdlib only.
 
 * record stream with CONTINUE handling (SST strings split across records incl. the per-continuation high-byte flag);
-* globals: BOF/version, CODEPAGE, DATEMODE (1900/1904), FILEPASS (encryption reported, no cells), WRITEACCESS,
+* globals: BOF/version, CODEPAGE, DATEMODE (1900/1904), FILEPASS (RC4 / RC4 CryptoAPI / XOR decrypted with supplied or default passwords via a2t.msocrypt), WRITEACCESS,
   BOUNDSHEET (sheet order, hidden/very hidden, worksheet/chart/macro/VB module), SST, FORMAT + XF (number formats ->
   dates/times/percent via the shared office helpers), FONT, NAME (defined names incl. built-ins with decompiled
   formulas), SUPBOOK/EXTERNSHEET/EXTERNNAME (3-D refs, add-in functions);
@@ -13,7 +13,7 @@ reader ([MS-XLS]); stdlib only.
   text, HEADER/FOOTER, WINDOW2 flags, sheet protection, embedded chart substreams skipped as a unit;
 * embedded OLE objects (MBD* storages) converted as children; every stream kept raw.
 Not decoded (kept raw): conditional formats, data validation, pivot caches, drawings beyond comment text,
-BIFF5 formulas (raw rgce), rich-text runs/phonetic data (strings only), encrypted workbooks.
+BIFF5 formulas (raw rgce), rich-text runs/phonetic data (strings only), encrypted workbooks whose password is unknown (reported).
 """
 from __future__ import annotations
 
@@ -248,6 +248,8 @@ class Workbook:
         self.wb = wb
         self.codec = "cp1252"
         self.recs = self.records()
+        self.decryption = None
+        self._decrypt()
         self.by_off = {r[0]: i for i, r in enumerate(self.recs)}
         self.ncells = 0
         self.cut = False
@@ -273,6 +275,53 @@ class Workbook:
         if p + 4 <= n and p < n and b[p:].strip(b"\0") and len(out) < MAX_RECORDS:
             self.rep.warn(f"Workbook stream: record parsing stopped at {p} of {n}")
         return out
+
+    def _decrypt(self):
+        """FILEPASS: try the supplied + default passwords; on success rebuild the stream with decrypted record data."""
+        from .. import msocrypt
+        fp = next(((i, r) for i, r in enumerate(self.recs[:64]) if r[1] == 0x002F), None)
+        if fp is None:
+            return
+        i, (off, _t, d, _c) = fp
+        try:
+            if self.biff < 8 and len(d) >= 4:
+                ci = msocrypt.XorCipher(u16(d, 0), u16(d, 2))
+            elif len(d) >= 6 and u16(d, 0) == 0:
+                ci = msocrypt.XorCipher(u16(d, 2), u16(d, 4))
+            elif len(d) >= 2 and u16(d, 0) == 1:
+                ci = msocrypt.parse_encryption_info(d, 2)
+            else:
+                raise msocrypt.CryptoError("unknown FILEPASS encryption type")
+        except (msocrypt.CryptoError, struct.error) as ex:
+            self.decryption = {"status": "unsupported", "error": str(ex)}
+            return
+        info = ci.describe()
+        if not ci.unlock(msocrypt.password_list(self.opts)):
+            self.decryption = {**info, "status": "password required (supply with --password)"}
+            return
+        b = bytearray(self.wb)
+        n = len(b)
+        ks = ci.keystream(n, 1024) if isinstance(ci, msocrypt.Rc4Cipher) else None
+        p = off + 4 + len(d)
+        while p + 4 <= n:
+            t, ln = struct.unpack_from("<HH", b, p)
+            ds, de = p + 4, min(p + 4 + ln, n)
+            if t not in (0x0809, 0x002F, 0x00E1, 0x0194, 0x0195, 0x0196, 0x0138):
+                s0 = ds + 4 if t == 0x0085 else ds
+                if s0 < de:
+                    if ks is not None:
+                        b[s0:de] = msocrypt._xor(bytes(b[s0:de]), ks[s0:de])
+                    else:
+                        dec = ci.decrypt_record(bytes(b[ds:de]), ds)
+                        b[s0:de] = dec[s0 - ds:]
+            p += 4 + ln
+        self.wb = bytes(b)
+        self.recs = self.records()
+        pw = ci.password
+        self.decryption = {**info, "status": "decrypted",
+                           "password": "VelvetSweatshop (Excel default: write-protected only)" if pw == "VelvetSweatshop" else
+                           "(empty)" if pw == "" else "(supplied)"}
+        self.rep.warn(f"workbook was encrypted ({info['method']}); decrypted with {self.decryption['password']} password")
 
     # -- globals
     def globals_(self):
@@ -311,7 +360,11 @@ class Workbook:
                     kind = "XOR obfuscation" if len(d) >= 2 and u16(d, 0) == 0 else "RC4"
                     if len(d) >= 6 and u16(d, 0) == 1:
                         kind = {1: "RC4", 2: "RC4 CryptoAPI", 3: "RC4 CryptoAPI", 4: "RC4 CryptoAPI"}.get(u16(d, 2), "RC4")
-                    g["encrypted"] = kind
+                    if self.biff < 8:
+                        kind = "XOR obfuscation"
+                    if not (self.decryption and self.decryption.get("status") == "decrypted"):
+                        g["encrypted"] = kind
+                        break  # everything after FILEPASS is ciphertext
                 elif t == 0x005C and d:
                     try:
                         g["write_access"] = (xl_string(d, 0, 2, self.biff, self.codec) if self.biff == 8 else
@@ -979,7 +1032,8 @@ class Workbook:
     def run(self):
         g = self.g = self.globals_()
         if g.get("encrypted"):
-            self.rep.warn(f"workbook is encrypted ({g['encrypted']}); cells not decoded, streams kept raw")
+            st = (self.decryption or {}).get("status")
+            self.rep.warn(f"workbook is encrypted ({g['encrypted']}); cells not decoded, streams kept raw" + (f" ({st})" if st else ""))
             return {**self.public_globals(), "encrypted": g["encrypted"]}
         for nm in g["names"]:
             txt, err = self.formula_text(nm["_rgce"], nm["_rgcb"], 0, 0)
@@ -1007,7 +1061,7 @@ class Workbook:
             if d.get("scope_sheet") and d["scope_sheet"] - 1 < len(g["sheets"]):
                 d["local_sheet"] = g["sheets"][d["scope_sheet"] - 1]["name"]
             names.append(d)
-        return {"biff": self.biff, "bof": g.get("bof"), "codepage": g.get("codepage"), "date1904": g["date1904"],
+        return {"biff": self.biff, "encryption": self.decryption, "bof": g.get("bof"), "codepage": g.get("codepage"), "date1904": g["date1904"],
                 "write_access": g.get("write_access"), "codename": g.get("codename"), "has_vba_project": g.get("has_vba_project", False),
                 "structure_protected": g.get("structure_protected", False), "shared_strings": len(g["sst"]),
                 "number_formats": {str(k): v for k, v in sorted(g["formats"].items())}, "xf_count": len(g["xfs"]), "fonts": g["fonts"],
@@ -1177,6 +1231,7 @@ class XlsConverter:
             "kind": "xls", "biff": model.get("biff"), "title": fp.get("title"), "author": fp.get("author"),
             "last_author": fp.get("last_author"), "created": fp.get("created"), "last_saved": fp.get("last_saved"),
             "application": fp.get("application"), "encrypted": model.get("encrypted"),
+            "decrypted": ((model.get("encryption") or {}).get("method") if (model.get("encryption") or {}).get("status") == "decrypted" else None),
             "sheets": len(sheets) if sheets else None,
             "hidden_sheets": sum(1 for x in sheets if x.get("state") != "visible") or None,
             "cells": sum(len(x.get("cells", [])) for x in sheets) if sheets else None,

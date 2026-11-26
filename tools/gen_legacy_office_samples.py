@@ -44,7 +44,8 @@ def fib(ccp_text, ccp_ftn, fclcb: dict, fc_min=0x400, fc_mac=0):
     return base + rgw + rglw + struct.pack("<H", 93) + pairs + struct.pack("<HH", 0, 0)
 
 
-def synthetic_doc() -> bytes:
+def synthetic_doc(table_prefix: bytes = b"") -> bytes:
+    """table_prefix: bytes reserved at the start of the table stream (room for an encryption header)."""
     # story text (CPs): main text, then the footnote story
     p1 = "Legacy Word sample. "                                  # ANSI piece A
     p2 = "Привет, мир! Юникод-фрагмент.\r"                      # Unicode piece B
@@ -72,7 +73,7 @@ def synthetic_doc() -> bytes:
     ref_cp = main.index("\x02")
     plcffnd_ref = struct.pack("<II", ref_cp, ccp_text) + struct.pack("<H", 1)
     plcffnd_txt = struct.pack("<III", 0, ccp_ftn - 1, ccp_ftn)
-    table = b""
+    table = table_prefix
     fcl = {}
     for name, blob in (("Clx", clx), ("PlcffndRef", plcffnd_ref), ("PlcffndTxt", plcffnd_txt)):
         fcl[name] = (len(table), len(blob))

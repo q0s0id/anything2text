@@ -13,7 +13,7 @@ import sys
 import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from .core import Options
 from .html import render_html, summary_view
@@ -36,6 +36,7 @@ iframe{width:100%;height:65vh;border:1px solid #ddd;background:#fff}
 <div id="drop">Drop a file here or click to choose<input type="file" id="file" hidden></div>
 <div class="row">Output: <select id="fmt"><option value="md">Markdown</option><option value="json">JSON</option><option value="html">HTML</option></select>
 <label><input type="checkbox" id="sum"> summary only</label>
+<label title="only for encrypted legacy .doc/.xls/.ppt; Office defaults are always tried">password <input type="password" id="pw" size="12" autocomplete="off"></label>
 <button id="go" disabled>Convert</button> <span id="status"></span></div>
 <div class="row" id="actions" hidden><b>Detected:</b> <span id="det"></span>
  <button id="copy">Copy</button> <button id="dl">Download</button></div>
@@ -50,7 +51,8 @@ drop.ondragleave=function(){drop.classList.remove('over')};
 drop.ondrop=function(ev){ev.preventDefault();drop.classList.remove('over');if(ev.dataTransfer.files[0])pick(ev.dataTransfer.files[0])};
 go.onclick=function(){if(!f)return;go.disabled=true;st.textContent='converting…';
  var fmt=document.getElementById('fmt').value,q='name='+encodeURIComponent(f.name)+'&format='+fmt+(document.getElementById('sum').checked?'&summary_only=1':'');
- fetch('convert?'+q,{method:'POST',body:f}).then(function(r){return r.json()}).then(function(j){go.disabled=false;
+ var hd={},pw=document.getElementById('pw').value;if(pw)hd['X-A2T-Password']=encodeURIComponent(pw);
+ fetch('convert?'+q,{method:'POST',body:f,headers:hd}).then(function(r){return r.json()}).then(function(j){go.disabled=false;
   if(j.error){st.innerHTML='<span class=err></span>';st.firstChild.textContent=j.error;return}
   res=j;st.textContent='done';document.getElementById('actions').hidden=false;
   document.getElementById('det').textContent=j.format_id+' ('+j.format_name+')'+(j.errors?' — '+j.errors+' error(s)':'');
@@ -133,9 +135,11 @@ def make_handler(max_bytes: int = DEFAULT_MAX_BYTES):
             fmt = (q.get("format") or ["md"])[0]
             if fmt not in ("md", "json", "html"):
                 return self._json(400, {"error": "format must be md, json or html"})
+            pw = self.headers.get("X-A2T-Password")  # header, not query string: kept out of URLs/logs
+            opts = Options(passwords=(unquote(pw),)) if pw else None
             try:
                 res = convert_upload(data, (q.get("name") or ["upload.bin"])[0], fmt,
-                                     (q.get("summary_only") or ["0"])[0] in ("1", "true", "yes"))
+                                     (q.get("summary_only") or ["0"])[0] in ("1", "true", "yes"), opts)
             except Exception as ex:  # pragma: no cover
                 return self._json(500, {"error": f"{type(ex).__name__}: {ex}"})
             self._json(200, res)
