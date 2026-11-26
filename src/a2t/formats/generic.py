@@ -9,6 +9,8 @@ import math
 from collections import Counter
 
 from ..core import Blob, Report, decode_text, hexdump, iter_strings
+from .. import budget
+from ..markdown import esc
 from ..registry import register
 
 # (offset, magic bytes, description)
@@ -76,14 +78,93 @@ class GenericConverter:
             text_report(rep, *t)
             rep.stats["coverage"] = "100% (text)"
             return rep
-        ent = entropy(data)
-        strings = [{"offset": o, "encoding": e, "text": s} for o, e, s in iter_strings(data, 5)]
-        rep.summary.update({
-            "kind": "binary", "size": len(data), "entropy_bits_per_byte": round(ent, 4),
-            "entropy_hint": "compressed/encrypted" if ent > 7.5 else ("structured binary" if ent > 4 else "sparse/low entropy"),
-            "strings_found": len(strings),
-        })
-        rep.data = {"strings": strings[:20000]}
-        rep.unparsed.append(Blob(data, 0, "file"))
-        rep.markdown_sections.append(("Hex preview", "```text\n" + hexdump(data, limit=512) + "\n```"))
+        analyse_binary(rep, data, path, opts)
         return rep
+
+
+def analyse_binary(rep: Report, data: bytes, path: str, opts, carve_children: bool = True) -> None:
+    """Unknown-binary analysis: carving (children + raw gaps), entropy map, histogram,
+    structure hints, strings, media hints. Every byte stays in the report (gaps as raw blobs,
+    carved payloads as child reports, or the whole file as one blob when nothing was carved)."""
+    from . import binscan
+    ent = binscan.entropy(data)
+    strs, total_strings = binscan.strings(data, 5)
+    rep.summary.update({
+        "kind": "binary", "size": len(data), "entropy_bits_per_byte": round(ent, 4),
+        "entropy_hint": "compressed/encrypted" if ent > 7.5 else ("structured binary" if ent > 4 else "sparse/low entropy"),
+        "strings_found": total_strings,
+    })
+    emap = binscan.entropy_map(data)
+    hints = binscan.structure_hints(data)
+    media = binscan.media_hints(data, path)
+    hits, cstats = binscan.carve(data) if carve_children else ([], {})
+    rep.data = {"strings": strs, "entropy_map": emap, "byte_histogram": binscan.histogram(data),
+                "structure_hints": hints}
+    if media:
+        rep.data["media_hints"] = media
+        rep.summary["media_hints"] = [m["kind"] for m in media]
+    if len(strs) < total_strings:
+        budget.note(rep, "strings listed", len(strs), total=total_strings, kept="all bytes in raw blobs")
+    rep.summary["regions"] = emap["bytes_per_class"]
+    if "record_size_guess" in hints:
+        rep.summary["record_size_guess"] = hints["record_size_guess"]
+    if hints.get("endianness_guess", {}).get("guess") not in (None, "unclear"):
+        rep.summary["endianness_guess"] = hints["endianness_guess"]["guess"]
+    if hits:
+        from .containers import convert_child
+        carved = []
+        pos = 0
+        for h in hits:
+            off, end = h["offset"], h["end"]
+            if off > pos:
+                rep.unparsed.append(Blob(data[pos:off], pos, "gap (not carved)"))
+            payload = data[off:end]
+            entry = {k: h[k] for k in ("offset", "length", "kind", "extension", "length_source")}
+            entry.update(h["info"])
+            child_bytes, name = payload, f"{path}@0x{off:x}.{h['extension']}"
+            if h["extension"] == "zlib":
+                try:
+                    inf = budget.inflate(payload)
+                    child_bytes, name = bytes(inf), f"{path}@0x{off:x}.zlib.inflated"
+                    rep.unparsed.append(Blob(payload, off, "zlib stream (compressed form; inflated child)"))
+                except Exception as e:
+                    entry["inflate_error"] = str(e)
+            child = convert_child(child_bytes, name, opts)
+            child.source.setdefault("carved_offset", off)
+            child.source.setdefault("carved_length", len(payload))
+            entry["child"] = len(rep.children)
+            entry["detected"] = child.format_id
+            rep.children.append(child)
+            carved.append(entry)
+            pos = end
+        if pos < len(data):
+            rep.unparsed.append(Blob(data[pos:], pos, "gap (not carved)"))
+        rep.data["carved"] = carved
+        rep.summary["embedded_payloads"] = len(carved)
+        rep.summary["embedded_kinds"] = dict(Counter(e["kind"] for e in carved))
+        rep.stats["carve"] = cstats
+        if cstats.get("hit_budget_exhausted"):
+            budget.note(rep, "carved payloads", binscan.MAX_HITS, kept="rest as raw gap")
+        rows = [f"| 0x{e['offset']:x} | {e['length']} | {esc(e['kind'])} | {e['length_source']} | {e['detected']} |"
+                for e in carved[:200]]
+        rep.markdown_sections.append(("Embedded payloads (carved)", "| offset | length | kind | length from | converted as |\n"
+                                      "|---|---|---|---|---|\n" + "\n".join(rows)))
+    else:
+        rep.unparsed.append(Blob(data, 0, "file"))
+    runs = emap["runs"]
+    rows = [f"| 0x{r['offset']:x} | {r['length']} | {r['class']} | {r['entropy_mean']} |" for r in runs[:200]]
+    rep.markdown_sections.append(("Entropy map", f"block size {emap['block_size']}\n\n| offset | length | class | mean entropy |\n"
+                                  "|---|---|---|---|\n" + "\n".join(rows)))
+    hl = [f"- endianness guess: {hints.get('endianness_guess', {}).get('guess', 'n/a')}"]
+    if hints.get("record_size_candidates"):
+        hl.append("- repeating record size candidates (autocorrelation): " +
+                  ", ".join(f"{c['lag']} ({c['match_ratio']})" for c in hints["record_size_candidates"]))
+    for t in hints.get("offset_tables", [])[:10]:
+        hl.append(f"- possible offset table ({t['type']}) at 0x{t['offset']:x}: {t['entries']} entries {t['first']}..{t['last']}")
+    for m in media:
+        hl.append(f"- {m['kind']} " + ", ".join(f"{k}={v}" for k, v in m.items() if k != "kind"))
+    rep.markdown_sections.append(("Structure hints", "\n".join(hl)))
+    if strs:
+        rep.markdown_sections.append(("Strings (first 200)", "\n".join(
+            f"- 0x{s['offset']:x} [{s['encoding']}] {esc(s['text'][:200])}" for s in strs[:200])))
+    rep.markdown_sections.append(("Hex preview", "```text\n" + hexdump(data, limit=512) + "\n```"))
