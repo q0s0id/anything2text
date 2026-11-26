@@ -341,12 +341,23 @@ class CfbConverter:
     def convert(self, data, path, opts) -> Report:
         from ..cfb import SUMMARY_NAMES, open_cfb, read_property_set
         from ..core import iter_strings
+        from ..cfb import CFBError
         rep = Report(self.id, self.name)
-        cf = open_cfb(data)
+        try:
+            cf = open_cfb(data)
+        except CFBError as ex:  # damaged header/directory: an expected condition, not a converter bug
+            from .legacy_common import generic_fallback
+            return generic_fallback(data, path, opts, f"damaged compound file: {ex}")
         root_names = {e.name for e in cf.walk() if len(e.path) == 1}
         if "__properties_version1.0" in root_names and any(n.startswith("__substg1.0_") for n in root_names) and not getattr(opts, "_cfb_plain", False):
             from ..registry import get
             return get("msg").convert(data, path, opts)  # an Outlook message whose directory was beyond the sniff window
+        if not getattr(opts, "_cfb_plain", False):  # legacy Office file whose directory was beyond the sniff window
+            low = {n.lower() for n in root_names}
+            for stream, fid in (("worddocument", "doc"), ("workbook", "xls"), ("book", "xls"), ("powerpoint document", "ppt")):
+                if stream in low:
+                    from ..registry import get
+                    return get(fid).convert(data, path, opts)
         for w in cf.warnings:
             rep.warn(w)
         streams, props = [], {}

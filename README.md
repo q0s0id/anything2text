@@ -50,6 +50,9 @@ binds to localhost by default, limits uploads (`--max-bytes`, default 64 MiB) an
 | eml / mht / mbox | .eml .mht .mhtml .mbox .mbx .emlx | e-mail: decoded headers (RFC 2047/2231), MIME tree with coverage, plain/HTML bodies as Markdown, attachments + nested messages as children; MHT web archives; mbox mailboxes; Apple .emlx |
 | msg | .msg .oft | Outlook items: MAPI properties (named too), sender/recipients, plain/HTML/compressed-RTF bodies, transport headers, attachments, embedded messages, OLE packages |
 | rtf | .rtf | RTF: text with formatting/headings/lists/tables, codepages, document info, fonts/colors/styles, footnotes, links, pictures and OLE objects as children, Outlook HTML-in-RTF |
+| doc | .doc .dot .wiz | Word 97–2003 (and Word 6/95 text): FIB, piece table (ANSI + Unicode pieces), paragraphs with styles/headings/lists/tables/runs, footnotes/endnotes/comments, headers/footers, text boxes, fields (hyperlinks), bookmarks, fonts, pictures and embedded objects as children, summary info, every stream raw |
+| xls | .xls .xlt .xla | Excel 97–2003 BIFF8 (BIFF5 cells): sheets incl. hidden/chart/macro, cells with types/number formats/dates, formulas decompiled (shared/array/table, 3-D and external refs, names), merged cells, comments, hyperlinks, embedded objects as children |
+| ppt | .ppt .pps .pot | PowerPoint 97–2003: record tree, persist directory / incremental saves, slides in order with texts/titles/placeholders, notes, hidden slides, masters, headers/footers, hyperlinks, pictures + OLE objects as children; PowerPoint 95 via Text_Content |
 | epub | .epub | EPUB 2/3: metadata, manifest/spine, table of contents (nav/NCX), chapters as Markdown in reading order, font de-obfuscation, every part kept |
 | html | .html .htm .xhtml | HTML pages as Markdown + title/meta/links/images/tables/scripts/forms, charset detection, data: URIs as children |
 | generic | anything | magic sniffing, entropy, text decoding, strings, full content blob |
