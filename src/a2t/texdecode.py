@@ -4,7 +4,10 @@ Formats: BC1/DXT1, BC2/DXT3, BC3/DXT5, BC4, BC5 (S3TC / RGTC), BC7 (BPTC, all 8 
 index selection), ETC1, ETC2 RGB (individual / differential / T / H /
 planar modes), ETC2 RGBA1 (punch-through alpha), ETC2 RGBA8 (EAC alpha), EAC R11 / RG11 (unsigned + signed),
 ASTC 2D LDR (any square block size Unity uses: 4x4 .. 12x12; all block modes, 1-4 partitions, dual plane,
-trit/quint integer sequences, all LDR endpoint modes, void-extent blocks; HDR content -> magenta error colour).
+trit/quint integer sequences, all LDR endpoint modes, void-extent blocks; HDR content -> magenta error colour),
+BC6H (unsigned UF16 + signed SF16, all 14 modes; half floats clamped to [0, 1] for the 8-bit output - see the BC6H
+section), ATC RGB / ATC RGBA explicit / ATC RGBA interpolated, PVRTC1 2bpp / 4bpp (RGB / RGBA; whole-image decode,
+power-of-two block grids).
 Checked block-for-block against the ``texture2ddecoder`` package (Perfare's Texture2DDecoder, what UnityPy /
 AssetStudio export) on random blocks; identical except where the specs are followed on purpose:
 * DXT3/DXT5 colour blocks always use 4-colour interpolation (D3D/Khronos spec; Texture2DDecoder switches to the
@@ -16,15 +19,20 @@ DXT1 3-colour index 3 is opaque black (Unity's DXT1 has no alpha; same as Textur
 
     decode(fmt, width, height, data) -> bytes (width*height*4 RGBA) | None for an unknown format
     block_bytes(fmt) -> 8 or 16; data_size(fmt, w, h) -> bytes needed for the top mip
+    bc6h_range(w, h, data, signed) -> (min, max, clipped texel count) of the real HDR values
 """
+import struct
 
 FORMATS = {   # name -> (bytes per 4x4 block, decoder name)
     "DXT1": (8, "bc1"), "BC1": (8, "bc1"), "DXT3": (16, "bc2"), "BC2": (16, "bc2"), "DXT5": (16, "bc3"), "BC3": (16, "bc3"),
     "BC4": (8, "bc4"), "BC5": (16, "bc5"), "BC7": (16, "bc7"), "ETC_RGB4": (8, "etc1"), "ETC1": (8, "etc1"), "ETC2_RGB": (8, "etc2"),
     "ETC2_RGBA1": (8, "etc2a1"), "ETC2_RGBA8": (16, "etc2a8"), "EAC_R": (8, "eacr"), "EAC_R_SIGNED": (8, "eacrs"),
-    "EAC_RG": (16, "eacrg"), "EAC_RG_SIGNED": (16, "eacrgs"),
+    "EAC_RG": (16, "eacrg"), "EAC_RG_SIGNED": (16, "eacrgs"), "BC6H": (16, "bc6h"), "BC6H_SIGNED": (16, "bc6hs"),
+    "ATC_RGB4": (8, "atc"), "ATC_RGBA8": (16, "atcai"), "ATC_RGBA_EXPLICIT": (16, "atcae"),
+    "PVRTC_RGB2": (8, "pvrtc2"), "PVRTC_RGBA2": (8, "pvrtc2"), "PVRTC_RGB4": (8, "pvrtc4"), "PVRTC_RGBA4": (8, "pvrtc4"),
 }
-BLOCK_DIMS = {}  # name -> (block width, block height) when not 4x4 (ASTC)
+WHOLE_IMAGE = {"pvrtc2", "pvrtc4"}   # decoders that need neighbouring blocks (decode() only, no decode_block)
+BLOCK_DIMS = {"PVRTC_RGB2": (8, 4), "PVRTC_RGBA2": (8, 4)}  # name -> (block width, block height) when not 4x4
 for _n in (4, 5, 6, 8, 10, 12):
     for _k in ("ASTC_RGB_", "ASTC_RGBA_", "ASTC_"):
         FORMATS[f"{_k}{_n}x{_n}"] = (16, f"astc{_n}")
@@ -801,8 +809,365 @@ def _astc(blk, bw, bh):
     return out
 
 
+# ---------------------------------------------------------------- BC6H (BPTC float; D3D11 spec / bcdec)
+# 14 modes (2-bit codes 00/01, 5-bit codes otherwise; 4 reserved 5-bit codes -> black), 1 or 2 subsets (BC7's first
+# 32 two-subset partitions), delta-transformed endpoints, signed (SF16) and unsigned (UF16) unquantisation; texels are
+# exact half floats (``_bc6h_half``). PNG output: each channel clamped to [0, 1] and scaled by 255 (round half up),
+# alpha 255 - no tone mapping, so the 8-bit image equals what texture2ddecoder / UnityPy / AssetStudio export; values
+# above 1.0 (HDR range) are clipped: ``bc6h_range`` reports the real min/max and the clipped-texel count.
+# Per mode: endpoint field bit layout ("<channel><endpoint>[<shift][*bits][r = bits stored reversed]", d = 5 partition
+# bits), endpoint precision and delta precisions R/G/B (extracted from bcdec.h's per-mode reads; = the D3D11 table).
+_BC6_LAYOUT = (
+    (0b00000, "g2<4 b2<4 b3<4 r0*10 g0*10 b0*10 r1*5 g3<4 g2*4 g1*5 b3 g3*4 b1*5 b3<1 b2*4 r2*5 b3<2 r3*5 b3<3 d"),
+    (0b00001, "g2<5 g3<4 g3<5 r0*7 b3 b3<1 b2<4 g0*7 b2<5 b3<2 g2<4 b0*7 b3<3 b3<5 b3<4 r1*6 g2*4 g1*6 g3*4 b1*6 b2*4 r2*6 r3*6 d"),
+    (0b00010, "r0*10 g0*10 b0*10 r1*5 r0<10 g2*4 g1*4 g0<10 b3 g3*4 b1*4 b0<10 b3<1 b2*4 r2*5 b3<2 r3*5 b3<3 d"),
+    (0b00110, "r0*10 g0*10 b0*10 r1*4 r0<10 g3<4 g2*4 g1*5 g0<10 g3*4 b1*4 b0<10 b3<1 b2*4 r2*4 b3 b3<2 r3*4 g2<4 b3<3 d"),
+    (0b01010, "r0*10 g0*10 b0*10 r1*4 r0<10 b2<4 g2*4 g1*4 g0<10 b3 g3*4 b1*5 b0<10 b2*4 r2*4 b3<1 b3<2 r3*4 b3<4 b3<3 d"),
+    (0b01110, "r0*9 b2<4 g0*9 g2<4 b0*9 b3<4 r1*5 g3<4 g2*4 g1*5 b3 g3*4 b1*5 b3<1 b2*4 r2*5 b3<2 r3*5 b3<3 d"),
+    (0b10010, "r0*8 g3<4 b2<4 g0*8 b3<2 g2<4 b0*8 b3<3 b3<4 r1*6 g2*4 g1*5 b3 g3*4 b1*5 b3<1 b2*4 r2*6 r3*6 d"),
+    (0b10110, "r0*8 b3 b2<4 g0*8 g2<5 g2<4 b0*8 g3<5 b3<4 r1*5 g3<4 g2*4 g1*6 g3*4 b1*5 b3<1 b2*4 r2*5 b3<2 r3*5 b3<3 d"),
+    (0b11010, "r0*8 b3<1 b2<4 g0*8 b2<5 g2<4 b0*8 b3<5 b3<4 r1*5 g3<4 g2*4 g1*5 b3 g3*4 b1*6 b2*4 r2*5 b3<2 r3*5 b3<3 d"),
+    (0b11110, "r0*6 g3<4 b3 b3<1 b2<4 g0*6 g2<5 b2<5 b3<2 g2<4 b0*6 g3<5 b3<3 b3<5 b3<4 r1*6 g2*4 g1*6 g3*4 b1*6 b2*4 r2*6 r3*6 d"),
+    (0b00011, "r0*10 g0*10 b0*10 r1*10 g1*10 b1*10"),
+    (0b00111, "r0*10 g0*10 b0*10 r1*9 r0<10 g1*9 g0<10 b1*9 b0<10"),
+    (0b01011, "r0*10 g0*10 b0*10 r1*8 r0<10*2r g1*8 g0<10*2r b1*8 b0<10*2r"),
+    (0b01111, "r0*10 g0*10 b0*10 r1*4 r0<10*6r g1*4 g0<10*6r b1*4 b0<10*6r"),
+)
+_BC6_BITS = ((10, 5, 5, 5), (7, 6, 6, 6), (11, 5, 4, 4), (11, 4, 5, 4), (11, 4, 4, 5), (9, 5, 5, 5), (8, 6, 5, 5),
+             (8, 5, 6, 5), (8, 5, 5, 6), (6, 6, 6, 6), (10, 10, 10, 10), (11, 9, 9, 9), (12, 8, 8, 8), (16, 4, 4, 4))
+_BC6_MODES = {}   # mode code -> (mode index, [(channel, endpoint, shift, bits, reversed) | None for partition bits])
+for _i, (_code, _lay) in enumerate(_BC6_LAYOUT):
+    _f = []
+    for _t in _lay.split():
+        if _t == "d":
+            _f.append(None)
+            continue
+        _rev = _t.endswith("r")
+        _t = _t.rstrip("r")
+        _n = int(_t.split("*")[1]) if "*" in _t else 1
+        _s = int(_t.split("*")[0].split("<")[1]) if "<" in _t else 0
+        _f.append(("rgb".index(_t[0]), int(_t[1]), _s, _n, _rev))
+    _BC6_MODES[_code] = (_i, _f)
+_BC6_ZERO = [(0, 0, 0)] * 16
+
+
+def _sext(v, bits):
+    return v - (1 << bits) if v & (1 << (bits - 1)) else v
+
+
+def _bc6_unq(v, bits, signed):
+    if not signed:
+        if bits >= 15:
+            return v
+        if v == 0:
+            return 0
+        if v == (1 << bits) - 1:
+            return 0xFFFF
+        return ((v << 16) + 0x8000) >> bits
+    if bits >= 16:
+        return v
+    s, v = (v < 0), abs(v)
+    u = 0 if v == 0 else 0x7FFF if v >= (1 << (bits - 1)) - 1 else ((v << 15) + 0x4000) >> (bits - 1)
+    return -u if s else u
+
+
+def _bc6_fin(v, signed):
+    if not signed:
+        return (v * 31) >> 6
+    v = -((-v * 31) >> 5) if v < 0 else (v * 31) >> 5
+    return 0x8000 | -v if v < 0 else v
+
+
+def _bc6h_half(blk, signed=False):
+    """16 (r, g, b) IEEE half-float bit patterns, row-major."""
+    v = int.from_bytes(blk, "little")
+    code = v & 3
+    pos = 2
+    if code > 1:
+        code |= ((v >> 2) & 7) << 2
+        pos = 5
+    m = _BC6_MODES.get(code)
+    if m is None:
+        return _BC6_ZERO                      # reserved mode: all channels zero
+    mode, fields = m
+    ep = [[0, 0, 0, 0] for _ in range(3)]     # [channel][w, x, y, z]
+    part = 0
+    for f in fields:
+        if f is None:
+            part = (v >> pos) & 31
+            pos += 5
+            continue
+        c, e, s, n, rev = f
+        x = (v >> pos) & ((1 << n) - 1)
+        pos += n
+        if rev:
+            x = int(format(x, f"0{n}b")[::-1], 2)
+        ep[c][e] |= x << s
+    wb, *db = _BC6_BITS[mode]
+    nsub = 1 if mode >= 10 else 2
+    ne = 2 * nsub
+    for c in range(3):
+        e = ep[c]
+        if signed:
+            e[0] = _sext(e[0], wb)
+        if mode not in (9, 10) or signed:
+            for i in range(1, ne):
+                e[i] = _sext(e[i], db[c])
+        if mode not in (9, 10):
+            for i in range(1, ne):
+                e[i] = (e[i] + e[0]) & ((1 << wb) - 1)
+                if signed:
+                    e[i] = _sext(e[i], wb)
+        for i in range(ne):
+            e[i] = _bc6_unq(e[i], wb, signed)
+    if nsub == 1:
+        wts, ib, subs, anchors = _BC7_W[4], 4, [0] * 16, (0,)
+    else:
+        pmap = _BC7_P2[part]
+        wts, ib, subs, anchors = _BC7_W[3], 3, [(pmap >> (2 * i)) & 3 for i in range(16)], (0, _BC7_A2[part])
+    out = []
+    for i in range(16):
+        n = ib - 1 if i in anchors else ib
+        w = wts[(v >> pos) & ((1 << n) - 1)]
+        pos += n
+        s = 2 * subs[i]
+        out.append(tuple(_bc6_fin((ep[c][s] * (64 - w) + ep[c][s + 1] * w + 32) >> 6, signed) for c in range(3)))
+    return out
+
+
+_H2U8 = None
+
+
+def _half_u8():
+    global _H2U8
+    if _H2U8 is None:
+        t = bytearray(65536)
+        for h in range(65536):
+            f = struct.unpack("<e", h.to_bytes(2, "little"))[0]
+            t[h] = 0 if not f > 0 else 255 if f >= 1 else int(f * 255 + 0.5)   # NaN / negative -> 0
+        _H2U8 = bytes(t)
+    return _H2U8
+
+
+def _bc6h(blk, signed=False):
+    t = _half_u8()
+    return [(t[r], t[g], t[b], 255) for r, g, b in _bc6h_half(blk, signed)]
+
+
+_H2F = None
+
+
+def _half_f():
+    global _H2F
+    if _H2F is None:
+        _H2F = struct.unpack("<65536e", b"".join(h.to_bytes(2, "little") for h in range(65536)))
+    return _H2F
+
+
+def bc6h_range(w, h, data, signed=False):
+    """(min, max, texels outside [0, 1]) of the decoded half floats of the top mip (what the 8-bit PNG clips);
+    NaN / infinity bit patterns are ignored for min / max."""
+    F = _half_f()
+    bw, bh = (w + 3) // 4, (h + 3) // 4
+    lo, hi, clipped = float("inf"), float("-inf"), 0
+    seen = {}
+    for by in range(bh):
+        for bx in range(bw):
+            o = (by * bw + bx) * 16
+            blk = bytes(data[o:o + 16])
+            r = seen.get(blk)
+            if r is None:
+                fl = [[F[c] for c in p] for p in _bc6h_half(blk, signed)]
+                fin = [x for p in fl for x in p if x == x and abs(x) != float("inf")]
+                r = (min(fin, default=0.0), max(fin, default=0.0), [any(x < 0 or x > 1 for x in p) for p in fl])
+                if len(seen) < 65536:
+                    seen[blk] = r
+            lo, hi = min(lo, r[0]), max(hi, r[1])
+            if bx * 4 + 4 <= w and by * 4 + 4 <= h:
+                clipped += sum(r[2])
+            else:
+                clipped += sum(1 for i in range(16) if r[2][i] and bx * 4 + i % 4 < w and by * 4 + i // 4 < h)
+    return (lo, hi, clipped) if bw and bh else (0.0, 0.0, 0)
+
+
+# ---------------------------------------------------------------- ATC (AMD/Qualcomm ATI_texture_compression)
+# Colour block (8 bytes): c0 = RGB555 + method bit 15, c1 = RGB565, 2-bit indices. Method 0: c0, 5/8 c0 + 3/8 c1,
+# 3/8 c0 + 5/8 c1, c1; method 1: black, c0 - c1/4 (clamped), c0, c1 (bimg / texture2ddecoder semantics, the
+# decoder UnityPy and AssetStudio use). ATC RGBA explicit = 4-bit alpha block (as DXT3) + colour; ATC RGBA
+# interpolated (Unity ATC_RGBA8) = BC3 alpha block + colour.
+def _q(v, bits):
+    v = (v << (8 - bits)) & 255
+    return v | (v >> bits)
+
+
+def _atc(blk, o=0):
+    c0 = blk[o] | blk[o + 1] << 8
+    c1 = blk[o + 2] | blk[o + 3] << 8
+    b1, g1, r1 = _q(c1 & 31, 5), _q((c1 >> 5) & 63, 6), _q((c1 >> 11) & 31, 5)
+    b0, g0, r0 = _q(c0 & 31, 5), _q((c0 >> 5) & 31, 5), _q((c0 >> 10) & 31, 5)
+    if not c0 & 0x8000:
+        pal = ((r0, g0, b0, 255), ((5 * r0 + 3 * r1) // 8, (5 * g0 + 3 * g1) // 8, (5 * b0 + 3 * b1) // 8, 255),
+               ((3 * r0 + 5 * r1) // 8, (3 * g0 + 5 * g1) // 8, (3 * b0 + 5 * b1) // 8, 255), (r1, g1, b1, 255))
+    else:
+        pal = ((0, 0, 0, 255), (max(0, r0 - r1 // 4), max(0, g0 - g1 // 4), max(0, b0 - b1 // 4), 255),
+               (r0, g0, b0, 255), (r1, g1, b1, 255))
+    idx = int.from_bytes(blk[o + 4:o + 8], "little")
+    return [pal[(idx >> (2 * i)) & 3] for i in range(16)]
+
+
+def _atca_explicit(blk):
+    bits = int.from_bytes(blk[0:8], "little")
+    return _rgb_with_alpha(_atc(blk, 8), [((bits >> (4 * i)) & 15) * 17 for i in range(16)])
+
+
+def _atca_interp(blk):
+    return _rgb_with_alpha(_atc(blk, 8), _bc3_alpha(blk, 0))
+
+
+# ---------------------------------------------------------------- PVRTC1 2bpp / 4bpp (PowerVR)
+# Not block-independent: every texel blends the bilinearly upscaled low-resolution colour images A and B of the 2x2
+# nearest blocks (wrapping at the edges), so whole images are decoded (``_pvrtc_image``). Blocks are stored in Morton
+# (Z) order; the block grid must be a power of two on each side. Colours: A = RGB554 / ARGB3443, B = RGB555 /
+# ARGB3444 (bit 15 = opaque), modulation 2 bits per texel (4bpp; punch-through mode: weight 4/8 + alpha 0) or
+# 1 bit per texel / 2 bits for every other texel with H / V / HV interpolation of the rest (2bpp). Integer maths as
+# PowerVR's PVRTDecompress (identical output; texture2ddecoder matches it too).
+_PVR_W4 = ((2, 2, 0), (1, 3, 0), (0, 4, 0), (0, 3, 1))
+_PVR_W8 = ((4, 4, 0), (3, 5, 0), (2, 6, 0), (1, 7, 0), (0, 8, 0), (0, 7, 1), (0, 6, 2), (0, 5, 3))
+_L16 = 0xFFFF_FFFF_FFFF_FFFF
+
+
+def _morton(x, y, mn):
+    off = shift = 0
+    m = 1
+    while m < mn:
+        off |= ((y & m) | ((x & m) << 1)) << shift
+        m <<= 1
+        shift += 1
+    return off | (((x | y) >> shift) << (shift * 2))
+
+
+def _pvr_colors(blk):
+    """(A, B) packed as 16-bit lanes r | g << 16 | b << 32 | a << 48 (5-bit r/g/b, 4-bit a)."""
+    ca = blk[4] | blk[5] << 8
+    cb = blk[6] | blk[7] << 8
+    if ca & 0x8000:
+        a = (ca >> 10 & 31, ca >> 5 & 31, (ca & 0x1E) | (ca >> 4 & 1), 15)
+    else:
+        a = ((ca >> 7 & 0x1E) | (ca >> 11 & 1), (ca >> 3 & 0x1E) | (ca >> 7 & 1), (ca << 1 & 0x1C) | (ca >> 2 & 3), ca >> 11 & 0xE)
+    if cb & 0x8000:
+        b = (cb >> 10 & 31, cb >> 5 & 31, cb & 31, 15)
+    else:
+        b = ((cb >> 7 & 0x1E) | (cb >> 11 & 1), (cb >> 3 & 0x1E) | (cb >> 7 & 1), (cb << 1 & 0x1E) | (cb >> 3 & 1), cb >> 11 & 0xE)
+    return a[0] | a[1] << 16 | a[2] << 32 | a[3] << 48, b[0] | b[1] << 16 | b[2] << 32 | b[3] << 48
+
+
+def _pvr_weights(blk, two):
+    """Per-texel modulation weights 0..8 (negative = interpolate later: -1 vertical, -2 horizontal, -3 both) and the
+    punch-through texel set."""
+    mode = blk[4] & 1
+    bits = blk[0] | blk[1] << 8 | blk[2] << 16 | blk[3] << 24
+    pt = 0
+    if not two:
+        if mode:
+            wt = []
+            for i in range(16):
+                m = (bits >> (2 * i)) & 3
+                wt.append((0, 4, 4, 8)[m])
+                if m == 2:
+                    pt |= 1 << i
+        else:
+            wt = [(0, 3, 5, 8)[(bits >> (2 * i)) & 3] for i in range(16)]
+        return wt, pt
+    if not mode:
+        return [8 if bits >> i & 1 else 0 for i in range(32)], 0
+    fill = (-1 if blk[2] & 0x10 else -2) if blk[0] & 1 else -3
+    wt = [0] * 32
+    for y in range(4):
+        for x in range(8):
+            if (x ^ y) & 1:
+                wt[y * 8 + x] = fill
+    k = 0
+    for y in range(4):
+        for x in range(8):
+            if not (x ^ y) & 1:
+                wt[y * 8 + x] = (0, 3, 5, 8)[(bits >> (2 * k)) & 3]
+                k += 1
+    wt[0] = (wt[0] + 3) & 8
+    if blk[0] & 1:
+        wt[20] = (wt[20] + 3) & 8
+    return wt, 0
+
+
+def _pvr_conv(s, two):
+    """Bilinear sum (x16 for 4bpp, x32 for 2bpp) of 5554 colours -> 8-bit lanes (PVRTDecompress' expansion)."""
+    rgb, a = s & 0xFFFF_FFFF_FFFF, s >> 48
+    if two:
+        return (((rgb >> 2) & 0x3FFF_3FFF_3FFF) + ((rgb >> 7) & 0x01FF_01FF_01FF)) | (((a >> 1) + (a >> 5)) << 48)
+    return (((rgb >> 1) & 0x7FFF_7FFF_7FFF) + ((rgb >> 6) & 0x03FF_03FF_03FF)) | ((a + (a >> 4)) << 48)
+
+
+def _pvrtc_image(w, h, data, two):
+    kw = 8 if two else 4
+    nx, ny = (w + kw - 1) // kw, (h + 3) // 4
+    if nx & (nx - 1) or ny & (ny - 1):
+        raise ValueError(f"PVRTC: block grid {nx}x{ny} is not a power of two on each side")
+    mn = min(nx, ny)
+    order = [[_morton(bx, by, mn) for bx in range(nx)] for by in range(ny)]
+    cols = []
+    wts = []
+    for i in range(nx * ny):
+        blk = data[i * 8:i * 8 + 8]
+        cols.append(_pvr_colors(blk))
+        wts.append(_pvr_weights(blk, two))
+    WX = _PVR_W8 if two else _PVR_W4
+    W, H = nx * kw, ny * 4
+    out = bytearray(W * H * 8)
+    for by in range(ny):
+        ys = ((by - 1) % ny, by, (by + 1) % ny)
+        for bx in range(nx):
+            xs = ((bx - 1) % nx, bx, (bx + 1) % nx)
+            nb = [[cols[order[yy][xx]] for xx in xs] for yy in ys]
+            # horizontal pass per neighbour row, then vertical
+            hA = [[sum(WX[x][k] * nb[r][k][0] for k in range(3)) for x in range(kw)] for r in range(3)]
+            hB = [[sum(WX[x][k] * nb[r][k][1] for k in range(3)) for x in range(kw)] for r in range(3)]
+            selfw, pt = wts[order[by][bx]]
+            if two and min(selfw) < 0:
+                selfw = list(selfw)
+                nbw = [[wts[order[yy][xx]][0] for xx in xs] for yy in ys]
+                for y in range(4):
+                    for x in range(8):
+                        i = y * 8 + x
+                        f = selfw[i]
+                        if f >= 0:
+                            continue
+                        up = nbw[1][1][i - 8] if y else nbw[0][1][i + 24]
+                        dn = nbw[1][1][i + 8] if y < 3 else nbw[2][1][i - 24]
+                        lf = nbw[1][1][i - 1] if x else nbw[1][0][i + 7]
+                        rt = nbw[1][1][i + 1] if x < 7 else nbw[1][2][i - 7]
+                        selfw[i] = (up + dn + 1) // 2 if f == -1 else (lf + rt + 1) // 2 if f == -2 else (up + dn + lf + rt + 2) // 4
+            for y in range(4):
+                wy = _PVR_W4[y]
+                o = ((by * 4 + y) * W + bx * kw) * 8
+                row = []
+                for x in range(kw):
+                    A = _pvr_conv(wy[0] * hA[0][x] + wy[1] * hA[1][x] + wy[2] * hA[2][x], two)
+                    B = _pvr_conv(wy[0] * hB[0][x] + wy[1] * hB[1][x] + wy[2] * hB[2][x], two)
+                    i = y * kw + x
+                    m = selfw[i]
+                    px_ = ((A * (8 - m) + B * m) >> 3) & 0x00FF_00FF_00FF_00FF
+                    if pt >> i & 1:
+                        px_ &= 0xFFFF_FFFF_FFFF
+                    row.append(px_)
+                out[o:o + kw * 8] = b"".join(v.to_bytes(8, "little") for v in row)
+    img = bytes(out[0::2])
+    if W == w and H == h:
+        return img
+    return b"".join(img[y * W * 4:y * W * 4 + w * 4] for y in range(h))
+
+
 _DEC = {"bc7": _bc7, "bc1": _bc1, "bc2": _bc2, "bc3": _bc3, "bc4": _bc4, "bc5": _bc5, "etc1": _etc1, "etc2": _etc2, "etc2a1": _etc2a1,
-        "etc2a8": _etc2a8, "eacr": _eacr, "eacrs": _eacrs, "eacrg": _eacrg, "eacrgs": _eacrgs}
+        "etc2a8": _etc2a8, "eacr": _eacr, "eacrs": _eacrs, "eacrg": _eacrg, "eacrgs": _eacrgs, "bc6h": _bc6h,
+        "bc6hs": lambda blk: _bc6h(blk, True), "atc": _atc, "atcae": _atca_explicit, "atcai": _atca_interp}
 for _n in (4, 5, 6, 8, 10, 12):
     _DEC[f"astc{_n}"] = (lambda n: lambda blk: _astc(blk, n, n))(_n)
 
@@ -818,11 +1183,13 @@ def decode(fmt, w, h, data):
     if fmt not in FORMATS:
         return None
     bs, name = FORMATS[fmt]
-    dec = _DEC[name]
     kw, kh = block_dims(fmt)
     bw, bh = (w + kw - 1) // kw, (h + kh - 1) // kh
     if len(data) < bw * bh * bs:
         raise ValueError(f"{fmt}: {len(data)} bytes < {bw * bh * bs} needed for {w}x{h}")
+    if name in WHOLE_IMAGE:
+        return _pvrtc_image(w, h, bytes(data[:bw * bh * bs]), name == "pvrtc2")
+    dec = _DEC[name]
     W = bw * kw
     rb = kw * 4                      # bytes per block row
     out = bytearray(W * bh * kh * 4)

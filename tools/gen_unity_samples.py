@@ -13,6 +13,9 @@
   per format (DXT1/DXT5/BC4/BC5/BC7/ETC/ETC2/EAC 8x8) for the texture2ddecoder cross-check; ASTC 4x4..12x12
   (astcenc-encoded), ASTC feature blocks (partitions / dual plane / trits / quints), void extent + reserved block,
   crunched DXT1 / DXT5 / ETC_RGB4 / ETC2_RGBA8 12x8 (Unity-variant crunch, 4 mip levels)
+* tt_mobile_tex.assets  v22, BC6H (ramp into the HDR range + constant block, random blocks), ATC RGB4 (both colour
+  methods) / ATC RGBA8 (interpolated alpha) + random blocks, PVRTC 4bpp (solid / punch-through) + random PVRTC
+  RGB/RGBA 2bpp/4bpp (Morton-ordered power-of-two block grids) for the texture2ddecoder / PVRTDecompress cross-check
 * tt_crunch_legacy.assets  v17 / Unity 2017.1: DXT1Crunched + DXT5Crunched in the legacy (Binomial v1.04) layout
 * tt_mesh.assets       v22 / Unity 2020.3 type trees (written by a generic tree serializer): Mesh "mixed" (two vertex
   streams, Float/Float16/UNorm8/UNorm16/UInt8 channels, 32-bit indices, triangles + quads (baseVertex) + lines
@@ -465,6 +468,62 @@ def compressed_tex():
     return serialized(22, e, [(28, TEX_TREE)], objs)
 
 
+def bc6h_mode10(e0, e1, idx):
+    """BC6H mode 10 block (code 00011: two explicit 10-bit RGB endpoints, one subset, 4-bit indices; pixel 0 3 bits)."""
+    v, pos = 0b00011, 5
+    for val in (e0[0], e0[1], e0[2], e1[0], e1[1], e1[2]):
+        v |= val << pos
+        pos += 10
+    for i, x in enumerate(idx):
+        v |= x << pos
+        pos += 3 if i == 0 else 4
+    assert pos == 128
+    return v.to_bytes(16, "little")
+
+
+def pvrtc_block(mod, ca, cb, mode=0):
+    """PVRTC1 word: 32 modulation bits, colour A (15 bits + mode bit), colour B (16 bits)."""
+    return struct.pack("<IHH", mod, (ca & 0xFFFE) | mode, cb)
+
+
+def mobile_tex_blocks():
+    """(name, width, height, unity format id, data) for tt_mobile_tex.assets: BC6H / ATC / PVRTC."""
+    import random
+    rnd = random.Random(26)
+    out = []
+    # BC6H: 4x4 ramp black -> 1.0 white (endpoint 1023 = 0x7BFF half max -> HDR, clipped) in one block, second block
+    # a dim constant colour (8x4)
+    ramp = bc6h_mode10((0, 0, 0), (1023, 1023, 1023), [0] + list(range(1, 16)))
+    dim = bc6h_mode10((200, 100, 50), (200, 100, 50), [0] * 16)
+    out.append(("bc6h_ramp_8x4", 8, 4, 24, ramp + dim))
+    out.append(("random_BC6H", 8, 8, 24, bytes(rnd.getrandbits(8) for _ in range(4 * 16))))
+    # ATC RGB: method 0 (red c0 / green c1, indices 0,1,2,3 per row), method 1 block (black / c0 - c1/4 / c0 / c1)
+    atc0 = struct.pack("<HHI", 0x7C00, 0x07E0, sum(((i % 4) << (2 * i)) for i in range(16)))
+    atc1 = struct.pack("<HHI", 0x8000 | 0x001F, 0xF800, sum(((i % 4) << (2 * i)) for i in range(16)))
+    out.append(("atc_rgb4_8x4", 8, 4, 35, atc0 + atc1))
+    alpha = bytes([255, 0]) + (sum(((i % 8) << (3 * i)) for i in range(16))).to_bytes(6, "little")
+    out.append(("atc_rgba8_4x4", 4, 4, 36, alpha + atc0))
+    out.append(("random_ATC_RGB4", 8, 8, 35, bytes(rnd.getrandbits(8) for _ in range(4 * 8))))
+    out.append(("random_ATC_RGBA8", 8, 8, 36, bytes(rnd.getrandbits(8) for _ in range(4 * 16))))
+    # PVRTC 4bpp 8x8 (2x2 blocks): every block A = opaque red, B = opaque blue; block (0,0) all weight 0, the others
+    # all weight 8 -> neighbours blend only through A/B, which are uniform: block 0 red, the rest blue
+    red, blue = 0x8000 | (31 << 10), 0x8000 | 31
+    out.append(("pvrtc4_solid_8x8", 8, 8, 33, pvrtc_block(0, red, blue) + pvrtc_block(0xFFFFFFFF, red, blue) * 3))
+    # punch-through block: modulation 2 everywhere -> alpha 0
+    out.append(("pvrtc4_punch_8x8", 8, 8, 33, pvrtc_block(0xAAAAAAAA, red, blue, 1) * 4))
+    out.append(("random_PVRTC_RGBA4", 16, 16, 33, bytes(rnd.getrandbits(8) for _ in range(16 * 8))))
+    out.append(("random_PVRTC_RGB4", 16, 8, 32, bytes(rnd.getrandbits(8) for _ in range(8 * 8))))
+    out.append(("random_PVRTC_RGBA2", 32, 16, 31, bytes(rnd.getrandbits(8) for _ in range(16 * 8))))
+    out.append(("random_PVRTC_RGB2", 16, 16, 30, bytes(rnd.getrandbits(8) for _ in range(8 * 8))))
+    return out
+
+
+def mobile_tex():
+    e = "<"
+    objs = [(10 + i, 0, tex_obj(e, n, wd, ht, fid, data)) for i, (n, wd, ht, fid, data) in enumerate(mobile_tex_blocks())]
+    return serialized(22, e, [(28, TEX_TREE)], objs)
+
+
 def crunch_legacy():
     e = "<"
     objs = [(10, 0, tex_obj(e, "legacy_DXT1", 12, 8, 28, crn("l_DXT1"))), (11, 0, tex_obj(e, "legacy_DXT5", 12, 8, 29, crn("l_DXT5")))]
@@ -665,7 +724,7 @@ def mesh_file():
 
 FILES = {"pcm16.fsb": fsb5_pcm16, "tt_v22.assets": v22, "tt_v22.assets.resS": resS, "tt_v22.resource": resource, "tt_bundle.unity3d": bundle,
          "notree_v17.assets": notree, "tt_v15_be.assets": v15_be, "tt_compressed_tex.assets": compressed_tex, "tt_crunch_legacy.assets": crunch_legacy,
-         "tt_mesh.assets": mesh_file}
+         "tt_mesh.assets": mesh_file, "tt_mobile_tex.assets": mobile_tex}
 
 
 def main():

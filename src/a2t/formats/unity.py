@@ -9,7 +9,7 @@
   object bytes stay raw.  Every object's bytes are kept raw when not fully consumed.
 * extraction: TextAsset -> child (text/bytes), Texture2D -> header fields + first mip as PNG child for
   Alpha8/R8/RGB24/RGBA32/ARGB32/BGRA32/RGB565/ARGB4444/RGBA4444/R16 + block-compressed DXT1/DXT3/DXT5/BC4/BC5/BC7/ETC/ETC2/EAC
-  and ASTC LDR (4x4..12x12)
+  and ASTC LDR (4x4..12x12), BC6H (clamped to 8-bit, HDR range reported), ATC RGB4/RGBA8, PVRTC 2/4bpp
   via ``a2t.texdecode``, crunched DXT1/DXT5/ETC_RGB4/ETC2_RGBA8 via ``a2t.crunch`` (Unity >= 2017.3 / ETC: Unity
   crunch layout, older DXT crunched: legacy Binomial layout) (else raw data child), resolving ``m_StreamData``
   against .resS siblings (bundle nodes or files next to the .assets); AudioClip -> resource (FSB5 etc.) child from
@@ -567,12 +567,23 @@ def _extract(rep, o, v, data_path, big, opts, uver=""):
         elif raw and isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0 and TEXTURE_FORMATS.get(fmt) in texdecode.FORMATS \
                 and len(raw) >= texdecode.data_size(TEXTURE_FORMATS[fmt], w, h) and w * h <= MAX_BLOCK_DECODE_PIXELS:
             fname = TEXTURE_FORMATS[fmt]
-            rgba = texdecode.decode(fname, w, h, raw)
-            png = encode_png_rgba(w, h, _flip(rgba, w, h))
-            ch = convert_child(png, f"{data_path}!/{label}.png", opts)
-            info.update(child=len(rep.children), detected=ch.format_id,
-                        png=f"first mip decoded from {fname} (pure-Python block decoder), flipped to top-down")
-            rep.children.append(ch)
+            try:
+                rgba = texdecode.decode(fname, w, h, raw)
+            except ValueError as ex:      # e.g. PVRTC with a non-power-of-two block grid
+                rgba = None
+                info["raw_data"] = f"kept raw ({ex})"
+            if rgba is not None:
+                png = encode_png_rgba(w, h, _flip(rgba, w, h))
+                ch = convert_child(png, f"{data_path}!/{label}.png", opts)
+                info.update(child=len(rep.children), detected=ch.format_id,
+                            png=f"first mip decoded from {fname} (pure-Python block decoder), flipped to top-down")
+                rep.children.append(ch)
+                if fname == "BC6H":
+                    info["hdr"] = {"png": "half-float RGB clamped to [0, 1] x 255 (no tone mapping; like UnityPy / "
+                                          "AssetStudio); exact values are in the raw block data"}
+                    if w * h <= 1024 * 1024:     # second pure-Python pass over the blocks
+                        lo, hi, clipped = texdecode.bc6h_range(w, h, raw)
+                        info["hdr"].update(min=lo, max=hi, texels_outside_0_1=clipped)
             if not isinstance(v.get("image data"), Blob) or not v["image data"].data:
                 rep.unparsed.append(Blob(raw, None, f"{label}: {fname} texture data incl. mips (streamed)"))
         elif raw:

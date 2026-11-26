@@ -53,7 +53,7 @@ def test_etc_and_eac():
 
 
 def test_short_data_and_unknown_format():
-    assert X.decode("PVRTC_RGB4", 4, 4, b"\0" * 8) is None
+    assert X.decode("ASTC_HDR_4x4", 4, 4, b"\0" * 16) is None and X.decode("NOPE", 4, 4, b"") is None
     with pytest.raises(ValueError):
         X.decode("DXT5", 8, 8, b"\0" * 63)
     assert X.data_size("DXT1", 5, 5) == 32 and X.data_size("ETC2_RGBA8", 4, 4) == 16
@@ -193,3 +193,76 @@ def test_astc_crosscheck_astcenc_and_texture2ddecoder():
     assert p.returncode == 0, p.stdout[-3000:] + p.stderr[-3000:]
     assert p.stdout.strip().endswith("OK 0") and p.stdout.count("identical to astcenc;") == 6
     assert "by more than 1" in p.stdout and all("(0 by more than 1)" in ln for ln in p.stdout.splitlines() if "ASTC_" in ln)
+
+
+# ---------------------------------------------------------------- BC6H / ATC / PVRTC (tt_mobile_tex.assets)
+MOBILE = {n: (w, h, f, d) for n, w, h, f, d in G.mobile_tex_blocks()}
+
+
+def test_bc6h_ramp_hdr_and_reserved_modes():
+    import struct as st
+    w, h, fid, d = MOBILE["bc6h_ramp_8x4"]
+    img = X.decode("BC6H", w, h, d)
+    assert px(img, 8, 0, 0) == (0, 0, 0, 255) and px(img, 8, 3, 3) == (255, 255, 255, 255)
+    halves = X._bc6h_half(d[:16])
+    assert halves[15] == (0x7BFF,) * 3                                   # endpoint 1023 -> max finite half (65504)
+    vals = [st.unpack("<e", hv[0].to_bytes(2, "little"))[0] for hv in halves]
+    assert vals == sorted(vals) and 0 < vals[5] < 1 < vals[10]           # ramp crosses into the HDR range
+    assert X._bc6h_half(d[16:]) == [(6215, 3115, 1565)] * 16             # 10-bit endpoints 200/100/50 -> halves
+    assert px(img, 8, 4, 0) == (1, 0, 0, 255)
+    lo, hi, clipped = X.bc6h_range(w, h, d)
+    assert lo == 0.0 and hi == 65504.0 and clipped == sum(v > 1 for v in vals)
+    # reserved 5-bit mode codes -> opaque black; signed decode of the same block keeps sign-magnitude halves
+    for code in (0b10011, 0b10111, 0b11011, 0b11111):
+        assert X.decode("BC6H", 4, 4, bytes([code]) + bytes(15)) == bytes((0, 0, 0, 255)) * 16
+    neg = X._bc6h_half(bytes.fromhex("03") + (0x3FF << 3).to_bytes(15, "little"), True)   # r0 = -1 (10-bit)
+    assert neg[0][0] & 0x8000 and X._bc6h(bytes.fromhex("03") + (0x3FF << 3).to_bytes(15, "little"), True)[0][0] == 0
+
+
+def test_atc_colour_methods_and_alpha():
+    w, h, fid, d = MOBILE["atc_rgb4_8x4"]
+    img = X.decode("ATC_RGB4", w, h, d)
+    assert [px(img, 8, x, 0) for x in range(4)] == [(255, 0, 0, 255), (159, 95, 0, 255), (95, 159, 0, 255), (0, 255, 0, 255)]
+    assert [px(img, 8, 4 + x, 1) for x in range(4)] == [(0, 0, 0, 255), (0, 0, 255, 255), (0, 0, 255, 255), (255, 0, 0, 255)]
+    w, h, fid, d = MOBILE["atc_rgba8_4x4"]
+    img = X.decode("ATC_RGBA8", w, h, d)
+    assert px(img, 4, 0, 0) == (255, 0, 0, 255) and px(img, 4, 1, 0)[3] == 0 and px(img, 4, 2, 0)[3] == 255 * 6 // 7
+    expl = bytes.fromhex("f0" * 8) + d[8:]                                 # explicit alpha: nibbles 0 / 15
+    img = X.decode("ATC_RGBA_EXPLICIT", 4, 4, expl)
+    assert px(img, 4, 0, 0) == (255, 0, 0, 0) and px(img, 4, 1, 0)[3] == 255
+
+
+def test_pvrtc_solid_punch_through_and_layout():
+    w, h, fid, d = MOBILE["pvrtc4_solid_8x8"]
+    img = X.decode("PVRTC_RGBA4", w, h, d)
+    assert px(img, 8, 0, 0) == (255, 0, 0, 255) and px(img, 8, 3, 3) == (255, 0, 0, 255)
+    assert px(img, 8, 4, 0) == (0, 0, 255, 255) and px(img, 8, 7, 7) == (0, 0, 255, 255)
+    img = X.decode("PVRTC_RGBA4", 8, 8, MOBILE["pvrtc4_punch_8x8"][3])
+    assert px(img, 8, 2, 5) == (127, 0, 127, 0)                           # weight 4/8, punch-through alpha 0
+    assert X._morton(1, 0, 2) == 2 and X._morton(0, 1, 2) == 1 and X._morton(3, 0, 1) == 3   # Z order, non-square
+    assert X.data_size("PVRTC_RGB2", 32, 16) == 4 * 4 * 8 and X.block_dims("PVRTC_RGBA2") == (8, 4)
+    with pytest.raises(ValueError):
+        X.decode("PVRTC_RGBA4", 12, 8, bytes(48))                          # 3x2 block grid: not a power of two
+    for name in ("random_PVRTC_RGBA2", "random_PVRTC_RGB2", "random_PVRTC_RGB4"):
+        w, h, fid, d = MOBILE[name]
+        assert len(X.decode({30: "PVRTC_RGB2", 31: "PVRTC_RGBA2", 32: "PVRTC_RGB4"}[fid], w, h, d)) == w * h * 4
+
+
+def test_unity_mobile_textures_become_png_children():
+    r = convert_file(os.path.join(S, "tt_mobile_tex.assets"))
+    assert r.format_id == "unity_serialized" and not r.errors
+    ex = {o["extracted"]["name"] if "name" in o["extracted"] else o["name"]: o["extracted"] for o in r.data["objects"]}
+    assert len(ex) == len(MOBILE) and all(e.get("detected") == "png" for e in ex.values())
+    assert ex["bc6h_ramp_8x4"]["format"] == "BC6H" and ex["bc6h_ramp_8x4"]["hdr"]["max"] == 65504.0
+    assert {e["format"] for e in ex.values()} == {"BC6H", "ATC_RGB4", "ATC_RGBA8", "PVRTC_RGBA4", "PVRTC_RGB4",
+                                                   "PVRTC_RGBA2", "PVRTC_RGB2"}
+    assert r.children[ex["pvrtc4_solid_8x8"]["child"]].summary["size"] == "8×8"
+
+
+def test_bc6h_atc_pvrtc_crosscheck():
+    if not os.path.exists(DEVPY) or subprocess.run([DEVPY, "-c", "import texture2ddecoder"], capture_output=True).returncode:
+        pytest.skip("dev venv with texture2ddecoder not available")
+    p = subprocess.run([DEVPY, os.path.join(ROOT, "tools", "crosscheck_bc6h_atc_pvrtc.py"), "1500"], capture_output=True,
+                       text=True, timeout=600)
+    assert p.returncode == 0, p.stdout[-3000:] + p.stderr[-3000:]
+    assert p.stdout.strip().endswith("OK 0") and "0 mismatches vs texture2ddecoder" in p.stdout
