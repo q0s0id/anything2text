@@ -36,7 +36,7 @@ iframe{width:100%;height:65vh;border:1px solid #ddd;background:#fff}
 <div id="drop">Drop a file here or click to choose<input type="file" id="file" hidden></div>
 <div class="row">Output: <select id="fmt"><option value="md">Markdown</option><option value="json">JSON</option><option value="html">HTML</option></select>
 <label><input type="checkbox" id="sum"> summary only</label>
-<label title="for password-protected Office files (.docx/.xlsx/.pptx and legacy .doc/.xls/.ppt); Office defaults are always tried">password <input type="password" id="pw" size="12" autocomplete="off"></label>
+<label title="for password-protected Office files (.docx/.xlsx/.pptx, .doc/.xls/.ppt) and PDFs; Office defaults are always tried">password <input type="password" id="pw" size="12" autocomplete="off"></label>
 <button id="go" disabled>Convert</button> <span id="status"></span></div>
 <div class="row" id="actions" hidden><b>Detected:</b> <span id="det"></span>
  <button id="copy">Copy</button> <button id="dl">Download</button></div>
