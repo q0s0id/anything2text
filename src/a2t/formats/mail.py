@@ -646,8 +646,16 @@ class Mime:
         part["child"] = len(self.rep.children)
         part["detected"] = ch.format_id
         self.rep.children.append(ch)
+        tn = {}
+        if ch.format_id == "tnef":  # Outlook winmail.dat: surface the encapsulated message + its attachments on the EML
+            m = ch.data.get("message", {})
+            tn = {"tnef": {"subject": m.get("envelope", {}).get("subject"), "message_class": m.get("envelope", {}).get("message_class"),
+                           "bodies": [x["path"] for x in m.get("bodies", [])],
+                           "attachments": [{"filename": x.get("filename"), "bytes": x.get("bytes"), "detected": x.get("detected")}
+                                           for x in m.get("attachments", [])]}}
+            part["tnef"] = tn["tnef"]
         self.attachments.append({"path": part["path"], "filename": part.get("filename") or name, "content_type": ctype,
-                                 "size": len(dec), "detected": ch.format_id, "child": part["child"],
+                                 "size": len(dec), "detected": ch.format_id, "child": part["child"], **tn,
                                  **({"content_id": part["content_id"]} if part.get("content_id") else {}),
                                  **({"inline": True} if part.get("disposition") == "inline" or part.get("content_id") else {})})
 
@@ -835,6 +843,10 @@ def convert_message(data: bytes, path: str, opts, rep: Report, start: int = 0, e
     rep.summary.update({"parts": mp.parts, "attachments": len(mp.attachments),
                         "body": pick_body(mp.bodies)["type"] if pick_body(mp.bodies) else None})
     rep.markdown_sections.append(("Message", message_markdown(msg, mp.bodies, mp.attachments)))
+    for a in mp.attachments:
+        if a.get("tnef") and a.get("child") is not None and a["child"] < len(rep.children):
+            inner = dict(rep.children[a["child"]].markdown_sections).get("Message", "")
+            rep.markdown_sections.append((f"Outlook TNEF ({a['filename']}, child #{a['child']})", inner))
     rep.markdown_sections.append(("MIME structure", "\n".join(mime_tree_lines(msg["body"]))))
     html = [b for b in mp.bodies if b["type"] == "html"]
     if html and pick_body(mp.bodies) is not html[0] and html[0]["doc"].get("links"):

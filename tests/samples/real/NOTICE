@@ -9,3 +9,4 @@ Full source URLs: see /workspace/a2t-realcorpus/NOTICE pattern (raw.githubuserco
 00_extras_action.blend, 34_animation_pointer_action.blend - KhronosGroup/glTF-Blender-IO tests/scenes (Blender 5.x, zstd + seek table), Apache-2.0
 poi-62815.xlsb, poi-testVarious.xlsb, poi-protected_passtika.xlsb (password "tika") - apache/poi test-data/spreadsheet/{62815,testVarious,protected_passtika}.xlsb, Apache-2.0
 calamine-formula_references.xlsb - tafia/calamine tests/formula_references.xlsb, MIT (c) calamine authors
+poi-bug52400-winmail-simple.dat, poi-quick-winmail.dat - apache/poi test-data/hmef/{bug52400-winmail-simple,quick-winmail}.dat, Apache-2.0

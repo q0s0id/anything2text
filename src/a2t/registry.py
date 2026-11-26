@@ -46,6 +46,7 @@ FORMAT_MODULES = [
     "a2t.formats.legacy_xls",
     "a2t.formats.legacy_ppt",
     "a2t.formats.mail",
+    "a2t.formats.tnef",
     "a2t.formats.rtf",
     "a2t.formats.epub",
     "a2t.formats.htmldoc",
