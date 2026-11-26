@@ -17,13 +17,14 @@ GROUPS = {
     "swf": {".swf"},
     "psd": {".psd", ".psb"},
     "pdf": {".pdf"},
+    "office": {".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp"},
     "media": {".gif", ".gz", ".ogg", ".wav", ".avi", ".jpg", ".png", ".mp3", ".flac", ".mp4", ".mov", ".flv", ".webm", ".opus", ".m4a",
               ".bz2", ".xz", ".tar", ".zip"},
     "android_ios_exec": {".apk", ".axml", ".dex", ".ipa", ".plist", ".bplist", ".mobileprovision", ".macho", ".elf", ".exe", ".dll", ".so"},
     "disc_db_text": {".iso", ".cso", ".zso", ".pbp", ".sfo", ".sqlite", ".json", ".jsonl", ".ndjson", ".csv", ".tsv", ".xml", ".ini",
                      ".toml", ".yml", ".md", ".txt", ".pem"},
 }
-SEEDS = {"q0": 1, "midi": 3, "flp": 1, "fla": 2, "swf": 1, "psd": 4, "pdf": 4}
+SEEDS = {"q0": 1, "midi": 3, "flp": 1, "fla": 2, "swf": 1, "psd": 4, "pdf": 4, "office": 3}
 
 
 def _cases(group):
