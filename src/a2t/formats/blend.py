@@ -7,17 +7,15 @@ a structural summary: datablocks by ID code with names, objects (type, parent, l
 (vertex/edge/face/loop counts), materials, scenes (frame range, fps, render size, camera), cameras, lights,
 actions (F-Curve RNA paths + keyframe counts), images (filepath, packed files -> child reports), collections, node
 trees, worlds, textures, brushes. Every block is kept as a raw blob (budgeted), so nothing is lost.
-gzip-compressed files are inflated; zstd (Blender 3.0+) needs ``compression.zstd`` / ``zstandard`` / the ``zstd``
-binary, otherwise the file is reported and kept raw.
+gzip-compressed files are inflated; zstd (Blender 3.0+, multi-frame + seek table) is decoded by the pure-Python
+``a2t.zstd`` (budgeted); undecodable streams are reported and kept raw.
 """
 from __future__ import annotations
 
 import gzip
 import io
 import re
-import shutil
 import struct
-import subprocess
 import zlib
 
 from .. import budget
@@ -47,26 +45,8 @@ ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 
 
 def _decompress_zstd(data):
-    """-> (bytes|None, how)."""
-    try:
-        from compression import zstd  # Python 3.14+
-        return zstd.decompress(data), "compression.zstd"
-    except ImportError:
-        pass
-    try:
-        import zstandard  # type: ignore
-        return zstandard.ZstdDecompressor().decompressobj().decompress(data), "zstandard"
-    except ImportError:
-        pass
-    exe = shutil.which("zstd")
-    if exe:
-        try:
-            p = subprocess.run([exe, "-d", "-c", "-q"], input=data, capture_output=True, timeout=120)
-            if p.returncode == 0 and len(p.stdout) <= budget.MAX_INFLATE_STREAM * 4:
-                return p.stdout, "zstd binary"
-        except (subprocess.TimeoutExpired, OSError):
-            pass
-    return None, None
+    """-> Inflated (pure-Python a2t.zstd, budgeted); raises ZstdError on damaged data."""
+    return budget.decompress_zstd(data)
 
 
 class SDNA:
@@ -265,7 +245,7 @@ class BlendConverter:
     description = ("Header (pointer size, endianness, version), BHead block list, SDNA (structs/fields/types), datablocks by "
                    "ID code, objects (type/parent/transforms/modifiers), meshes, materials, scenes (frames/fps/resolution), "
                    "cameras/lights, actions (F-Curve paths + keyframes), images (+ packed files as children); gzip "
-                   "inflated, zstd if a decoder is available.")
+                   "inflated, zstd decoded (pure Python).")
 
     def sniff(self, head, path):
         if head[:7] == b"BLENDER":
@@ -290,17 +270,26 @@ class BlendConverter:
                 rep.data["file"] = Blob(raw_in, 0, "compressed .blend")
                 return rep
         elif data[:4] == ZSTD_MAGIC:
-            out, how = _decompress_zstd(data)
-            if out is None:
-                rep.data["compression"] = {"type": "zstd", "compressed_bytes": len(data), "decoder": None}
-                rep.warn("zstd-compressed .blend (Blender 3.0+ 'Compress' option) but no zstd decoder is available "
-                         "(compression.zstd needs Python 3.14, zstandard module or zstd binary not installed); kept raw")
-                rep.summary.update({"compression": "zstd (not decoded)", "size": len(data)})
-                rep.data["file"] = Blob(data, 0, "zstd-compressed .blend")
+            from .. import zstd as _z
+            try:
+                out = _decompress_zstd(data)
+            except _z.ZstdError as e:
+                rep.errors.append({"converter": self.id, "error": f"zstd: {e}"})
+                rep.data["file"] = Blob(raw_in, 0, "zstd-compressed .blend (undecodable)")
                 return rep
-            rep.data["compression"] = {"type": "zstd", "compressed_bytes": len(data), "decompressed_bytes": len(out), "decoder": how}
-            budget.charge(len(out))
-            data = out
+            if out.budget_hit:
+                budget.note(rep, "blend zstd", out.cap, kept="compressed file")
+            comp = {"type": "zstd", "compressed_bytes": len(data), "decompressed_bytes": len(out), "decoder": "a2t.zstd (pure Python)"}
+            try:
+                fr = _z.frames(data)
+                comp["frames"] = sum(1 for f in fr if f["type"] == "zstd")
+                st = next((f["seek_table"] for f in fr if "seek_table" in f), None)
+                if st:
+                    comp["seek_table"] = {"frames": st["frames"], "checksums": st["checksums"]}
+            except _z.ZstdError:
+                pass
+            rep.data["compression"] = comp
+            data = bytes(out)
         if raw_in is not data:
             rep.data["compressed_file"] = Blob(raw_in, 0, "original compressed bytes")
         try:
@@ -514,21 +503,23 @@ class BlendConverter:
                 lights.append({"name": nm, "type": LA_TYPES.get(R.field(o, si, "type"), R.field(o, si, "type")),
                                "color": [R.field(o, si, k) for k in ("r", "g", "b")], "energy": R.field(o, si, "energy")})
             elif c == "AC":
-                fcs = []
-                for fb, fsi in R.walk_list(o, si, "curves", "FCurve"):
-                    fo = fb["data_off"]
-                    fcs.append({"rna_path": R.cstring_at(R.field(fo, fsi, "rna_path") or 0),
-                                "array_index": R.field(fo, fsi, "array_index"),
-                                "keyframes": R.field(fo, fsi, "totvert"),
-                                "group": None})
+                def _fc(fo, fsi):
+                    f = {"rna_path": R.cstring_at(R.field(fo, fsi, "rna_path") or 0),
+                         "array_index": R.field(fo, fsi, "array_index"),
+                         "keyframes": R.field(fo, fsi, "totvert")}
                     keys = self._keys(R, fo, fsi)
                     if keys:
-                        fcs[-1]["keys"] = keys
-                    fcs[-1].pop("group")
+                        f["keys"] = keys
+                    return f
+                fcs = [_fc(fb["data_off"], fsi) for fb, fsi in R.walk_list(o, si, "curves", "FCurve")]
                 ac = {"name": nm, "fcurves": fcs, "fcurve_count": len(fcs)}
                 if R.field(o, si, "layer_array") or R.field(o, si, "slot_array"):
-                    ac["layered_action"] = True
-                    rep.warn(f"action {nm}: Blender 4.4+ layered action (slots/strips); channelbag F-Curves not walked yet")
+                    ac.update(self._layered(R, o, si, _fc))
+                    if ac.get("channelbags"):
+                        # the legacy ``curves`` list Blender 4.4+ also writes holds only the first slot's F-Curves
+                        ac["legacy_fcurve_count"] = len(fcs)
+                        ac["fcurves"] = [dict(f, slot=cb.get("slot")) for cb in ac["channelbags"] for f in cb["fcurves"]]
+                        ac["fcurve_count"] = len(ac["fcurves"])
                 acts.append(ac)
             elif c == "IM":
                 im = {"name": nm, "filepath": R.first(o, si, ("filepath", "name")), "source": R.field(o, si, "source"),
@@ -552,6 +543,74 @@ class BlendConverter:
             S["scene"] = {k: scenes[0].get(k) for k in ("name", "frame_start", "frame_end", "fps", "resolution")}
         S.update({"objects": len(objs), "meshes": len(meshes), "actions": len(acts), "images": len(imgs),
                   "packed_files": sum(len(i["packed"]) for i in imgs)})
+
+    @staticmethod
+    def _ptrs(R, ptr, n, limit=4096):
+        """Array of ``n`` pointers stored in the block at ``ptr``."""
+        b = R.block_at(ptr) if ptr else None
+        if not b or not isinstance(n, int) or n <= 0:
+            return []
+        n = min(n, b["len"] // R.psize, limit)
+        return list(struct.unpack_from(R.end + ("Q" if R.psize == 8 else "I") * n, R.data, b["data_off"]))
+
+    def _layered(self, R, o, si, fc):
+        """Blender 4.4+ layered action: slots, layers/strips, channelbags (F-Curves per slot)."""
+        by = R.sdna.by_type
+        out = {"layered_action": True}
+        slots, handle_name = [], {}
+        ssi = by.get("ActionSlot")
+        for p in self._ptrs(R, R.field(o, si, "slot_array"), R.field(o, si, "slot_array_num")):
+            b = R.block_at(p)
+            if not b or ssi is None:
+                continue
+            ident = R.field(b["data_off"], ssi, "name") or R.field(b["data_off"], ssi, "identifier")
+            h = R.field(b["data_off"], ssi, "handle")
+            sl = {"identifier": ident, "id_type": ID_CODES.get((ident or "")[:2], (ident or "")[:2]) if ident else None,
+                  "display_name": ident[2:] if ident else None, "handle": h}
+            slots.append(sl)
+            handle_name[h] = ident
+        out["slots"] = slots
+        layers = []
+        lsi, stsi = by.get("ActionLayer"), by.get("ActionStrip")
+        for p in self._ptrs(R, R.field(o, si, "layer_array"), R.field(o, si, "layer_array_num")):
+            b = R.block_at(p)
+            if not b or lsi is None:
+                continue
+            lo = b["data_off"]
+            strips = []
+            for sp in self._ptrs(R, R.field(lo, lsi, "strip_array"), R.field(lo, lsi, "strip_array_num")):
+                sb = R.block_at(sp)
+                if sb and stsi is not None:
+                    so = sb["data_off"]
+                    strips.append({"type": {0: "keyframe"}.get(R.field(so, stsi, "strip_type"), R.field(so, stsi, "strip_type")),
+                                   "data_index": R.field(so, stsi, "data_index"),
+                                   "frame_start": R.field(so, stsi, "frame_start"), "frame_end": R.field(so, stsi, "frame_end"),
+                                   "frame_offset": R.field(so, stsi, "frame_offset")})
+            layers.append({"name": R.field(lo, lsi, "name"), "influence": R.field(lo, lsi, "influence"),
+                           "mix_mode": R.field(lo, lsi, "layer_mix_mode"), "strips": strips})
+        out["layers"] = layers
+        bags = []
+        kdsi = by.get("ActionStripKeyframeData")
+        cbsi = by.get("ActionChannelBag") or by.get("ActionChannelbag")
+        fsi = by.get("FCurve")
+        for kd_i, p in enumerate(self._ptrs(R, R.field(o, si, "strip_keyframe_data_array"), R.field(o, si, "strip_keyframe_data_array_num"))):
+            b = R.block_at(p)
+            if not b or kdsi is None or cbsi is None:
+                continue
+            for cp in self._ptrs(R, R.field(b["data_off"], kdsi, "channelbag_array"), R.field(b["data_off"], kdsi, "channelbag_array_num")):
+                cb = R.block_at(cp)
+                if not cb:
+                    continue
+                co = cb["data_off"]
+                h = R.field(co, cbsi, "slot_handle")
+                fl = []
+                for fp in self._ptrs(R, R.field(co, cbsi, "fcurve_array"), R.field(co, cbsi, "fcurve_array_num")):
+                    fbk = R.block_at(fp)
+                    if fbk and fsi is not None:
+                        fl.append(fc(fbk["data_off"], fsi))
+                bags.append({"strip_data": kd_i, "slot_handle": h, "slot": handle_name.get(h), "fcurves": fl})
+        out["channelbags"] = bags
+        return out
 
     def _keys(self, R, fo, fsi):
         bp = R.field(fo, fsi, "bezt")

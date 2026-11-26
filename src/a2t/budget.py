@@ -231,3 +231,15 @@ def take_child() -> bool:
         return False
     s.children += 1
     return True
+
+
+def decompress_zstd(data: bytes, max_out: int | None = None) -> Inflated:
+    """Pure-Python zstd (all frames, skippable frames skipped, checksums verified) with a budget.
+    Damaged data raises ``a2t.zstd.ZstdError`` (a ValueError)."""
+    from . import zstd
+    cap = inflate_cap(max_out)
+    try:
+        out = zstd.decompress(data, max_output=cap)
+    except zstd.ZstdBudgetError as e:
+        return _result(e.partial, cap, False, True, max_out=max_out)
+    return _result(out, cap, True, False, max_out=max_out)

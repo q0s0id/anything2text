@@ -127,13 +127,15 @@ GZ_OS = {0: "FAT", 1: "Amiga", 2: "VMS", 3: "Unix", 4: "VM/CMS", 5: "Atari TOS",
 @register
 class CompressedConverter:
     id = "compressed"
-    name = "Compressed stream (gzip / bzip2 / xz / lzma / zlib)"
-    extensions = (".gz", ".tgz", ".bz2", ".xz", ".lzma", ".z")
+    name = "Compressed stream (gzip / bzip2 / xz / lzma / zstd / zlib)"
+    extensions = (".gz", ".tgz", ".bz2", ".xz", ".lzma", ".z", ".zst", ".tzst", ".zstd")
     description = "Header fields (gzip: name, mtime, OS, comment, extra), every member, decompressed child report."
 
     def sniff(self, head, path):
         if head[:2] == b"\x1f\x8b" or head[:3] == b"BZh" or head[:6] == b"\xfd7zXZ\x00":
             return 0.9
+        if head[:4] == b"\x28\xb5\x2f\xfd" and not path.lower().endswith((".blend", ".blend1")):
+            return 0.85
         if head[:1] == b"\x5d" and path.lower().endswith(".lzma"):
             return 0.7
         return 0.0
@@ -144,6 +146,8 @@ class CompressedConverter:
         inner = base.rsplit(".", 1)[0] if "." in base else base + ".out"
         if base.lower().endswith(".tgz"):
             inner = base[:-4] + ".tar"
+        elif base.lower().endswith(".tzst"):
+            inner = base[:-5] + ".tar"
         if data[:2] == b"\x1f\x8b":
             members, out, pos = [], bytearray(), 0
             while pos < len(data) and data[pos:pos + 2] == b"\x1f\x8b":
@@ -211,9 +215,11 @@ class CompressedConverter:
             rep.data = {"container": "gzip", "members": members}
             payload = bytes(out)
         else:
-            kind = "bzip2" if data[:3] == b"BZh" else "xz" if data[:6] == b"\xfd7zXZ\x00" else "lzma"
+            kind = ("bzip2" if data[:3] == b"BZh" else "xz" if data[:6] == b"\xfd7zXZ\x00"
+                    else "zstd" if data[:4] == b"\x28\xb5\x2f\xfd" else "lzma")
             try:
-                payload = budget.decompress_bz2(data) if kind == "bzip2" else budget.decompress_lzma(data)
+                payload = (budget.decompress_bz2(data) if kind == "bzip2" else budget.decompress_zstd(data) if kind == "zstd"
+                           else budget.decompress_lzma(data))
             except Exception as ex:
                 rep.errors.append({"error": f"{kind} decompression failed: {ex}"})
                 rep.data = {"container": kind, "raw": Blob(data, 0)}
@@ -225,6 +231,12 @@ class CompressedConverter:
                 rep.data["truncated"] = True
                 rep.data["raw"] = Blob(data, 0, f"{kind} stream (not fully decompressed: budget)")
             payload = bytes(payload)
+            if kind == "zstd":
+                from .. import zstd as _z
+                try:
+                    rep.data["frames"] = _z.frames(data)[:64]
+                except _z.ZstdError:
+                    pass
             if kind == "bzip2":
                 rep.data["block_size_100k"] = int(chr(data[3])) if data[3:4].isdigit() else None
         rep.summary = {"container": rep.data["container"], "compressed_bytes": len(data), "decompressed_bytes": len(payload),

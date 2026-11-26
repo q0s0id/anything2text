@@ -121,12 +121,10 @@ def test_blend_gzip():
     assert r.data["compression"]["type"] == "gzip"
 
 
-def test_blend_zstd_without_decoder_kept_raw(monkeypatch):
-    from a2t.formats import blend
-    monkeypatch.setattr(blend, "_decompress_zstd", lambda d: (None, None))
+def test_blend_zstd_undecodable_kept_raw():
     data = b"\x28\xb5\x2f\xfd" + b"\0" * 40
     r = convert_bytes(data, "x.blend")
-    assert r.format_id == "blend" and r.data["file"].data == data and "zstd" in r.warnings[0]
+    assert r.format_id == "blend" and r.data["file"].data == data and "zstd" in r.errors[0]["error"]
 
 
 def test_blend_truncated_and_no_dna():

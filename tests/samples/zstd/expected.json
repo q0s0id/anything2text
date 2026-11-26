@@ -1,0 +1,30 @@
+{
+ "blender_seekable.zst": {
+  "sha256": "103607a42b4987e0400a9cbc66ec0768617a14e86a1385185464ae1102ab760a",
+  "size": 135000
+ },
+ "empty.zst": {
+  "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "size": 0
+ },
+ "random_raw.zst": {
+  "sha256": "27b6fd6c7a83567eb85e0ab6c508906f385e7eea9bcb40337420d69745c4b419",
+  "size": 40000
+ },
+ "rle.zst": {
+  "sha256": "08f166476de183f7a1b2874d544d37912aaf8d19b92013e1aafe233ba231024a",
+  "size": 300000
+ },
+ "skew_huf_4streams.zst": {
+  "sha256": "700a5dc2ac4f53feca01413e801558add927a092d8750d03a16b3453c512f56f",
+  "size": 150000
+ },
+ "text_l1.zst": {
+  "sha256": "04219848efcd9f50a0756b6f7a207e91698260efc886eeacf05c79daf219f93e",
+  "size": 172428
+ },
+ "text_l19_ck.zst": {
+  "sha256": "04219848efcd9f50a0756b6f7a207e91698260efc886eeacf05c79daf219f93e",
+  "size": 172428
+ }
+}

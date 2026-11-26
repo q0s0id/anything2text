@@ -211,7 +211,7 @@ class ZipArchive:
                 filt = lzma._decode_filter_properties(lzma.FILTER_LZMA1, props)
                 out = budget.decompress_lzma(raw[4 + ps:], fmt=lzma.FORMAT_RAW, filters=[filt])
             elif e.method == 93:
-                return None
+                out = budget.decompress_zstd(raw, max_out=e.usize if e.usize else None)
             else:
                 e.warnings.append(f"unsupported compression {METHODS.get(e.method, e.method)}")
                 return None

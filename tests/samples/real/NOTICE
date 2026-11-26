@@ -6,3 +6,4 @@ vector-mask.psd, 16bit5x5.psd - psd-tools/psd-tools tests/psd_files, MIT (c) psd
 issue9655_reduced.pdf, annotation-tx.pdf - mozilla/pdf.js test/pdfs, distributed in the Apache-2.0 pdf.js repo
 poi-shared_formulas.xlsx - apache/poi test-data/spreadsheet/shared_formulas.xlsx, Apache-2.0
 Full source URLs: see /workspace/a2t-realcorpus/NOTICE pattern (raw.githubusercontent.com/<repo>/<branch>/<path>).
+00_extras_action.blend, 34_animation_pointer_action.blend - KhronosGroup/glTF-Blender-IO tests/scenes (Blender 5.x, zstd + seek table), Apache-2.0

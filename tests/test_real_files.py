@@ -96,3 +96,20 @@ def test_real_samples_render_markdown():
         md = render(rep)
         assert md and len(md) > 100, f
         json.dumps(rep.to_dict() if hasattr(rep, "to_dict") else rep.data, default=str)
+
+
+def test_blend_5x_zstd_seekable_layered_actions():
+    """glTF-Blender-IO scenes saved by Blender 5.x: zstd (3 frames + seek table), layered actions."""
+    rep = conv("00_extras_action.blend")
+    c = rep.data["compression"]
+    assert c["type"] == "zstd" and c["frames"] == 3 and c["seek_table"]["frames"] == 3
+    assert rep.summary["version"].startswith("5.") and not rep.warnings and not rep.errors
+    cam = [a for a in rep.data["actions"] if a["name"] == "CameraAction"][0]
+    assert [s["identifier"] for s in cam["slots"]] == ["OBCamera", "CACamera"]
+    assert cam["fcurve_count"] == 4 and cam["legacy_fcurve_count"] == 2
+    assert {(f["slot"], f["rna_path"]) for f in cam["fcurves"]} >= {("CACamera", "lens"), ("OBCamera", '["prop_camera"]')}
+    rep = conv("34_animation_pointer_action.blend")
+    cube = [a for a in rep.data["actions"] if a["name"] == "CubeAction"][0]
+    bag = [b for b in cube["channelbags"] if b["slot"] == "OBCube"][0]
+    assert [f["rna_path"] for f in bag["fcurves"]][:3] == ["location"] * 3
+    assert cube["layers"][0]["strips"][0]["type"] == "keyframe"
