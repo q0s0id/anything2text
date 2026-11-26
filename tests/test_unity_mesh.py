@@ -59,6 +59,7 @@ def test_obj_text_lossless_and_topologies(rep):
     assert head[:4] == ["vertex", "position.x", "position.y", "position.z"] and "blend_indices.w" in head and "color.a" in head
     assert csv.splitlines()[6].endswith(",255,254,253,252")
     assert M.f32(0.1) == "0.1" and M.f32(1 / 3) == "0.33333333" and M.f32(2.0) == "2" and M.f32(5) == "5"
+    assert M.f32(50.0) == "50" and M.f32(1200.0) == "1200" and M.f32(1e-5) == "1e-05" and M.f32(3e20) == "3e+20"
 
 
 def test_strip_and_packed_meshes(rep):
@@ -86,6 +87,52 @@ def test_sprite_rect_pivot_settings_and_texture_ref(rep):
     assert rep.children[ex["mesh"]["child"]].summary["faces"] == 2
 
 
+SK = os.path.join(ROOT, "tests", "samples", "unity", "tt_skinned_mesh.assets")
+
+
+def test_skinned_mesh_bones_bind_poses_and_weights():
+    r = convert_file(SK)
+    assert not r.errors
+    ex = objs(r)["skinned"]["extracted"]
+    sk = ex["skin"]
+    assert [(b["index"], b["path"], b["name"]) for b in sk["bones"]] == [
+        (0, "root", "root"), (1, "root/arm", "arm"), (2, "root/arm/hand", "hand")]
+    assert sk["bones"][2]["bind_pose"] == [[1, 0, 0, -1], [0, 1, 0, -1], [0, 0, 1, 0], [0, 0, 0, 1]]
+    assert sk["root_bone_path"] == "root" and sk["weights_source"].startswith("m_Skin")
+    info, attrs, _ = M.decode_arrays(objs(r)["skinned"]["fields"], "2018.4.36f1")
+    assert attrs["blend_weight"][2] == (0.25, 0.25, 0.5, 0.0) and attrs["blend_indices"][2] == (0, 1, 2, 0)
+    csv = r.children[ex["vertices_csv_child"]].data["text"].splitlines()
+    head = csv[0].split(",")
+    assert "blend_weight.x" in head and "blend_indices.w" in head
+    row = dict(zip(head, csv[2].split(",")))
+    assert (row["blend_weight.x"], row["blend_weight.y"], row["blend_indices.y"]) == ("0.5", "0.5", "1")
+
+
+def test_skinned_mesh_blend_shapes_json_and_csv():
+    r = convert_file(SK)
+    ex = objs(r)["skinned"]["extracted"]
+    bs = ex["blend_shapes"]
+    assert (bs["channel_count"], bs["shape_count"], bs["vertex_deltas"]) == (2, 3, 3)
+    assert [(c["name"], [f["weight"] for f in c["frames"]]) for c in bs["channels"]] == [
+        ("blendShape.smile", [50.0, 100.0]), ("blendShape.squash", [100.0])]
+    assert bs["channels"][1]["frames"][0]["has_normals"] is True
+    csv = r.children[ex["blend_shapes_csv_child"]]
+    assert csv.format_id == "csv" and csv.data["header"][:4] == ["channel", "frame", "weight", "vertex"]
+    assert csv.data["rows"][1][:6] == ["blendShape.smile", "1", "100", "2", "0", "0.5"]
+    assert csv.data["rows"][2][4] == "-0.5" and csv.data["rows"][2][9] == "1"
+
+
+def test_skin_without_avatar_or_shapes():
+    v = {"m_Name": "s", "m_BindPose": [{f"e{i}{j}": float(i == j) for i in range(4) for j in range(4)}],
+         "m_BoneNameHashes": [123], "m_RootBoneNameHash": 0, "m_SubMeshes": [], "m_IndexBuffer": b"",
+         "m_VertexData": {"m_VertexCount": 0, "m_Channels": [], "m_DataSize": b""}}
+    info, _, _ = M.decode_mesh(v, "2018.4.1f1")
+    b = info["skin"]["bones"][0]
+    assert b["name_hash"] == 123 and "path" not in b and b["bind_pose"][3] == [0, 0, 0, 1]
+    assert "blend_shapes" not in info or not info["blend_shapes"]
+    assert M.blend_shape_csv(v) is None
+
+
 def test_hostile_vertex_data_is_reported_not_crashing():
     v = {"m_Name": "bad", "m_VertexData": {"m_VertexCount": 1000, "m_Channels": [{"stream": 0, "offset": 0, "format": 0, "dimension": 3}],
                                           "m_DataSize": b"\0" * 10}, "m_SubMeshes": [], "m_IndexBuffer": b""}
@@ -101,7 +148,7 @@ def test_crosscheck_with_unitypy():
         pytest.skip("dev venv with UnityPy not available")
     real = {"xinzexi_2_n_tex": 2, "atlas_test": 7, "banner_1": 1}     # Mesh + Sprite objects per corpus file
     present = [f for f in real if os.path.exists(os.path.join(REAL, f))]
-    files = [S] + [os.path.join(REAL, f) for f in present]
+    files = [S, SK] + [os.path.join(REAL, f) for f in present]
     p = subprocess.run([DEVPY, os.path.join(ROOT, "tools", "crosscheck_unity_mesh.py")] + files, capture_output=True, text=True, timeout=600)
     assert p.returncode == 0, p.stdout[-3000:] + p.stderr[-3000:]
-    assert p.stdout.strip().splitlines()[-1] == f"OK {4 + sum(real[f] for f in present)}"
+    assert p.stdout.strip().splitlines()[-1] == f"OK {5 + sum(real[f] for f in present)}"

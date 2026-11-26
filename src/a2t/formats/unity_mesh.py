@@ -10,6 +10,10 @@
   quads kept as quads, lines/points listed.
 * ``m_CompressedMesh`` (PackedBitVectors: vertices, UVs (+ m_UVInfo), normals + signs, tangents + signs, float colours,
   bone weights/indices, triangles).
+* skinning: bone weights / indices from the 2019+ vertex channels, Unity < 2019 ``m_Skin`` (BoneWeights4) or the
+  compressed mesh; bones (name hashes, paths resolved through an Avatar's ``m_TOS`` when one is in the file, bind
+  poses as 4x4 row-major matrices), root bone hash; blend shapes (``m_Shapes`` channels -> frames with weights and
+  vertex ranges in the JSON, every vertex delta in a separate CSV via ``blend_shape_csv``).
 * Output: JSON summary (layout, streams, channels with value ranges, submeshes, bounds) + an OBJ text (positions,
   first UV set, normals; ``g submesh_N`` groups; coordinates exactly as stored: Unity is left-handed, nothing is
   mirrored) + a CSV with every decoded channel per vertex (raw stored values; normalised ints not rescaled).
@@ -89,6 +93,9 @@ def f32(x):
     for p in range(1, 10):
         s = "%.*g" % (p, x)
         if struct.pack("<f", float(s)) == want:
+            if "e" in s and 1e-4 <= abs(float(s)) < 1e16:   # '5e+01' -> '50' (same value, no exponent)
+                s = repr(float(s))
+                s = s[:-2] if s.endswith(".0") else s
             return s
     return repr(x)
 
@@ -370,9 +377,9 @@ def _ranges(attrs):
     return out
 
 
-def decode_mesh(v, uver, e="<", stream_data=None, kind="Mesh"):
+def decode_mesh(v, uver, e="<", stream_data=None, kind="Mesh", bone_names=None):
     """Mesh (or SpriteRenderData) type-tree dict -> (info dict, obj text | None, csv text | None)."""
-    info, attrs, fg = decode_arrays(v, uver, e, stream_data)
+    info, attrs, fg = decode_arrays(v, uver, e, stream_data, bone_names)
     vc = info.get("vertex_count") or 0
     obj = csv = None
     if attrs.get("position") and vc <= MAX_TEXT_VERTICES:
@@ -385,7 +392,7 @@ def decode_mesh(v, uver, e="<", stream_data=None, kind="Mesh"):
     return info, obj, csv
 
 
-def decode_arrays(v, uver, e="<", stream_data=None):
+def decode_arrays(v, uver, e="<", stream_data=None, bone_names=None):
     """-> (info dict, {semantic: list of tuples}, face groups [(submesh, topology, primitives)])."""
     info = {}
     vd = v.get("m_VertexData") if isinstance(v.get("m_VertexData"), dict) else {}
@@ -417,6 +424,9 @@ def decode_arrays(v, uver, e="<", stream_data=None):
         arr = v.get(key)
         if sem not in attrs and isinstance(arr, list) and arr and isinstance(arr[0], dict):
             attrs[sem] = [tuple(a.get(c, 0.0) for c in "xyzw" if c in a) for a in arr]
+    sw = skin_weights(v) if "blend_weight" not in attrs else None
+    if sw:
+        attrs["blend_weight"], attrs["blend_indices"] = sw
     cm = v.get("m_CompressedMesh")
     cindices = None
     if isinstance(cm, dict) and int(v.get("m_MeshCompression") or 0) or (isinstance(cm, dict) and not attrs
@@ -466,10 +476,120 @@ def decode_arrays(v, uver, e="<", stream_data=None):
     for k in ("m_BindPose", "m_BoneNameHashes"):
         if isinstance(v.get(k), list) and v[k]:
             info[k[2:].lower() + "_count"] = len(v[k])
-    sh = v.get("m_Shapes")
-    if isinstance(sh, dict) and isinstance(sh.get("shapes"), list) and sh["shapes"]:
-        info["blend_shapes"] = len(sh["shapes"])
+    sk = skin_info(v, bone_names)
+    if sk:
+        info["skin"] = sk
+    bs = blend_shapes(v)
+    if bs:
+        info["blend_shapes"] = bs
     return info, attrs, fg
+
+
+MAX_BONES = 4096
+MAX_SHAPE_ROWS = 2_000_000
+
+
+def _vec3(d):
+    return tuple(d.get(c, 0.0) for c in "xyz") if isinstance(d, dict) else (0.0, 0.0, 0.0)
+
+
+def skin_weights(v):
+    """Unity < 2019 ``m_Skin`` (vector<BoneWeights4>) -> (weights, indices) tuples per vertex, or None."""
+    sk = v.get("m_Skin")
+    if not (isinstance(sk, list) and sk and isinstance(sk[0], dict)):
+        return None
+    return ([tuple(float(b.get(f"weight[{k}]", 0.0)) for k in range(4)) for b in sk],
+            [tuple(int(b.get(f"boneIndex[{k}]", 0)) for k in range(4)) for b in sk])
+
+
+def skin_info(v, bone_names=None):
+    """Bones (index, name hash, resolved Avatar path, bind pose 4x4 row-major), root bone hash, skin source."""
+    bp = v.get("m_BindPose") if isinstance(v.get("m_BindPose"), list) else []
+    hs = v.get("m_BoneNameHashes") if isinstance(v.get("m_BoneNameHashes"), list) else []
+    out = {}
+    n = max(len(bp), len(hs))
+    if n:
+        bones = []
+        for i in range(min(n, MAX_BONES)):
+            b = {"index": i}
+            if i < len(hs):
+                b["name_hash"] = hs[i]
+                if bone_names and hs[i] in bone_names:
+                    b["path"] = bone_names[hs[i]]
+                    b["name"] = bone_names[hs[i]].rsplit("/", 1)[-1]
+            if i < len(bp) and isinstance(bp[i], dict):
+                b["bind_pose"] = [[bp[i].get(f"e{r}{c}") for c in range(4)] for r in range(4)]
+            bones.append(b)
+        out["bones"] = bones
+        if n > MAX_BONES:
+            out["bones_truncated"] = f"{n} bones, first {MAX_BONES} listed"
+    rh = v.get("m_RootBoneNameHash")
+    if isinstance(rh, int) and (rh or n):
+        out["root_bone_name_hash"] = rh
+        if bone_names and rh in bone_names:
+            out["root_bone_path"] = bone_names[rh]
+    if skin_weights(v):
+        out["weights_source"] = "m_Skin (BoneWeights4 per vertex; blend_weight / blend_indices in the vertex CSV)"
+    vb = v.get("m_VariableBoneCountWeights")
+    if isinstance(vb, dict) and isinstance(vb.get("m_Data"), (list, dict)) and vb["m_Data"]:
+        d = vb["m_Data"]
+        out["variable_bone_count_weights"] = d.get("count") if isinstance(d, dict) else len(d)
+    return out
+
+
+def blend_shapes(v):
+    """``m_Shapes`` (Unity 5+: vertices / shapes / channels / fullWeights) -> channel / frame summary."""
+    sh = v.get("m_Shapes")
+    if not isinstance(sh, dict):
+        return None
+    shapes = sh.get("shapes") if isinstance(sh.get("shapes"), list) else []
+    chans = sh.get("channels") if isinstance(sh.get("channels"), list) else []
+    weights = sh.get("fullWeights") if isinstance(sh.get("fullWeights"), list) else []
+    verts = sh.get("vertices") if isinstance(sh.get("vertices"), list) else []
+    if not (shapes or chans):
+        return None
+    out = {"channel_count": len(chans), "shape_count": len(shapes), "vertex_deltas": len(verts), "channels": []}
+    for c in chans:
+        if not isinstance(c, dict):
+            continue
+        fi, fc = int(c.get("frameIndex") or 0), int(c.get("frameCount") or 0)
+        frames = []
+        for k in range(fi, fi + fc):
+            sp = shapes[k] if 0 <= k < len(shapes) and isinstance(shapes[k], dict) else {}
+            frames.append({"shape": k, "weight": weights[k] if 0 <= k < len(weights) else None,
+                           "first_vertex": sp.get("firstVertex"), "vertex_count": sp.get("vertexCount"),
+                           "has_normals": sp.get("hasNormals"), "has_tangents": sp.get("hasTangents")})
+        out["channels"].append({"name": c.get("name"), "name_hash": c.get("nameHash"), "frames": frames})
+    return out
+
+
+def blend_shape_csv(v):
+    """Per blend-shape-frame vertex deltas as CSV text (channel, frame, weight, vertex index, position / normal /
+    tangent deltas), or None."""
+    sh = v.get("m_Shapes")
+    if not isinstance(sh, dict) or not isinstance(sh.get("vertices"), list) or not sh["vertices"]:
+        return None
+    shapes = sh.get("shapes") if isinstance(sh.get("shapes"), list) else []
+    weights = sh.get("fullWeights") if isinstance(sh.get("fullWeights"), list) else []
+    verts = sh["vertices"]
+    L = ["channel,frame,weight,vertex,dx,dy,dz,dnx,dny,dnz,dtx,dty,dtz"]
+    rows = 0
+    for c in sh.get("channels") or []:
+        if not isinstance(c, dict):
+            continue
+        fi, fc = int(c.get("frameIndex") or 0), int(c.get("frameCount") or 0)
+        name = str(c.get("name", "")).replace('"', '""')
+        for f, k in enumerate(range(fi, fi + fc)):
+            sp = shapes[k] if 0 <= k < len(shapes) and isinstance(shapes[k], dict) else {}
+            a = int(sp.get("firstVertex") or 0)
+            w = weights[k] if 0 <= k < len(weights) else ""
+            for bv in verts[a:a + int(sp.get("vertexCount") or 0)]:
+                if not isinstance(bv, dict) or rows >= MAX_SHAPE_ROWS:
+                    continue
+                vals = _vec3(bv.get("vertex")) + _vec3(bv.get("normal")) + _vec3(bv.get("tangent"))
+                L.append(f'"{name}",{f},{_fmt_num(w) if w != "" else ""},{bv.get("index")},' + ",".join(_fmt_num(x) for x in vals))
+                rows += 1
+    return "\n".join(L) + "\n" if rows else None
 
 
 def _aabb(a):

@@ -3,7 +3,8 @@
     /workspace/a2t-devvenv/bin/python tools/crosscheck_unity_mesh.py FILE...
 
 For every Mesh and Sprite object: vertex count, positions, normals, colours, every UV set, tangents, blend
-weights/indices and per-submesh triangles must match (floats compared as float32). Prints one line per object and
+weights/indices and per-submesh triangles must match (floats compared as float32); for Meshes also bind poses,
+bone name hashes, root bone hash and blend-shape channels / frame weights / delta counts. Prints one line per object and
 "OK n" / "FAIL n"; exit status 1 on any mismatch.
 """
 import os
@@ -51,6 +52,33 @@ def ours(path):
     return out
 
 
+def skin_problems(m, info):
+    """Bind poses, bone name hashes, root hash and blend-shape channels / frames / deltas vs UnityPy's Mesh object."""
+    probs = []
+    bones = (info.get("skin") or {}).get("bones") or []
+    ref_bp = list(getattr(m, "m_BindPose", None) or [])
+    if len(ref_bp) != sum(1 for b in bones if "bind_pose" in b):
+        probs.append("bind_pose count")
+    for b, r in zip(bones, ref_bp):
+        if [f32(x) for row in b.get("bind_pose", []) for x in row] != [f32(getattr(r, f"e{i}{j}")) for i in range(4) for j in range(4)]:
+            probs.append(f"bind_pose[{b['index']}]")
+            break
+    hs = list(getattr(m, "m_BoneNameHashes", None) or [])
+    if hs != [b.get("name_hash") for b in bones if "name_hash" in b]:
+        probs.append("bone_name_hashes")
+    rh = getattr(m, "m_RootBoneNameHash", None)
+    if rh and (info.get("skin") or {}).get("root_bone_name_hash") != rh:
+        probs.append("root_bone_name_hash")
+    sh = getattr(m, "m_Shapes", None)
+    if sh is not None and getattr(sh, "channels", None):
+        bs = info.get("blend_shapes") or {}
+        mine = [(c["name"], [(f["shape"], f32(f["weight"])) for f in c["frames"]]) for c in bs.get("channels", [])]
+        ref = [(c.name, [(k, f32(sh.fullWeights[k])) for k in range(c.frameIndex, c.frameIndex + c.frameCount)]) for c in sh.channels]
+        if mine != ref or bs.get("vertex_deltas") != len(sh.vertices):
+            probs.append("blend_shapes")
+    return probs
+
+
 def main(files):
     bad = n = 0
     for f in files:
@@ -85,6 +113,8 @@ def main(files):
                 mt = [list(fl) for _, topo, fl in fg]
                 if [list(map(tuple, t)) for t in tris] != mt:
                     probs.append("triangles")
+            if cls == "Mesh":
+                probs += skin_problems(data, info)
             ok = not probs
             bad += not ok
             print(f"{'ok  ' if ok else 'BAD '} {os.path.basename(f)} {cls} {fields.get('m_Name')!r}: {info['vertex_count']} vertices, "

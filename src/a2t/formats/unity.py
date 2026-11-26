@@ -14,7 +14,8 @@
   crunch layout, older DXT crunched: legacy Binomial layout) (else raw data child), resolving ``m_StreamData``
   against .resS siblings (bundle nodes or files next to the .assets); AudioClip -> resource (FSB5 etc.) child from
   ``m_Resource`` (.resource) or inline ``m_AudioData``; Mesh / Sprite (``m_RD``) -> vertex channels, indices,
-  submeshes, bounds as JSON + OBJ / vertex CSV children via ``unity_mesh``; Sprite rect / pivot / texture
+  submeshes, bounds as JSON + OBJ / vertex CSV children via ``unity_mesh`` (+ skinning: bone weights, bones with
+  bind poses and Avatar-resolved names, blend shapes + blend-shape delta CSV child); Sprite rect / pivot / texture
   reference + PNG crop of its texture / SpriteAtlas page (``unity_sprite``); SpriteAtlas render-data summary.
 """
 from __future__ import annotations
@@ -63,6 +64,18 @@ INLINE_ARRAY = 4096  # primitive arrays longer than this are kept as raw bytes (
 SIBLINGS: contextvars.ContextVar = contextvars.ContextVar("unity_siblings", default=None)
 # path_id -> (w, h, RGBA bottom-up) | None for textures used by Sprites / SpriteAtlases of the file being converted
 _SPRITE_TEX: contextvars.ContextVar = contextvars.ContextVar("unity_sprite_tex", default=None)
+# bone name hash (CRC32 of the transform path) -> path, from the Avatars' m_TOS of the file being converted
+_BONE_NAMES: contextvars.ContextVar = contextvars.ContextVar("unity_bone_names", default=None)
+
+
+def _avatar_names(decoded):
+    names = {}
+    for o, v in decoded:
+        if o["class"] == "Avatar" and isinstance(v, dict) and isinstance(v.get("m_TOS"), dict):
+            for kv in v["m_TOS"].get("$map", []):
+                if isinstance(kv, list) and len(kv) == 2 and isinstance(kv[0], int) and isinstance(kv[1], str):
+                    names.setdefault(kv[0], kv[1])
+    return names
 
 
 def _remember(o, w, h, rgba):
@@ -617,9 +630,14 @@ def _extract(rep, o, v, data_path, big, opts, uver=""):
             if res is not None:
                 stream = res[sd["offset"]:sd["offset"] + sd["size"]]
                 rep.unparsed.append(Blob(stream, None, f"{label}: vertex data (streamed from {sd.get('path')})"))
-        m, obj, csv = unity_mesh.decode_mesh(v, uver, ">" if big else "<", stream)
+        m, obj, csv = unity_mesh.decode_mesh(v, uver, ">" if big else "<", stream, bone_names=_BONE_NAMES.get())
         info.update(m)
         _mesh_children(rep, info, label, obj, csv, data_path, opts)
+        bcsv = unity_mesh.blend_shape_csv(v)
+        if bcsv:
+            ch = convert_child(bcsv.encode(), f"{data_path}!/{label}.blendshapes.csv", opts)
+            info["blend_shapes_csv_child"] = len(rep.children)
+            rep.children.append(ch)
     elif cls == "Sprite" and isinstance(v, dict):
         info = {"kind": "Sprite"}
         info.update(unity_mesh.sprite_info(v))
@@ -935,6 +953,7 @@ class UnitySerializedConverter:
                     except (KeyError, TypeError, IndexError):
                         pass
         tok = _SPRITE_TEX.set({pid: None for pid in _sprite_textures(decoded)})
+        tok_b = _BONE_NAMES.set(_avatar_names(decoded))
         try:
             for o, v in decoded:
                 if o["path_id"] in container:
@@ -952,6 +971,7 @@ class UnitySerializedConverter:
             texcache = _SPRITE_TEX.get()
         finally:
             _SPRITE_TEX.reset(tok)
+            _BONE_NAMES.reset(tok_b)
         _sprite_images(rep, decoded, texcache, path, big, opts, h.get("unity_version") or "")
         names = {o["path_id"]: (o["class"], o.get("name")) for o in objs}
         for info in extracted:   # same-file PPtrs (sprite -> texture / atlas) get the target's class + name

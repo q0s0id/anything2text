@@ -20,6 +20,9 @@
   m_AtlasTags / m_SpriteAtlas) cropped plain, packed with flip H / flip V / rotate 180 / rotate 90, fractional rect,
   split alpha, tight mesh (one triangle), via SpriteAtlas PPtr and via atlas tag, external texture; SpriteAtlas with
   m_RenderDataMap (pair<GUID, SInt64> keys)
+* tt_skinned_mesh.assets  v17 / Unity 2018.4: Mesh "skinned" (m_Skin BoneWeights4 with 1-3 influences, 3 bind poses,
+  bone name hashes + root hash, blend shapes: 2 channels / 3 frames with position + normal deltas) + Avatar m_TOS
+  (hash -> transform path) so bone names resolve
 * tt_crunch_legacy.assets  v17 / Unity 2017.1: DXT1Crunched + DXT5Crunched in the legacy (Binomial v1.04) layout
 * tt_mesh.assets       v22 / Unity 2020.3 type trees (written by a generic tree serializer): Mesh "mixed" (two vertex
   streams, Float/Float16/UNorm8/UNorm16/UInt8 channels, 32-bit indices, triangles + quads (baseVertex) + lines
@@ -822,9 +825,81 @@ def sprite_crop_file():
                       externals=("other.assets",))
 
 
+# ---------------------------------------------------------------- skinned mesh (Unity 2018.4: m_Skin, bind poses, blend shapes)
+V3 = {n: _vec(n) for n in ("vertex", "normal", "tangent")}
+SHAPES_NODE = N("BlendShapeData", "m_Shapes", -1, 0, [
+    V("vertices", N("BlendShapeVertex", "data", 40, 0, [_vec("vertex"), _vec("normal"), _vec("tangent"), N("unsigned int", "index", 4)])),
+    V("shapes", N("MeshBlendShape", "data", 12, 0, [N("unsigned int", "firstVertex", 4), N("unsigned int", "vertexCount", 4),
+                                                    N("bool", "hasNormals", 1), N("bool", "hasTangents", 1, AL)])),
+    V("channels", N("MeshBlendShapeChannel", "data", -1, 0, [S("name"), N("unsigned int", "nameHash", 4),
+                                                              N("int", "frameIndex", 4), N("int", "frameCount", 4)])),
+    V("fullWeights", N("float", "data", 4))])
+BONEWEIGHTS = N("BoneWeights4", "data", 32, 0, [N("float", f"weight[{i}]", 4) for i in range(4)]
+                + [N("int", f"boneIndex[{i}]", 4) for i in range(4)])
+_mt = MESH_TREE[5]
+MESH_TREE_2018 = N("Mesh", "Base", -1, 0, [_mt[0], _mt[1], SHAPES_NODE, _mt[2], V("m_BoneNameHashes", N("unsigned int", "data", 4)),
+                                           N("unsigned int", "m_RootBoneNameHash", 4)] + _mt[3:9]
+                   + [V("m_Skin", BONEWEIGHTS)] + _mt[9:])
+AVATAR_TREE = N("Avatar", "Base", -1, 0, [S("m_Name"), N("unsigned int", "m_AvatarSize", 4), N("map", "m_TOS", -1, 0, [
+    N("Array", "Array", -1, 0, [N("int", "size", 4), N("pair", "data", -1, 0, [N("unsigned int", "first", 4), S("second")])], arr=1)])])
+BONE_PATHS = ("root", "root/arm", "root/arm/hand")
+
+
+def _mat(tx=0.0, ty=0.0, tz=0.0):
+    m = {f"e{r}{c}": float(r == c) for r in range(4) for c in range(4)}
+    m.update(e03=tx, e13=ty, e23=tz)
+    return m
+
+
+def skinned_mesh(e):
+    import zlib
+    pos = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 1.0, 0.0), (0.0, 1.0, 0.0)]
+    uv = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    s0 = b"".join(struct.pack(e + "3f", *p) for p in pos)
+    data = s0 + bytes((-len(s0)) % 16) + b"".join(struct.pack(e + "2f", *t) for t in uv)
+    skin = [((1.0, 0.0, 0.0, 0.0), (0, 0, 0, 0)), ((0.5, 0.5, 0.0, 0.0), (0, 1, 0, 0)),
+            ((0.25, 0.25, 0.5, 0.0), (0, 1, 2, 0)), ((0.0, 0.0, 0.0, 1.0), (0, 0, 0, 2))]
+    shapes = {"vertices": [{"vertex": dict(zip("xyz", (0.0, 0.25, 0.0))), "normal": dict(zip("xyz", (0.0, 0.0, 0.0))),
+                            "tangent": dict(zip("xyz", (0.0, 0.0, 0.0))), "index": 2},
+                           {"vertex": dict(zip("xyz", (0.0, 0.5, 0.0))), "normal": dict(zip("xyz", (0.0, 0.0, 0.0))),
+                            "tangent": dict(zip("xyz", (0.0, 0.0, 0.0))), "index": 2},
+                           {"vertex": dict(zip("xyz", (-0.5, 0.0, 0.0))), "normal": dict(zip("xyz", (0.0, 0.0, 1.0))),
+                            "tangent": dict(zip("xyz", (0.0, 0.0, 0.0))), "index": 3}],
+              "shapes": [{"firstVertex": 0, "vertexCount": 1, "hasNormals": False, "hasTangents": False},
+                         {"firstVertex": 1, "vertexCount": 1, "hasNormals": False, "hasTangents": False},
+                         {"firstVertex": 2, "vertexCount": 1, "hasNormals": True, "hasTangents": False}],
+              "channels": [{"name": "blendShape.smile", "nameHash": zlib.crc32(b"blendShape.smile"), "frameIndex": 0, "frameCount": 2},
+                           {"name": "blendShape.squash", "nameHash": zlib.crc32(b"blendShape.squash"), "frameIndex": 2, "frameCount": 1}],
+              "fullWeights": [50.0, 100.0, 100.0]}
+    v = {"m_Name": "skinned", "m_SubMeshes": [_sub(0, 6, 0, 0, 0, 4)], "m_Shapes": shapes,
+         "m_BindPose": [_mat(), _mat(-1.0), _mat(-1.0, -1.0)], "m_BoneNameHashes": [zlib.crc32(p.encode()) for p in BONE_PATHS],
+         "m_RootBoneNameHash": zlib.crc32(b"root"), "m_MeshCompression": 0, "m_IsReadable": True,
+         "m_KeepVertices": False, "m_KeepIndices": False, "m_IndexFormat": 0, "m_IndexBuffer": list(struct.pack(e + "6H", 0, 1, 2, 2, 3, 0)),
+         "m_Skin": [{**{f"weight[{i}]": w[i] for i in range(4)}, **{f"boneIndex[{i}]": b[i] for i in range(4)}} for w, b in skin],
+         "m_VertexData": {"m_VertexCount": 4, "m_Channels": _channels({0: (0, 0, 0, 3), 4: (1, 0, 0, 2)}), "m_DataSize": data},
+         "m_CompressedMesh": _empty_cm(), "m_LocalAABB": _box((0.5, 0.5, 0), (0.5, 0.5, 0)), "m_MeshUsageFlags": 0,
+         "m_StreamData": {"offset": 0, "size": 0, "path": ""}}
+    w = W(e); ser(MESH_TREE_2018, v, w)
+    return bytes(w.b)
+
+
+def avatar_obj(e):
+    import zlib
+    v = {"m_Name": "rig", "m_AvatarSize": 0, "m_TOS": [[0, ""]] + [[zlib.crc32(p.encode()), p] for p in BONE_PATHS]}
+    w = W(e); ser(AVATAR_TREE, v, w)
+    return bytes(w.b)
+
+
+def skinned_file():
+    e = "<"
+    return serialized(17, e, [(43, MESH_TREE_2018), (90, AVATAR_TREE)], [(1, 0, skinned_mesh(e)), (2, 1, avatar_obj(e))],
+                      uver="2018.4.36f1")
+
+
 FILES = {"pcm16.fsb": fsb5_pcm16, "tt_v22.assets": v22, "tt_v22.assets.resS": resS, "tt_v22.resource": resource, "tt_bundle.unity3d": bundle,
          "notree_v17.assets": notree, "tt_v15_be.assets": v15_be, "tt_compressed_tex.assets": compressed_tex, "tt_crunch_legacy.assets": crunch_legacy,
-         "tt_mesh.assets": mesh_file, "tt_mobile_tex.assets": mobile_tex, "tt_sprite_crop.assets": sprite_crop_file}
+         "tt_mesh.assets": mesh_file, "tt_mobile_tex.assets": mobile_tex, "tt_sprite_crop.assets": sprite_crop_file,
+         "tt_skinned_mesh.assets": skinned_file}
 
 
 def main():
