@@ -124,7 +124,79 @@ def _entry_store(b, off):
             "self_hash": f"0x{f[22]:08x}", "key": key.decode("utf-8", "replace")}
 
 
-def _block(rep, data, path):
+_BLOCK_SIZES = {1: 36, 2: 256, 3: 1024, 4: 4096, 6: 104, 7: 48}
+MAX_FOLLOW = 2000
+
+
+def _read_addr(dirpath, addr, size, cache):
+    """Read `size` bytes of a stream stored at a cache address (data_N block file or external f_XXXXXX file)."""
+    if not addr or size <= 0 or not dirpath:
+        return None, "no address"
+    fn = os.path.join(dirpath, addr["file"])
+    if fn not in cache:
+        try:
+            with open(fn, "rb") as fh:
+                cache[fn] = fh.read()
+        except OSError:
+            cache[fn] = None
+    b = cache[fn]
+    if b is None:
+        return None, f"{addr['file']} not found next to this file"
+    if addr["file_type"] == "external":
+        return b[:size], None
+    bs = _BLOCK_SIZES.get(int(addr["raw"], 16) >> 28 & 7)
+    if not bs:
+        return None, "unknown block size"
+    off = 8192 + addr["start_block"] * bs
+    if off + size > len(b) or size > addr["blocks"] * bs:
+        return None, f"stream runs past {addr['file']} / its {addr['blocks']} block(s)"
+    return b[off:off + size], None
+
+
+def _follow_streams(rep, entries, path, opts):
+    """For EntryStores: decode stream 0 (HttpResponseInfo) and emit stream 1 (body) as a child, from sibling files."""
+    dirpath = os.path.dirname(path) if path and os.path.isfile(path) else None
+    if not dirpath:
+        return
+    cache = {}
+    for e in entries[:MAX_FOLLOW]:
+        notes = {}
+        for i, (addr, size) in enumerate(zip(e["data_addr"], e["data_size"])):
+            if not addr or size <= 0:
+                continue
+            b, why = _read_addr(dirpath, addr, size, cache)
+            if b is None:
+                notes[f"stream_{i}"] = why
+                continue
+            if i == 0:
+                hi = parse_http_response_info(b)
+                if hi:
+                    certs = hi.pop("_certs", [])
+                    hi["certificate_chain"] = _certs_info(certs)
+                    e["http_response_info"] = hi
+                    continue
+            nm = os.path.basename(e["key"].split(" ")[-1].split("?")[0].rstrip("/")) or "body"
+            ch = convert_child(b, f"{path}!/block{e['block']}_stream{i}_{nm[:60]}", opts)
+            rep.children.append(ch)
+        if notes:
+            e["stream_notes"] = notes
+
+
+def _certs_info(certs):
+    chain = []
+    for der in certs:
+        try:
+            from .android import parse_cert
+            c = parse_cert(der)
+        except Exception as ex:  # noqa: BLE001
+            c = {"error": f"{type(ex).__name__}: {ex}"}
+        c = dict(c) if isinstance(c, dict) else {"value": c}
+        c["der"] = Blob(der, None, "X.509 certificate (DER)")
+        chain.append(c)
+    return chain
+
+
+def _block(rep, data, path, opts=None):
     f = struct.unpack_from("<IIhhiii4i", data, 0)
     hdr = {"magic": f"0x{f[0]:08x}", "version": f"{f[1] >> 16}.{f[1] & 0xFFFF}", "this_file": f[2], "next_file": f[3],
            "entry_size": f[4], "num_entries": f[5], "max_entries": f[6], "empty": list(f[7:11])}
@@ -147,14 +219,17 @@ def _block(rep, data, path):
             if off + 256 <= len(data):
                 e = _entry_store(data, off)
                 e["block"] = u
-                if 0 < e["key_len"] < (1 << 20):
+                k = e["key"]
+                if 0 < e["key_len"] < (1 << 20) and (e["key_len"] <= 160 or e["long_key"]) and k and "\ufffd" not in k \
+                        and all(c >= " " for c in k[:160]):
                     entries.append(e)
+    _follow_streams(rep, entries, path, opts)
     rep.data = {"kind": "block_file", "header": hdr, "used_blocks": used[:100000], "entries": entries}
     rep.summary = {"kind": f"Chromium disk cache block file ({es}-byte blocks)", "version": hdr["version"],
                    "num_entries": f[5], "used_blocks": len(used), "entries_decoded": len(entries)}
     if entries:
-        rep.markdown_sections.append(("Entries", "| block | key | created | sizes |\n|---|---|---|---|\n" + "\n".join(
-            f"| {e['block']} | {esc(e['key'][:200])} | {e['creation_time']} | {e['data_size']} |" for e in entries[:2000])))
+        rep.markdown_sections.append(("Entries", "| block | key | created | sizes | http |\n|---|---|---|---|---|\n" + "\n".join(
+            f"| {e['block']} | {esc(e['key'][:200])} | {e['creation_time']} | {e['data_size']} | {esc((e.get('http_response_info') or {}).get('status_line') or '')} |" for e in entries[:2000])))
     rep.unparsed.append(Blob(data, 0, "block file (header decoded; block contents raw)"))
 
 
@@ -177,7 +252,7 @@ class ChromiumBlockFileConverter:
         if m == INDEX_MAGIC:
             _index(rep, data)
         else:
-            _block(rep, data, path)
+            _block(rep, data, path, opts)
 
 
 SIMPLE_INITIAL, SIMPLE_EOF = 0xFCFB6D1BA7725C30, 0xF4FA6F45970D41D8
@@ -223,8 +298,13 @@ class ChromiumSimpleCacheConverter:
             end = end - found
             sz = f[3]
             sha = 32 if rec["has_key_sha256"] and not streams else 0
-            start = max(pos, end - sz - sha)
-            body = data[start:end - sha] if sz else b""
+            if streams:  # stream 1 (body) runs from the end of the key to its EOF record; its stream_size is often 0
+                start = pos
+                if sz and sz != end - pos:
+                    rec["note"] = f"stream_size {sz} differs from the stored span {end - pos}"
+            else:
+                start = max(pos, end - sz - sha)
+            body = data[start:end - sha]
             if sha:
                 rec["key_sha256"] = data[end - sha:end].hex()
             streams.append({"start": start, "size": len(body), "body": body})
@@ -236,11 +316,74 @@ class ChromiumSimpleCacheConverter:
         if pos < (streams[0]["start"] if streams else len(data)):
             rep.unparsed.append(Blob(data[pos:streams[0]["start"] if streams else len(data)], pos, "bytes between key and streams"))
         for nm, s in zip(names, streams):
-            if s["size"]:
-                ch = convert_child(s["body"], f"{path}!/{nm}", opts)
-                rep.children.append(ch)
+            if not s["size"]:
+                continue
+            if nm == "stream_0_headers":
+                hi = parse_http_response_info(s["body"])
+                if hi:
+                    certs = hi.pop("_certs", [])
+                    hi["certificate_chain"] = _certs_info(certs)
+                    rep.data["http_response_info"] = hi
+                    rep.data["stream_0_raw"] = Blob(s["body"], s["start"], "HttpResponseInfo pickle (decoded above)")
+                    continue
+            ch = convert_child(s["body"], f"{path}!/{nm}", opts)
+            rep.children.append(ch)
         rep.data["streams"] = [{"name": n, "offset": s["start"], "size": s["size"]} for n, s in zip(names, streams)]
         rep.summary = {"key": rep.data["key"][:300], "version": ver, "streams": [s["size"] for s in streams]}
+        hi = rep.data.get("http_response_info")
+        if hi:
+            rep.summary["http_status"] = hi.get("status_line")
+            rep.summary["content_type"] = next((v for k, v in hi.get("headers", []) if k.lower() == "content-type"), None)
+            enc = next((v.strip() for k, v in hi.get("headers", []) if k.lower() == "content-encoding"), None)
+            if enc:
+                rep.summary["content_encoding"] = enc
+                if enc == "br":
+                    rep.warn("body is Brotli-compressed (content-encoding: br): no stdlib decoder, body kept as stored")
+            rep.markdown_sections.append(("HTTP response headers", "```\n" + "\n".join([hi.get("status_line") or ""] + [f"{k}: {v}" for k, v in hi.get("headers", [])]) + "\n```"))
+        if not streams and klen == 0 and len(data) <= 64:
+            rep.summary["kind"] = "Simple Cache fake index file (real index lives in index-dir/the-real-index)"
+
+
+def parse_http_response_info(b):
+    """net::HttpResponseInfo pickle (Chromium cache stream 0): flags, timestamps, raw headers, certificate chain."""
+    if len(b) < 32:
+        return None
+    psize, flags = struct.unpack_from("<Ii", b, 0)
+    h = b.find(b"HTTP/", 8, 96)
+    if h < 0 or h < 12:
+        return None
+    hlen, = struct.unpack_from("<i", b, h - 4)
+    if hlen <= 0 or h + hlen > len(b):
+        return None
+    pre = b[8:h - 4]
+    out = {"payload_size": psize, "flags": f"0x{flags & 0xFFFFFFFF:08x}", "version": flags & 0xFF}
+    if len(pre) % 8 == 4:
+        out["extra_flags"] = f"0x{struct.unpack_from('<I', pre, 0)[0]:08x}"
+        pre = pre[4:]
+    times = [struct.unpack_from("<q", pre, i)[0] for i in range(0, len(pre) - 7, 8)]
+    out["times"] = [{"raw": t, "utc": _win_time(t)} for t in times]
+    for nm, t in zip(("request_time", "response_time", "original_response_time"), times):
+        out[nm] = _win_time(t)
+    raw = b[h:h + hlen].split(b"\0")
+    out["status_line"] = raw[0].decode("latin-1")
+    out["headers"] = [list(x.decode("latin-1").split(":", 1)) if b":" in x else [x.decode("latin-1"), ""] for x in raw[1:] if x]
+    p = (h + hlen + 3) & ~3
+    certs = []
+    if p + 8 <= len(b):
+        n, = struct.unpack_from("<i", b, p)
+        q = p + 4
+        if 0 < n <= 16:
+            for _ in range(n):
+                if q + 4 > len(b):
+                    break
+                ln, = struct.unpack_from("<i", b, q)
+                if not (0 < ln <= len(b) - q - 4) or b[q + 4] != 0x30:
+                    break
+                certs.append(b[q + 4:q + 4 + ln])
+                q = (q + 4 + ln + 3) & ~3
+    out["certificates"] = len(certs)
+    out["_certs"] = certs
+    return out
 
 
 # --------------------------------------------------------------------------------- Firefox cache2

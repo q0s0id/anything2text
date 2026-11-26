@@ -52,9 +52,14 @@ def test_chromium_index_and_block_files():
     d = conv("chromium_cache/data_1")
     e = d.data["entries"]
     assert [x["key"] for x in e] == ["1/0/_dk_https://q0id.com https://q0id.com https://q0id.com/logo.png", "https://q0id.com/app.js"]
-    assert e[0]["data_size"][:2] == [310, 1500] and e[0]["data_addr"][1]["file"] == "f_000005"
+    assert e[0]["data_size"][:2] == [len(G.H1), len(G.PNG_BODY)] and e[0]["data_addr"][1]["file"] == "f_000005"
     assert e[1]["creation_time"] == "2024-01-17T21:21:00Z"
     assert "https://q0id.com/app.js" in render(d)
+    # streams followed into sibling data_2 (headers) / f_000005 (external body) / data_1 block 2 (small body)
+    assert e[0]["http_response_info"]["headers"][0] == ["content-type", "image/png"]
+    assert e[1]["http_response_info"]["extra_flags"] == "0x00000006" and len(e[1]["http_response_info"]["times"]) == 3
+    assert [c.format_id for c in d.children] == ["png", "generic"]
+    assert "q0id cache sample" in json.dumps(d.children[1].to_json())
     z = conv("chromium_cache/data_0")
     assert z.summary["used_blocks"] == 2 and z.data["header"]["entry_size"] == 36
 
@@ -62,9 +67,24 @@ def test_chromium_index_and_block_files():
 def test_simple_cache_entry():
     r = conv("simple_cache/0123456789abcdef_0")
     assert r.format_id == "chromium_simple_cache" and not r.errors and not r.unparsed
-    assert r.data["key"].endswith("/style.css") and [s["size"] for s in r.data["streams"]] == [24, 40]
+    assert r.data["key"].endswith("/style.css") and [s["size"] for s in r.data["streams"]] == [24, 108]
     assert r.data["eof_records"][0]["has_key_sha256"] and r.data["eof_records"][0]["key_sha256"]
     assert "#ff8800" in json.dumps(r.children[0].to_json())
+    hi = r.data["http_response_info"]
+    assert hi["status_line"] == "HTTP/1.1 200 OK" and hi["request_time"] == "2024-01-17T21:20:00Z"
+    assert r.summary["content_type"] == "text/css" and "Content-Type: text/css" in render(r)
+
+
+def test_http_response_info_cert_chain():
+    from a2t.formats.browser import parse_http_response_info
+    fake_der = bytes([0x30, 0x03, 0x02, 0x01, 0x05])
+    hi = parse_http_response_info(G.http_pickle("HTTP/1.1 404", ["x:y"], [G.T0, G.T0], certs=[fake_der, fake_der]))
+    assert hi["status_line"] == "HTTP/1.1 404" and hi["headers"] == [["x", "y"]] and hi["_certs"] == [fake_der, fake_der]
+
+
+def test_simple_cache_fake_index():
+    r = convert_bytes(bytes.fromhex("305c72a71b6dfbfc") + (9).to_bytes(4, "little") + bytes(12), "Cache_Data/index")
+    assert r.format_id == "chromium_simple_cache" and "fake index" in r.summary["kind"] and not r.errors
 
 
 def test_firefox_cache2_entry():
