@@ -127,8 +127,8 @@ GZ_OS = {0: "FAT", 1: "Amiga", 2: "VMS", 3: "Unix", 4: "VM/CMS", 5: "Atari TOS",
 @register
 class CompressedConverter:
     id = "compressed"
-    name = "Compressed stream (gzip / bzip2 / xz / lzma / zstd / zlib)"
-    extensions = (".gz", ".tgz", ".bz2", ".xz", ".lzma", ".z", ".zst", ".tzst", ".zstd")
+    name = "Compressed stream (gzip / bzip2 / xz / lzma / zstd / brotli / zlib)"
+    extensions = (".gz", ".tgz", ".bz2", ".xz", ".lzma", ".z", ".zst", ".tzst", ".zstd", ".br")
     description = "Header fields (gzip: name, mtime, OS, comment, extra), every member, decompressed child report."
 
     def sniff(self, head, path):
@@ -138,6 +138,15 @@ class CompressedConverter:
             return 0.85
         if head[:1] == b"\x5d" and path.lower().endswith(".lzma"):
             return 0.7
+        if path.lower().endswith(".br"):  # Brotli has no magic: try the first bytes
+            from .. import brotli as _b
+            try:
+                _b.decompress(head, max_output=4096)
+                return 0.8
+            except _b.BrotliBudgetError:
+                return 0.8
+            except _b.BrotliError as e:
+                return 0.6 if len(head) >= 65536 and "truncated" in str(e) else 0.4
         return 0.0
 
     def convert(self, data, path, opts) -> Report:
@@ -148,7 +157,31 @@ class CompressedConverter:
             inner = base[:-4] + ".tar"
         elif base.lower().endswith(".tzst"):
             inner = base[:-5] + ".tar"
-        if data[:2] == b"\x1f\x8b":
+        is_br = (base.lower().endswith(".br") and data[:2] != b"\x1f\x8b" and data[:3] != b"BZh"
+                 and data[:6] != b"\xfd7zXZ\x00" and data[:4] != b"\x28\xb5\x2f\xfd")
+        if is_br:
+            from .. import brotli as _b
+            try:
+                payload = budget.decompress_brotli(data)
+            except _b.BrotliError as ex:
+                rep.errors.append({"error": f"brotli decompression failed: {ex}"})
+                rep.data = {"container": "brotli", "raw": Blob(data, 0, "undecodable Brotli stream")}
+                return rep
+            rep.data = {"container": "brotli"}
+            try:
+                rep.data["window_bits"] = _b.window_bits(data)
+            except _b.BrotliError:
+                pass
+            if payload.truncated:
+                budget.note(rep, "decompressed bytes per stream / per conversion", payload.cap, inflated=len(payload),
+                            kept="partial payload converted; whole compressed stream kept raw")
+                rep.data["truncated"] = True
+                rep.data["raw"] = Blob(data, 0, "brotli stream (not fully decompressed: budget)")
+            elif payload.unused_data:
+                rep.warn(f"{len(payload.unused_data)} byte(s) after the end of the Brotli stream")
+                rep.unparsed.append(Blob(payload.unused_data, len(data) - len(payload.unused_data), "bytes after the Brotli stream"))
+            payload = bytes(payload)
+        elif data[:2] == b"\x1f\x8b":
             members, out, pos = [], bytearray(), 0
             while pos < len(data) and data[pos:pos + 2] == b"\x1f\x8b":
                 h = {"offset": pos}

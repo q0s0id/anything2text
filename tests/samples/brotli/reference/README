@@ -1,0 +1,3 @@
+Brotli reference test vectors from https://github.com/google/brotli/tree/master/tests/testdata
+Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors. MIT License (see the brotli repository LICENSE).
+Fetched by tools/gen_brotli_samples.py --fetch-reference; expected.json holds size + SHA-256 of the originals.

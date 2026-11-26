@@ -128,15 +128,14 @@ def test_ttf_and_woff():
     assert "vendor name='q0s'" in rep.data["woff"]["metadata_xml"]
 
 
-def test_woff2_without_brotli_keeps_raw():
+def test_woff2_placeholder_stream_kept_raw():
+    # tiny.woff2 has a valid header + directory but a placeholder (non-Brotli) stream: reported, kept raw
     rep = conv(F, "tiny.woff2")
     assert rep.format_id == "font" and rep.summary["tables"] == 8
     tags = [t["tag"] for t in rep.data["table_directory"]]
     assert tags[:2] == ["cmap", "head"] and "kern" in tags
-    try:
-        import brotli  # noqa: F401
-    except ImportError:
-        assert any("brotli" in w for w in rep.warnings) and len(rep.data["file"]) == os.path.getsize(os.path.join(F, "tiny.woff2"))
+    assert any("Brotli" in w for w in rep.warnings) and len(rep.data["file"]) == os.path.getsize(os.path.join(F, "tiny.woff2"))
+    assert rep.data["woff2"]["brotli"].startswith("undecodable")
 
 
 def test_real_system_font_if_present():

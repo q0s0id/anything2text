@@ -25,6 +25,73 @@ from .psp import lz4_block_decompress
 MOZ_MAGIC = b"mozLz40\0"
 
 
+def _content_encoding(headers):
+    """Content-Encoding header value from [[name, value], ...] or raw HTTP header text; None when absent."""
+    if isinstance(headers, str):
+        headers = [ln.split(":", 1) for ln in headers.splitlines() if ":" in ln]
+    for kv in headers or ():
+        if len(kv) == 2 and kv[0].strip().lower() == "content-encoding" and kv[1].strip():
+            return kv[1].strip()
+    return None
+
+
+def decode_content(body, encoding):
+    """Undo an HTTP Content-Encoding chain ("br", "gzip", "deflate", "zstd", "identity", or "gzip, br" -> decoded
+    right to left). -> (decoded bytes or None, info dict). Budgeted (a2t.budget); Brotli via the pure-Python
+    decoder when the brotli module is absent."""
+    import zlib
+    from .. import budget
+    from .. import brotli as _br
+    from .. import zstd as _zs
+    codings = [c.strip().lower() for c in encoding.split(",") if c.strip()]
+    info = {"content_encoding": encoding, "encoded_bytes": len(body)}
+    out = body
+    for c in reversed(codings):
+        try:
+            if c in ("identity", "none"):
+                continue
+            if c == "br":
+                r = budget.decompress_brotli(out)
+            elif c in ("gzip", "x-gzip"):
+                r = budget.inflate(out, 31)
+            elif c == "deflate":  # RFC says zlib-wrapped; some servers send raw deflate
+                try:
+                    r = budget.inflate(out, 15, strict=True)
+                except zlib.error:
+                    r = budget.inflate(out, -15)
+            elif c == "zstd":
+                r = budget.decompress_zstd(out)
+            else:
+                info["error"] = f"unsupported content-encoding {c!r}"
+                return None, info
+        except (zlib.error, _br.BrotliError, _zs.ZstdError, ValueError) as e:
+            info["error"] = f"{c}: {e}"
+            return None, info
+        if r.truncated:
+            info["truncated"] = True
+        out = bytes(r)
+    info["decoded_bytes"] = len(out)
+    return out, info
+
+
+def _body_child(rep, body, encoding, child_path, opts):
+    """Convert a cached HTTP body as a child: decoded first when the response's Content-Encoding has no magic of
+    its own (br, deflate, chains containing them); the stored bytes stay in the input file and the decode is noted
+    in ``rep.data['content_decoding']``."""
+    codings = {c.strip().lower() for c in (encoding or "").split(",") if c.strip()}
+    # gzip / zstd bodies carry their own magic: the child converter shows their headers + inner child itself
+    if codings - {"identity", "none", "gzip", "x-gzip", "zstd"}:
+        dec, info = decode_content(body, encoding)
+        rep.data.setdefault("content_decoding", []).append(info)
+        if dec is not None:
+            if info.get("truncated"):
+                from .. import budget
+                budget.note(rep, "decoded HTTP body", budget.MAX_INFLATE_STREAM, kept="partial body converted")
+            return convert_child(dec, child_path, opts)
+        rep.warn(f"body could not be decoded (content-encoding: {encoding}): {info.get('error')}; converted as stored")
+    return convert_child(body, child_path, opts)
+
+
 @register
 class MozLz4Converter:
     id = "mozlz4"
@@ -176,7 +243,8 @@ def _follow_streams(rep, entries, path, opts):
                     e["http_response_info"] = hi
                     continue
             nm = os.path.basename(e["key"].split(" ")[-1].split("?")[0].rstrip("/")) or "body"
-            ch = convert_child(b, f"{path}!/block{e['block']}_stream{i}_{nm[:60]}", opts)
+            enc = _content_encoding(e.get("http_response_info", {}).get("headers")) if i == 1 else None
+            ch = _body_child(rep, b, enc, f"{path}!/block{e['block']}_stream{i}_{nm[:60]}", opts)
             rep.children.append(ch)
         if notes:
             e["stream_notes"] = notes
@@ -315,18 +383,19 @@ class ChromiumSimpleCacheConverter:
         names = ["stream_1_body", "stream_0_headers"] if len(streams) == 2 else [f"stream_{i}" for i in range(len(streams))]
         if pos < (streams[0]["start"] if streams else len(data)):
             rep.unparsed.append(Blob(data[pos:streams[0]["start"] if streams else len(data)], pos, "bytes between key and streams"))
-        for nm, s in zip(names, streams):
-            if not s["size"]:
-                continue
-            if nm == "stream_0_headers":
+        for nm, s in zip(names, streams):  # headers first: the body may need their Content-Encoding
+            if nm == "stream_0_headers" and s["size"]:
                 hi = parse_http_response_info(s["body"])
                 if hi:
                     certs = hi.pop("_certs", [])
                     hi["certificate_chain"] = _certs_info(certs)
                     rep.data["http_response_info"] = hi
                     rep.data["stream_0_raw"] = Blob(s["body"], s["start"], "HttpResponseInfo pickle (decoded above)")
-                    continue
-            ch = convert_child(s["body"], f"{path}!/{nm}", opts)
+        for nm, s in zip(names, streams):
+            if not s["size"] or (nm == "stream_0_headers" and "http_response_info" in rep.data):
+                continue
+            enc = _content_encoding(rep.data.get("http_response_info", {}).get("headers")) if nm == "stream_1_body" else None
+            ch = _body_child(rep, s["body"], enc, f"{path}!/{nm}", opts)
             rep.children.append(ch)
         rep.data["streams"] = [{"name": n, "offset": s["start"], "size": s["size"]} for n, s in zip(names, streams)]
         rep.summary = {"key": rep.data["key"][:300], "version": ver, "streams": [s["size"] for s in streams]}
@@ -337,8 +406,8 @@ class ChromiumSimpleCacheConverter:
             enc = next((v.strip() for k, v in hi.get("headers", []) if k.lower() == "content-encoding"), None)
             if enc:
                 rep.summary["content_encoding"] = enc
-                if enc == "br":
-                    rep.warn("body is Brotli-compressed (content-encoding: br): no stdlib decoder, body kept as stored")
+                if rep.data.get("content_decoding"):
+                    rep.summary["body_decoded_bytes"] = rep.data["content_decoding"][-1].get("decoded_bytes")
             rep.markdown_sections.append(("HTTP response headers", "```\n" + "\n".join([hi.get("status_line") or ""] + [f"{k}: {v}" for k, v in hi.get("headers", [])]) + "\n```"))
         if not streams and klen == 0 and len(data) <= 64:
             rep.summary["kind"] = "Simple Cache fake index file (real index lives in index-dir/the-real-index)"
@@ -457,12 +526,12 @@ class FirefoxCache2Converter:
         if not m:
             raise ValueError("not a Firefox cache2 entry (metadata offset/version check failed)")
         body = data[:m["content_size"]]
-        if body:
-            ch = convert_child(body, f"{path}!/content", opts)
-            rep.children.append(ch)
-            m["content_detected"] = ch.format_id
         rep.data = m
         rh = next((v for k, v in m["elements"] if k == "response-head"), None)
+        if body:
+            ch = _body_child(rep, body, _content_encoding(rh) if rh else None, f"{path}!/content", opts)
+            rep.children.append(ch)
+            m["content_detected"] = ch.format_id
         rep.summary = {"key": m["key"][:300], "content_size": m["content_size"], "fetch_count": m["fetch_count"],
                        "elements": [k for k, _ in m["elements"]], "content_detected": m.get("content_detected")}
         if rh:

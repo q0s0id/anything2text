@@ -5,8 +5,8 @@ Table directory (tag, checksum + verification, offset, length), head, hhea, maxp
 vendor, fsType embedding, Unicode/codepage ranges, metrics), post (italic angle, glyph names for v2),
 cmap (subtables, format, coverage: mapped code points, ranges, Unicode blocks summary), kern (format 0 pairs)
 and GPOS presence for kerning, CFF name. WOFF tables are zlib-inflated and decoded the same way; WOFF2
-needs Brotli, which is not in the standard library: the header + table directory are decoded and the
-compressed stream is kept raw unless the ``brotli`` module happens to be importable.
+tables are Brotli-decoded by the pure-Python ``a2t.brotli`` (the ``brotli`` module is used when installed) and
+decoded the same way, except the transformed glyf/loca/hmtx streams (kept raw); undecodable streams stay raw.
 """
 from __future__ import annotations
 
@@ -336,8 +336,8 @@ class FontConverter:
     name = "TrueType / OpenType / WOFF font"
     extensions = (".ttf", ".otf", ".ttc", ".otc", ".woff", ".woff2", ".dfont")
     description = ("Table directory with checksums, name strings, OS/2, head/hhea/maxp (glyph count), post, cmap coverage "
-                   "(ranges, Unicode blocks), kern pairs / GPOS, variable axes; TTC collections; WOFF inflated; WOFF2 header "
-                   "(Brotli payload kept raw without the brotli module).")
+                   "(ranges, Unicode blocks), kern pairs / GPOS, variable axes; TTC collections; WOFF inflated; WOFF2 "
+                   "Brotli stream decoded (pure-Python a2t.brotli) -> tables (glyf/loca/hmtx transforms kept raw).")
 
     def sniff(self, head, path):
         m = head[:4]
@@ -449,23 +449,35 @@ class FontConverter:
                 e["transformLength"], p = b128(p)
             dirs.append(e)
         hdr["compressed_stream"] = {"offset": p, "length": ctot}
+        from .. import budget
+        from .. import brotli as _br
         try:
-            import brotli  # type: ignore
-            raw = brotli.decompress(data[p:p + ctot])
+            raw = budget.decompress_brotli(data[p:p + ctot])
+        except _br.BrotliError as ex:
+            raw = None
+            rep.warn(f"WOFF2 Brotli stream could not be decoded ({ex}); header + table directory decoded, "
+                     "compressed stream kept raw")
+            hdr["brotli"] = f"undecodable: {ex}"
+            rep.markdown_sections.append(("Tables (WOFF2 directory)", table(dirs, opts)))
+        if raw is not None:
+            if raw.truncated:
+                budget.note(rep, "WOFF2 Brotli stream", raw.cap, kept="partial tables")
+            hdr["brotli"] = {"decompressed_bytes": len(raw)}
+            raw = bytes(raw)
             q, tables = 0, {}
             for e in dirs:
                 ln = e.get("transformLength", e["length"])
                 tables[e["tag"]] = raw[q:q + ln]
                 q += ln
+            if q != len(raw):
+                rep.warn(f"WOFF2 table directory accounts for {q} bytes, Brotli stream gave {len(raw)}")
+            # glyf/loca (transform 0) and hmtx (transform 1) are stored transformed: kept out of the sfnt decode
             D, s = decode_sfnt({k: v for k, v in tables.items() if k not in ("glyf", "loca", "hmtx")}, rep, opts, dirs)
+            if "glyf" in tables:
+                s["outlines"] = "TrueType (glyf; WOFF2-transformed stream kept raw)"
             rep.data.update(D)
             rep.summary.update(s)
             _md(rep, D, opts)
-        except ImportError:
-            rep.warn("WOFF2 tables are Brotli-compressed and the brotli module is not available (not in the standard library); "
-                     "header + table directory decoded, compressed stream kept raw")
-            hdr["brotli"] = "not available"
-            rep.markdown_sections.append(("Tables (WOFF2 directory)", table(dirs, opts)))
         rep.data.update({"woff2": hdr, "table_directory": dirs, "file": Blob(data, 0, "WOFF2 file")})
         rep.summary.update({"kind": f"WOFF2 ({hdr['flavor']})", "tables": len(dirs)})
         return rep

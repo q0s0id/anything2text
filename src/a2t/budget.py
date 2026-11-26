@@ -243,3 +243,45 @@ def decompress_zstd(data: bytes, max_out: int | None = None) -> Inflated:
     except zstd.ZstdBudgetError as e:
         return _result(e.partial, cap, False, True, max_out=max_out)
     return _result(out, cap, True, False, max_out=max_out)
+
+
+def _native_brotli():
+    """The ``brotli`` / ``brotlicffi`` module when installed and able to cap its output (process(...,
+    output_buffer_limit=)); None otherwise. Only an accelerator: results equal the pure-Python decoder's."""
+    for name in ("brotli", "brotlicffi"):
+        try:
+            mod = __import__(name)
+            dec = mod.Decompressor()
+            dec.process(b"", output_buffer_limit=1)
+            return mod
+        except Exception:
+            continue
+    return None
+
+
+def decompress_brotli(data: bytes, max_out: int | None = None) -> Inflated:
+    """Brotli (RFC 7932) with a budget: the pure-Python ``a2t.brotli`` decoder, or the native module when
+    installed (faster; damaged streams are re-run through the pure decoder for the error message).
+    Damaged data raises ``a2t.brotli.BrotliError`` (a ValueError). ``unused_data``: bytes after the stream."""
+    from . import brotli
+    cap = inflate_cap(max_out)
+    if cap <= 0:
+        return _result(b"", 0, False, bool(data), max_out=max_out)
+    mod = _native_brotli() if len(data) > (64 << 10) else None
+    if mod is not None:
+        try:
+            dec = mod.Decompressor()
+            out = bytearray(dec.process(data, output_buffer_limit=cap + 1))
+            while len(out) <= cap and not dec.is_finished() and not dec.can_accept_more_data():
+                out += dec.process(b"", output_buffer_limit=cap + 1 - len(out))
+            if len(out) > cap:
+                return _result(bytes(out[:cap]), cap, False, True, max_out=max_out)
+            if dec.is_finished():
+                return _result(bytes(out), cap, True, False, max_out=max_out)
+        except Exception:
+            pass  # fall through: the pure decoder gives the precise error (or trailing-data handling)
+    try:
+        out, used, _info = brotli.decompress_ex(data, max_output=cap)
+    except brotli.BrotliBudgetError as e:
+        return _result(e.partial, cap, False, True, max_out=max_out)
+    return _result(out, cap, True, False, bytes(data[used:]), max_out)
