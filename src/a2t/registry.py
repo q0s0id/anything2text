@@ -37,6 +37,8 @@ FORMAT_MODULES = [
     "a2t.formats.iso9660",
     "a2t.formats.udf",
     "a2t.formats.psd",
+    "a2t.formats.aseprite",
+    "a2t.formats.blend",
     "a2t.formats.pdf",
     "a2t.formats.office",
     "a2t.formats.model3d",
