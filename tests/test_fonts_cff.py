@@ -113,4 +113,4 @@ def test_crosscheck_tool_on_samples():
     r = subprocess.run([DEVPY, os.path.join(ROOT, "tools", "crosscheck_cff.py"), F], capture_output=True, text=True, timeout=300)
     if "No module named" in r.stderr:
         pytest.skip("fontTools not installed in the dev venv")
-    assert r.returncode == 0 and "OK 3 CFF fonts" in r.stdout, r.stdout + r.stderr
+    assert r.returncode == 0 and "OK 4 CFF fonts" in r.stdout, r.stdout + r.stderr

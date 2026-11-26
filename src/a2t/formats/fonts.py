@@ -21,6 +21,7 @@ from ..markdown import esc, table
 from ..registry import register
 from . import fonts_cff as CFF
 from . import fonts_glyf as GL
+from . import fonts_t1 as T1
 
 MAX_TABLES = 512
 MAX_NAME_RECORDS = 5000
@@ -370,14 +371,16 @@ def _md_glyphs(rep, D, opts):
         return
     st = gd["stats"]
     rows = []
+    uni = any("unicode" in r for r in gd["list"][:300])
     for r in gd["list"][:300]:
-        rows.append({"gid": r["gid"], "name": r.get("name", ""), "advance": r.get("advance", ""), "lsb": r.get("lsb", ""),
+        rows.append({"gid": r["gid"], "name": r.get("name", ""), **({"char": r.get("unicode", "")} if uni else {}),
+                     "advance": r.get("advance", r.get("width", "")), "lsb": r.get("lsb", ""),
                      "contours": r.get("contours", 0), "points": r.get("points", ""), "bbox": r.get("bbox", ""),
                      "components": ", ".join(str(c.get("glyph_name", c["glyph"])) for c in r.get("components", [])),
                      "path": (r.get("path") or "")[:120] + ("…" if len(r.get("path") or "") > 120 else "")})
     head = (f"{st['glyphs']} glyphs: {st['simple']} simple, {st['composite']} composite, {st['empty']} empty"
             f"{', ' + str(st['damaged']) + ' damaged' if st['damaged'] else ''}; {st['contours']} contours, {st['points']} points, "
-            f"{(str(st['charstring_bytes']) + ' charstring bytes, ' + str(st['hint_stems']) + ' hint stems (CFF cubic outlines)') if 'charstring_bytes' in st else str(st['instruction_bytes']) + ' instruction bytes'}. Full outlines (lossless point lists + SVG paths) in the JSON output"
+            f"{(str(st['charstring_bytes']) + ' charstring bytes, ' + str(st['hint_stems']) + ' hint stems (' + ('Type 1' if 'Type 1' in gd.get('outline_type', '') else 'CFF') + ' cubic outlines)') if 'charstring_bytes' in st else str(st['instruction_bytes']) + ' instruction bytes'}. Full outlines (lossless point lists + SVG paths) in the JSON output"
             f"{' (first 300 listed here)' if len(gd['list']) > 300 else ''}.\n\n")
     rep.markdown_sections.append(("Glyphs", head + table(rows, opts)))
 
@@ -420,17 +423,19 @@ def parse_sfnt(data, base, rep, opts, full=None):
 class FontConverter:
     id = "font"
     name = "TrueType / OpenType / WOFF font"
-    extensions = (".ttf", ".otf", ".ttc", ".otc", ".woff", ".woff2", ".dfont")
+    extensions = (".ttf", ".otf", ".ttc", ".otc", ".woff", ".woff2", ".dfont", ".cff")
     description = ("Table directory with checksums, name strings, OS/2, head/hhea/maxp (glyph count), post, cmap coverage "
                    "(ranges, Unicode blocks), kern pairs / GPOS, variable axes; TTC collections; WOFF inflated; WOFF2 "
                    "Brotli stream decoded (pure-Python a2t.brotli) -> tables (glyf/loca/hmtx transforms reversed); per-glyph metrics + "
                    "TrueType outlines (point lists, SVG paths, composites); CFF Type 2 charstrings interpreted -> cubic outlines, widths, "
-                   "seac accents, CID FDArray/FDSelect, Private DICT hints.")
+                   "seac accents, CID FDArray/FDSelect, Private DICT hints; bare .cff files (raw CFF table) the same way.")
 
     def sniff(self, head, path):
         m = head[:4]
         if m in (b"wOFF", b"wOF2", b"ttcf", b"OTTO"):
             return 1.0
+        if _bare_cff(head):
+            return 0.2 if not path.lower().endswith(".cff") else 0.8
         if m in (b"\0\1\0\0", b"true") and len(head) >= 12:
             n = struct.unpack_from(">H", head, 4)[0]
             if 0 < n < 200 and len(head) >= 12 + 16 * min(n, 4) and all(32 <= c < 127 for c in head[12:16]):
@@ -460,6 +465,8 @@ class FontConverter:
                 return self._woff(data, rep, opts)
             if m == b"wOF2":
                 return self._woff2(data, rep, opts)
+            if _bare_cff(data) and m not in (b"\0\1\0\0", b"true", b"OTTO"):
+                return self._cff(data, rep, opts)
             sv, dirs, tables = parse_sfnt(data, 0, rep, opts)
             D, s = decode_sfnt(tables, rep, opts, dirs)
             rep.data.update({"sfnt_version": "OpenType (CFF)" if sv == b"OTTO" else "TrueType", **D})
@@ -471,6 +478,43 @@ class FontConverter:
         except (struct.error, IndexError, zlib.error, ValueError) as ex:
             rep.errors.append({"converter": self.id, "error": f"truncated or damaged: {type(ex).__name__}: {ex}"})
             rep.unparsed.append(Blob(data, 0, "font data"))
+        return rep
+
+    def _cff(self, data, rep, opts):
+        """Bare CFF (a raw 'CFF ' table: .cff files, SWF DefineFont4 / PDF FontFile3 payloads)."""
+        rep.data["file"] = Blob(data, 0, "CFF data")
+        if data[0] != 1:
+            rep.summary.update({"kind": f"bare CFF{data[0]}", "cff_version": f"{data[0]}.{data[1]}"})
+            rep.warn(f"CFF major version {data[0]} (CFF2 variable fonts) not interpreted; data kept raw")
+            return rep
+        try:
+            info, gl, _names = CFF.decode_cff(data, None, {}, warn=rep.warn)
+        except (CFF.CFFError, struct.error, IndexError, ValueError) as ex:
+            rep.errors.append({"converter": self.id, "error": f"CFF not decoded: {ex}"})
+            rep.summary["kind"] = "bare CFF"
+            return rep
+        D = {"cff": info, "glyphs": gl}
+        st = gl["stats"]
+        go = {k: st[k] for k in ("simple", "composite", "empty", "contours", "points") if k in st}
+        go["outline_type"] = "cubic (CFF)"
+        if st.get("damaged"):
+            go["damaged"] = st["damaged"]
+        top = info.get("top_dict", {})
+        s = {"kind": "bare CFF (Compact Font Format)", "cff_font_name": info.get("font_name"), "glyphs": st["glyphs"],
+             "glyph_outlines": go}
+        for k, lab in (("FullName", "full_name"), ("FamilyName", "family"), ("Weight", "weight"), ("version", "version")):
+            if top.get(k):
+                s[lab] = top[k]
+        if info.get("cid_keyed"):
+            s["cff_cid"] = top.get("ROS", True)
+        rep.data.update(D)
+        rep.summary.update(s)
+        rep.markdown_sections.append(("CFF", table([{"key": k, "value": str(v)[:300]} for k, v in
+                                                    [("font name", info.get("font_name"))] + list(top.items()) +
+                                                    [("charset", info.get("charset")), ("encoding", info.get("encoding"))] +
+                                                    [("private " + k, v) for k, v in (info.get("private") or {}).items()]],
+                                                   opts)))
+        _md_glyphs(rep, D, opts)
         return rep
 
     def _woff(self, data, rep, opts):
@@ -618,4 +662,74 @@ class FontConverter:
         return rep
 
 
+def _bare_cff(b):
+    """CFF header: major 1 (hdrSize 4, offSize 1-4) or CFF2 (major 2, hdrSize 5)."""
+    return len(b) >= 8 and ((b[0] == 1 and b[2] == 4 and 1 <= b[3] <= 4) or (b[0] == 2 and b[1] == 0 and b[2] == 5))
+
+
 register(FontConverter)
+
+
+class Type1FontConverter:
+    id = "font_type1"
+    name = "Adobe Type 1 font (PFB / PFA)"
+    extensions = (".pfb", ".pfa", ".t1")
+    description = ("PFB segments / PFA (hex or binary eexec); cleartext FontInfo, FontName, FontMatrix, FontBBox, Encoding "
+                   "(StandardEncoding or custom); eexec-decrypted Private dict (blues, stems, lenIV, Subrs, OtherSubrs) "
+                   "and CharStrings; Type 1 charstrings interpreted (hsbw/sbw, lines, curves, flex and hint replacement "
+                   "OtherSubrs, seac, div) -> per-glyph cubic outlines, widths, side bearings, bboxes, point lists + SVG paths.")
+
+    def sniff(self, head, path):
+        if head[:2] == b"\x80\x01" and b"%!" in head[6:16]:
+            return 1.0
+        h = head[:64].lstrip()
+        if h.startswith((b"%!PS-AdobeFont", b"%!FontType1")):
+            return 1.0
+        return 0.0
+
+    def convert(self, data, path, opts) -> Report:
+        rep = Report(self.id, self.name)
+        rep.data["file"] = Blob(data, 0, "Type 1 font file")
+        try:
+            info, gl = T1.decode_type1(data, warn=rep.warn)
+        except (T1.T1Error, struct.error, IndexError, ValueError, RecursionError) as ex:
+            rep.errors.append({"converter": self.id, "error": f"truncated or damaged: {type(ex).__name__}: {ex}"})
+            return rep
+        D = {"type1": info, "glyphs": gl}
+        st = gl["stats"]
+        fi = info.get("font_info", {})
+        go = {k: st[k] for k in ("simple", "composite", "empty", "contours", "points") if k in st}
+        go["outline_type"] = "cubic (Type 1)"
+        if st.get("damaged"):
+            go["damaged"] = st["damaged"]
+        s = {"kind": f"Type 1 font ({info['container']})", "font_name": info.get("font_name")}
+        for k, lab in (("FullName", "full_name"), ("FamilyName", "family"), ("Weight", "weight"), ("version", "version"),
+                       ("Notice", "notice")):
+            if fi.get(k) is not None:
+                s[lab] = fi[k]
+        s.update({"glyphs": st["glyphs"], "encoding": info["encoding"]["type"], "eexec": info.get("eexec_encoding"),
+                  "glyph_outlines": go})
+        if info.get("subrs"):
+            s["subrs"] = info["subrs"]
+        rep.data.update(D)
+        rep.summary.update(s)
+        rows = [{"dict": "header", "key": "", "value": info.get("header", "")}]
+        rows += [{"dict": "FontInfo", "key": k, "value": str(v)[:300]} for k, v in fi.items()]
+        rows += [{"dict": "font", "key": k, "value": str(v)[:300]} for k, v in info.get("font_dict", {}).items()]
+        rows += [{"dict": "Private", "key": k, "value": str(v)[:300]} for k, v in info.get("private", {}).items()]
+        rep.markdown_sections.append(("Font dictionary", table(rows, opts)))
+        enc = info["encoding"]
+        if enc.get("map"):
+            txt = f"Custom encoding, {enc['codes']} codes: " + ", ".join(f"{k}={v}" for k, v in list(enc["map"].items())[:256])
+        else:
+            txt = f"Encoding: {enc['type']}."
+        seg = ", ".join(f"{x['type']}" + (f" {x['length']} B" if "length" in x else "") for x in info.get("segments", []))
+        rep.markdown_sections.append(("Encoding and container", esc(txt) + f"\n\nContainer {info['container']}" +
+                                      (f" (segments: {seg})" if seg else "") +
+                                      f"; eexec section {info.get('eexec_encoding', 'absent')}, {info.get('eexec_bytes', 0)} bytes; "
+                                      f"{info['subrs']} Subrs, {info['charstrings']} CharStrings."))
+        _md_glyphs(rep, D, opts)
+        return rep
+
+
+register(Type1FontConverter)

@@ -39,7 +39,7 @@ binds to localhost by default, limits uploads (`--max-bytes`, default 64 MiB) an
 | flp | .flp .fst .fsc .fpc .fnv | FL Studio: full FLhd/FLdt event stream (every event, unknown ids kept raw), project/channels/patterns+notes/arrangements/playlist/time markers/mixer/slots/plugins (native plugin structs, VST wrapper, NoteBook) |
 | fla | .fla .xfl (+ unpacked XFL folders) | XFL zip/folder: full DOM (timelines, layers, frames, elements, shapes with decoded edges, text, symbols, media, fonts, filters, tweens), ActionScript, settings, XMP, bin/*.dat bitmaps decoded (ASCII preview). Legacy OLE2 binary FLA: own CFB reader, streams, MFC object trees (vendored fla-decoder), library, publish settings, all strings & scripts |
 | q0v | .q0v .qvs | q0idmation video/audio container (.qvs is its early name): header, frame index with shared payloads, decoded frame PNGs (colours, changes, ASCII previews), PCM/deflate/source audio with levels, full q0video validation |
-| swf | .swf | Flash movies: every tag, shapes as SVG, text, fonts, bitmaps, sounds, buttons, filters, AVM1 + AVM2 disassembly, per-frame display list |
+| swf | .swf | Flash movies: every tag, shapes as SVG, text, fonts (DefineFont4 CFF data as font children), bitmaps, sounds, buttons, filters, AVM1 + AVM2 disassembly, per-frame display list |
 | zip, compressed, tar, cfb, png, gif, jpeg, riff | archives & media | recursive archive members, image chunks/pixels/previews, WAV levels; RIFF also names ATRAC3 / ATRAC3plus (`.at3`) |
 | qlik | .qlik (and text .qvs that is clearly Qlik) | fallback Qlik load script: tabs, every statement classified, LOAD fields/sources/clauses, SQL tables, variables, subs/calls, includes, connections, tables & lineage, full numbered text |
 | sqlite | .sqlite .sqlite3 .db .db3 .s3db .sl3 | SQLite 3: full 100-byte header, own page walk (b-tree types, cell counts, freelist, overflow), schema, every table's columns + rows (cap `Options.max_table_rows`, default 100000), BLOBs as base64 or child reports (≥4 KiB), indexes, views, triggers, quick_check; WAL/journal side files noted; header + page walk fallback for corrupt files |
@@ -69,6 +69,8 @@ binds to localhost by default, limits uploads (`--max-bytes`, default 64 MiB) an
 | ply | .ply | PLY ascii / binary little / big endian: header (comments, obj_info, list properties), every element decoded, bounds, colours/normals/uv, face sizes |
 | collada | .dae | COLLADA: asset/unit/up axis, geometries, materials/effects, images, cameras, lights, controllers, animations, visual scene node tree |
 | 3ds | .3ds | 3D Studio: chunk tree, meshes (vertices/faces/uvs/face materials), materials + maps, lights, cameras, keyframer tracks |
+| font | .ttf .otf .ttc .otc .woff .woff2 .dfont .cff | TrueType/OpenType/collections/WOFF/WOFF2 (pure-Python Brotli, glyf/hmtx transforms reversed) and bare CFF: table directory + checksums, name/OS/2/head/hhea/maxp/post/cmap/kern, per-glyph metrics + outlines (TrueType quadratic, CFF Type 2 cubic incl. CID-keyed; lossless point lists + SVG paths) |
+| font_type1 | .pfb .pfa .t1 | Adobe Type 1: PFB segments / PFA (hex or binary eexec), FontInfo / font dict / Encoding, decrypted Private dict (blues, stems, lenIV, Subrs), Type 1 charstrings interpreted (flex, hint replacement, seac, div, sbw) -> per-glyph cubic outlines, widths, side bearings, encoding codes, Unicode guesses |
 | generic | anything | magic sniffing, entropy, text decoding, strings, full content blob |
 
 ## Layout

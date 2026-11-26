@@ -19,3 +19,4 @@ File names are the original path with `/` replaced by `__`. No GPL (gnash) sampl
 | from_shumway__bitmapdata__getpixel-from-embedded__test.swf | DefineBitsJPEG2 handed to the JPEG converter |
 | visual__video__colorconversion__h263__test.swf | DefineVideoStream (Sorenson H.263, 640×480 = 16-bit custom picture size) + VideoFrame → FLV child |
 | visual__video__vp6_inter_frames__test.swf | DefineVideoStream (On2 VP6, 16 frames: 1 key + 15 inter) → FLV child |
+| avm2__textline_validity__test.swf | DefineFont4 with embedded OpenType CFF (CID-keyed) FontData → font child with CFF outlines |

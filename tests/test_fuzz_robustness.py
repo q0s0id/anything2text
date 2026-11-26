@@ -31,8 +31,9 @@ GROUPS = {
     "bin_dat": {".bin", ".dat", ".rpa", ".pck", ".win", ".img", ".uimg", ".unity3d", ".assets", ".rgssad", ".rgss2a", ".rgss3a",
                 ".rvdata2", ".rpgmvp", ".rpgmvo", ".png_", ".jsonlz4", ".mozlz4", ".fsb", ".crn"},
     "brotli": {".br"},
+    "fonts_type1_cff": {".pfb", ".pfa", ".t1", ".cff"},
 }
-SEEDS = {"q0": 1, "midi": 3, "flp": 1, "fla": 2, "swf": 1, "psd": 4, "pdf": 4, "office": 3, "legacy_office": 3, "model3d_fonts": 4, "model3d_more": 4, "art": 8, "mail_docs": 6, "bin_dat": 4, "brotli": 3}
+SEEDS = {"q0": 1, "midi": 3, "flp": 1, "fla": 2, "swf": 1, "psd": 4, "pdf": 4, "office": 3, "legacy_office": 3, "model3d_fonts": 4, "model3d_more": 4, "art": 8, "mail_docs": 6, "bin_dat": 4, "brotli": 3, "fonts_type1_cff": 4}
 
 
 def _cases(group):

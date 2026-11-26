@@ -957,6 +957,11 @@ class SwfParser:
         elif code == 91:
             cid = r.u16(); fl = r.u8(); name = r.string()
             d = {"id": cid, "name": name, "italic": bool(fl & 2), "bold": bool(fl & 1), "has_font_data": bool(fl & 4), "cff_bytes": r.left()}
+            if r.left():
+                fd = r.bytes()
+                # FontData is an OpenType CFF font (OTTO); bare CFF tables also occur -> font converters as a child
+                ext = "otf" if fd[:4] in (b"OTTO", b"\0\1\0\0", b"true") else "cff" if fd[:1] in (b"\x01", b"\x02") else "bin"
+                d["font_child"] = self.child(fd, f"font_{cid}.{ext}")
             t.update(id=cid, font=name)
             self.define(cid, "font (CFF)", d)
         elif code == 88:

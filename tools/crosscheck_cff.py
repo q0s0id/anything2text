@@ -2,7 +2,7 @@
 
     /workspace/a2t-devvenv/bin/python tools/crosscheck_cff.py [font.otf|dir ...]
 
-Default corpus: every .otf with a 'CFF ' table under /usr/share/fonts (+ tests/samples/fonts). Per glyph the
+Default corpus: every .otf with a 'CFF ' table and every bare .cff under /usr/share/fonts (+ tests/samples/fonts). Per glyph the
 contour segments (moveTo / lineTo / curveTo / closePath, via fontTools RecordingPen; lone moveTo contours dropped,
 as a2t does) must be equal, the charstring width must equal fontTools' T2CharString.width, seac accents must be the
 same components, and a2t's bbox must equal fontTools' BoundsPen bounds of those contours (curve extrema) within 0.01 units.
@@ -48,11 +48,18 @@ SKIPPED = []
 
 
 def check(path, errs, limit=None):
-    f = TTFont(path, lazy=True)
-    if "CFF " not in f:
-        return 0
-    raw = f.reader["CFF "]
-    cff = f["CFF "].cff
+    if path.lower().endswith(".cff"):                 # bare CFF file (raw table)
+        from io import BytesIO
+        from fontTools.cffLib import CFFFontSet
+        raw = open(path, "rb").read()
+        cff = CFFFontSet()
+        cff.decompile(BytesIO(raw), None)
+    else:
+        f = TTFont(path, lazy=True)
+        if "CFF " not in f:
+            return 0
+        raw = f.reader["CFF "]
+        cff = f["CFF "].cff
     top = cff.topDictIndex[0]
     order = top.charset
     keep = {}
@@ -98,7 +105,8 @@ def check(path, errs, limit=None):
 def main(argv):
     paths = []
     for a in argv or ["/usr/share/fonts", os.path.join(ROOT, "tests", "samples", "fonts")]:
-        paths += sorted(glob.glob(os.path.join(a, "**", "*.otf"), recursive=True)) if os.path.isdir(a) else [a]
+        paths += sorted(glob.glob(os.path.join(a, "**", "*.otf"), recursive=True) +
+                        glob.glob(os.path.join(a, "**", "*.cff"), recursive=True)) if os.path.isdir(a) else [a]
     errs, nf, ng = [], 0, 0
     for p in paths:
         try:
