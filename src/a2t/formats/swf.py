@@ -1406,12 +1406,24 @@ class SwfConverter:
                         lines.append(f"- {st}{tr['kind']} {tr['signature']}")
                     else:
                         lines.append(f"- {st}{tr['kind']} {tr['name']}" + (f": {tr['type']}" if "type" in tr else "") + (f" = {tr['default']!r}" if "default" in tr else ""))
+            dcs = a.get("decompile") or {}
+            if dcs:
+                lines[0] += f"; pseudocode for {dcs['complete']}/{dcs['bodies']} method bodies with nothing unhandled"
             code = []
             for m in a["methods"]:
                 if m.get("code"):
                     code.append(f"// method#{m['index']} {m['owner'] or ''}  {m['signature']}  (stack {m['max_stack']}, locals {m['local_count']})")
                     code.extend("    " + x for x in m["code"])
-            S.append((f"ActionScript 3 — {a.get('name') or 'DoABC'} @{a['offset']}", "\n".join(lines) + ("\n\n```text\n" + "\n".join(code) + "\n```" if code else "")))
+            body = "\n".join(lines)
+            pcs = []
+            for m in a["methods"]:
+                if m.get("pseudocode") is None:
+                    continue
+                un = m.get("unhandled") or []
+                pcs.append(f"#### method#{m['index']} {esc(m['owner'] or '')} — `{esc(m['signature'])}`" + (f" (partial — {len(un)} unhandled: " + "; ".join(un[:3]) + (" …" if len(un) > 3 else "") + ")" if un else "") + f"\n\n```actionscript\n{m['pseudocode']}\n```")
+            if pcs:
+                body += "\n\n### Methods (pseudocode)\n\n" + "\n\n".join(pcs)
+            S.append((f"ActionScript 3 — {a.get('name') or 'DoABC'} @{a['offset']}", body + ("\n\nDisassembly:\n\n```text\n" + "\n".join(code) + "\n```" if code else "")))
         S.append(("Tags", table([{k: (esc(str(v))[:120] if not isinstance(v, (int, float)) else v) for k, v in t.items() if k in ("offset", "name", "length", "id", "depth", "character_id", "instance_name", "name_arg", "label", "text", "font", "font_name", "color", "frame_count", "format")} for t in tags], opts)))
         rep._md_skip_full = True
 

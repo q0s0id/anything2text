@@ -523,15 +523,20 @@ class Abc:
                 if b["traits"]:
                     d["activation_traits"] = [trait_json(t, d["owner"] or f"method#{mi}") for t in b["traits"]]
                 if total_lines < max_listing_lines:
+                    from .swf_avm2_decompile import decompile_method
+                    dc = decompile_method(self, mi, b)
+                    d["pseudocode"], d["unhandled"] = dc["pseudocode"], dc["unhandled"]
                     d["code"] = self.disassemble(b["code"])
-                    total_lines += len(d["code"])
+                    total_lines += len(d["code"]) + dc["pseudocode"].count("\n")
                 else:
                     d["code_hex"] = b["code"].hex()
             else:
                 d["native_or_interface"] = True
             methods.append(d)
+        dec = [m for m in methods if "pseudocode" in m]
         return {
             "abc_version": f"{self.major}.{self.minor}",
+            "decompile": {"bodies": len(dec), "complete": sum(1 for m in dec if not m["unhandled"])},
             "constant_pool": {"ints": len(self.ints) - 1, "uints": len(self.uints) - 1, "doubles": len(self.doubles) - 1,
                               "strings": self.strings[1:], "namespaces": [f"{k} {n!r}" for k, n in self.namespaces[1:]],
                               "multinames": len(self.multinames) - 1},
