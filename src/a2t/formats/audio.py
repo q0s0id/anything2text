@@ -470,7 +470,9 @@ class OggConverter:
             if not pk:
                 continue
             h0 = pk[0]
-            if h0[:7] == b"\x01vorbis":
+            if h0[:7] == b"\x01vorbis" and len(h0) < 28:
+                st.update(codec="Vorbis", error=f"identification header truncated ({len(h0)} bytes)")
+            elif h0[:7] == b"\x01vorbis":
                 ver, ch, sr, bmax, bnom, bmin = struct.unpack_from("<IBIiii", h0, 7)
                 st.update(codec="Vorbis", channels=ch, sample_rate=sr, bitrate_nominal=bnom, bitrate_max=bmax, bitrate_min=bmin)
                 if len(pk) > 1 and pk[1][:7] == b"\x03vorbis":
