@@ -1344,7 +1344,7 @@ class SwfConverter:
                 if k in d and d[k] not in (None, ""):
                     item[k] = d[k]
             lib.append(item)
-        bg = next((t["color"] for t in tags if t["code"] == 9), None)
+        bg = next((t["color"] for t in tags if t["code"] == 9 and "color" in t), None)
         fa = next((t["flags"] for t in tags if t["code"] == 69), [])
         rep.data = {"header": hdr, "file_attributes": fa, "background": bg,
                     "metadata_xml": next((t["xml"] for t in tags if t["code"] == 77), None),

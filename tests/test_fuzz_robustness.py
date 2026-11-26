@@ -114,3 +114,18 @@ def test_swf_damaged_zlib_keeps_inflated_prefix():
     rep = registry.convert_bytes(bytes(data), "x.swf")
     assert rep.format_id == "swf"
     assert not [e for e in rep.errors if "traceback" in e]
+
+
+def test_swf_regressions_from_seed_20_fuzz():
+    # 2026-11-26: AVM1 decompiler spun on a bit-flipped argument count (hang); SetBackgroundColor without colour (KeyError)
+    p = os.path.join(ROOT, "tests", "samples", "swf", "avm1__custom_clip_methods__test.swf")
+    data = open(p, "rb").read()
+    want = {"bitflip#9.0", "bitflip#14.1"}
+    seen = set()
+    for seed in (9, 14):
+        for label, m in F.mutations(data, seed):
+            if label in want:
+                seen.add(label)
+                kind, detail = F.run_one(m, os.path.basename(p), 15.0)
+                assert kind == "ok", (label, kind, detail)
+    assert seen == want

@@ -442,10 +442,14 @@ def _block(cx: Ctx, i: int, j: int, st: list, ind: int, regs: dict, out: list, l
 
 def _args(st, cx):
     n = _pop(st, cx)
-    if not isinstance(n.lit, (int, float)):
+    if not isinstance(n.lit, (int, float)) or n.lit != n.lit or n.lit in (float("inf"), float("-inf")):
         cx.mark("argument count not constant")
         return []
-    return [_pop(st, cx) for _ in range(int(n.lit))]
+    k = int(n.lit)
+    if k > len(st) + 16:                      # damaged count: don't spin on millions of underflow pops
+        cx.mark(f"argument count {k} exceeds the stack ({len(st)})")
+        k = len(st)
+    return [_pop(st, cx) for _ in range(max(k, 0))]
 
 
 _FORIN_FIRST = re.compile(r"^(var )?(.+) = (\S+);$")
