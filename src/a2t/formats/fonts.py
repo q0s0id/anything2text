@@ -19,6 +19,7 @@ from .. import budget
 from ..core import Blob, Report
 from ..markdown import esc, table
 from ..registry import register
+from . import fonts_cff as CFF
 from . import fonts_glyf as GL
 
 MAX_TABLES = 512
@@ -337,6 +338,26 @@ def _glyphs(tables, D, s, names, rep):
         s["glyph_outlines"] = {k: st[k] for k in ("simple", "composite", "empty", "contours", "points") if k in st}
         if st.get("damaged"):
             s["glyph_outlines"]["damaged"] = st["damaged"]
+    elif g("CFF ") and not g("glyf"):
+        pn = names if (D.get("post") or {}).get("glyph_names") else {}
+        m = GL.parse_hmtx(g("hmtx"), min(ng, GL.MAX_GLYPHS), nh) if g("hmtx") and ng else None
+        try:
+            D["cff"], D["glyphs"], cn = CFF.decode_cff(g("CFF "), m, pn, warn=rep.warn)
+        except (CFF.CFFError, struct.error, IndexError, ValueError) as ex:
+            rep.warn(f"CFF table not decoded: {ex}")
+            if m:
+                D["hmtx"] = {"numberOfHMetrics": nh, "metrics": [{"gid": i, "name": names.get(i), "advance": a, "lsb": l}
+                                                                  for i, (a, l) in enumerate(m)]}
+            return
+        st = D["glyphs"]["stats"]
+        s["glyph_outlines"] = {k: st[k] for k in ("simple", "composite", "empty", "contours", "points") if k in st}
+        s["glyph_outlines"]["outline_type"] = "cubic (CFF)"
+        if st.get("damaged"):
+            s["glyph_outlines"]["damaged"] = st["damaged"]
+        if D["cff"].get("font_name"):
+            s["cff_font_name"] = D["cff"]["font_name"]
+        if D["cff"].get("cid_keyed"):
+            s["cff_cid"] = D["cff"]["top_dict"].get("ROS", True)
     elif g("hmtx") and ng:
         m = GL.parse_hmtx(g("hmtx"), min(ng, GL.MAX_GLYPHS), nh)
         D["hmtx"] = {"numberOfHMetrics": nh, "metrics": [{"gid": i, "name": names.get(i), "advance": a, "lsb": l}
@@ -356,7 +377,7 @@ def _md_glyphs(rep, D, opts):
                      "path": (r.get("path") or "")[:120] + ("…" if len(r.get("path") or "") > 120 else "")})
     head = (f"{st['glyphs']} glyphs: {st['simple']} simple, {st['composite']} composite, {st['empty']} empty"
             f"{', ' + str(st['damaged']) + ' damaged' if st['damaged'] else ''}; {st['contours']} contours, {st['points']} points, "
-            f"{st['instruction_bytes']} instruction bytes. Full outlines (lossless point lists + SVG paths) in the JSON output"
+            f"{(str(st['charstring_bytes']) + ' charstring bytes, ' + str(st['hint_stems']) + ' hint stems (CFF cubic outlines)') if 'charstring_bytes' in st else str(st['instruction_bytes']) + ' instruction bytes'}. Full outlines (lossless point lists + SVG paths) in the JSON output"
             f"{' (first 300 listed here)' if len(gd['list']) > 300 else ''}.\n\n")
     rep.markdown_sections.append(("Glyphs", head + table(rows, opts)))
 
@@ -403,7 +424,8 @@ class FontConverter:
     description = ("Table directory with checksums, name strings, OS/2, head/hhea/maxp (glyph count), post, cmap coverage "
                    "(ranges, Unicode blocks), kern pairs / GPOS, variable axes; TTC collections; WOFF inflated; WOFF2 "
                    "Brotli stream decoded (pure-Python a2t.brotli) -> tables (glyf/loca/hmtx transforms reversed); per-glyph metrics + "
-                   "TrueType outlines (point lists, SVG paths, composites).")
+                   "TrueType outlines (point lists, SVG paths, composites); CFF Type 2 charstrings interpreted -> cubic outlines, widths, "
+                   "seac accents, CID FDArray/FDSelect, Private DICT hints.")
 
     def sniff(self, head, path):
         m = head[:4]
