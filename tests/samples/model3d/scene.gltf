@@ -1,0 +1,316 @@
+{
+ "asset": {
+  "version": "2.0",
+  "generator": "a2t gen_3d_font_samples"
+ },
+ "extensionsUsed": [
+  "KHR_lights_punctual",
+  "KHR_materials_emissive_strength"
+ ],
+ "scene": 0,
+ "scenes": [
+  {
+   "name": "Main",
+   "nodes": [
+    0,
+    4
+   ]
+  }
+ ],
+ "nodes": [
+  {
+   "name": "Root",
+   "children": [
+    1,
+    2
+   ],
+   "translation": [
+    0,
+    1,
+    0
+   ]
+  },
+  {
+   "name": "Body",
+   "mesh": 0,
+   "skin": 0,
+   "rotation": [
+    0,
+    0,
+    0,
+    1
+   ],
+   "scale": [
+    2,
+    2,
+    2
+   ]
+  },
+  {
+   "name": "Arm",
+   "children": [
+    3
+   ],
+   "matrix": [
+    1,
+    0,
+    0,
+    0,
+    0,
+    1,
+    0,
+    0,
+    0,
+    0,
+    1,
+    0,
+    5,
+    0,
+    0,
+    1
+   ]
+  },
+  {
+   "name": "Hand"
+  },
+  {
+   "name": "Cam",
+   "camera": 0,
+   "extensions": {
+    "KHR_lights_punctual": {
+     "light": 0
+    }
+   }
+  },
+  {
+   "name": "Orphan"
+  }
+ ],
+ "meshes": [
+  {
+   "name": "Tetra",
+   "primitives": [
+    {
+     "attributes": {
+      "POSITION": 0,
+      "TEXCOORD_0": 5
+     },
+     "indices": 1,
+     "material": 0,
+     "mode": 4,
+     "targets": [
+      {
+       "POSITION": 0
+      }
+     ]
+    }
+   ],
+   "weights": [
+    0.5
+   ]
+  }
+ ],
+ "materials": [
+  {
+   "name": "Red metal",
+   "pbrMetallicRoughness": {
+    "baseColorFactor": [
+     1,
+     0.1,
+     0.1,
+     1
+    ],
+    "metallicFactor": 0.9,
+    "roughnessFactor": 0.25,
+    "baseColorTexture": {
+     "index": 0,
+     "texCoord": 0
+    }
+   },
+   "emissiveFactor": [
+    0.1,
+    0,
+    0
+   ],
+   "alphaMode": "MASK",
+   "alphaCutoff": 0.4,
+   "doubleSided": true,
+   "extensions": {
+    "KHR_materials_emissive_strength": {
+     "emissiveStrength": 3.0
+    }
+   }
+  }
+ ],
+ "textures": [
+  {
+   "sampler": 0,
+   "source": 0
+  },
+  {
+   "source": 1
+  }
+ ],
+ "samplers": [
+  {
+   "magFilter": 9729,
+   "minFilter": 9987,
+   "wrapS": 10497,
+   "wrapT": 33071
+  }
+ ],
+ "images": [
+  {
+   "name": "red",
+   "uri": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGM4IScHRAwQCgAfJgQRoo8irwAAAABJRU5ErkJggg=="
+  },
+  {
+   "name": "external",
+   "uri": "textures/wood.jpg"
+  }
+ ],
+ "skins": [
+  {
+   "name": "Rig",
+   "joints": [
+    2,
+    3
+   ],
+   "skeleton": 2,
+   "inverseBindMatrices": 4
+  }
+ ],
+ "animations": [
+  {
+   "name": "Spin",
+   "channels": [
+    {
+     "sampler": 0,
+     "target": {
+      "node": 2,
+      "path": "rotation"
+     }
+    }
+   ],
+   "samplers": [
+    {
+     "input": 2,
+     "output": 3,
+     "interpolation": "LINEAR"
+    }
+   ]
+  }
+ ],
+ "cameras": [
+  {
+   "type": "perspective",
+   "perspective": {
+    "yfov": 0.8,
+    "znear": 0.1,
+    "zfar": 100,
+    "aspectRatio": 1.5
+   }
+  }
+ ],
+ "extensions": {
+  "KHR_lights_punctual": {
+   "lights": [
+    {
+     "type": "spot",
+     "color": [
+      1,
+      1,
+      0.9
+     ],
+     "intensity": 20,
+     "spot": {
+      "innerConeAngle": 0.2,
+      "outerConeAngle": 0.6
+     }
+    }
+   ]
+  }
+ },
+ "accessors": [
+  {
+   "bufferView": 0,
+   "componentType": 5126,
+   "count": 4,
+   "type": "VEC3"
+  },
+  {
+   "bufferView": 1,
+   "componentType": 5123,
+   "count": 6,
+   "type": "SCALAR"
+  },
+  {
+   "bufferView": 2,
+   "componentType": 5126,
+   "count": 3,
+   "type": "SCALAR",
+   "min": [
+    0.0
+   ],
+   "max": [
+    1.25
+   ]
+  },
+  {
+   "bufferView": 3,
+   "componentType": 5126,
+   "count": 3,
+   "type": "VEC4"
+  },
+  {
+   "bufferView": 4,
+   "componentType": 5126,
+   "count": 1,
+   "type": "MAT4"
+  },
+  {
+   "bufferView": 5,
+   "componentType": 5126,
+   "count": 4,
+   "type": "VEC2"
+  }
+ ],
+ "bufferViews": [
+  {
+   "buffer": 0,
+   "byteOffset": 0,
+   "byteLength": 48
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 48,
+   "byteLength": 12
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 60,
+   "byteLength": 12
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 72,
+   "byteLength": 48
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 120,
+   "byteLength": 64
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 184,
+   "byteLength": 32
+  }
+ ],
+ "buffers": [
+  {
+   "byteLength": 216,
+   "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAEBAAAABAAIAAAACAAMAAAAAAAAAAD8AAKA/AAAAAAAAAAAAAAAAAACAPwAAAAD0BDU/AAAAAPQENT8AAAAAAACAPwAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAACAPwAAAAAAAAAAAACAPwAAgD8AAIA/"
+  }
+ ]
+}

@@ -1,0 +1,474 @@
+"""Fonts: TrueType / OpenType (TTF, OTF/CFF, TTC collections), WOFF and WOFF2.
+
+Table directory (tag, checksum + verification, offset, length), head, hhea, maxp (glyph count), name table
+(every record decoded: platform/encoding/language, name ID meaning, string), OS/2 (weight/width class,
+vendor, fsType embedding, Unicode/codepage ranges, metrics), post (italic angle, glyph names for v2),
+cmap (subtables, format, coverage: mapped code points, ranges, Unicode blocks summary), kern (format 0 pairs)
+and GPOS presence for kerning, CFF name. WOFF tables are zlib-inflated and decoded the same way; WOFF2
+needs Brotli, which is not in the standard library: the header + table directory are decoded and the
+compressed stream is kept raw unless the ``brotli`` module happens to be importable.
+"""
+from __future__ import annotations
+
+import struct
+import zlib
+
+from .. import budget
+from ..core import Blob, Report
+from ..markdown import esc, table
+from ..registry import register
+
+MAX_TABLES = 512
+MAX_NAME_RECORDS = 5000
+MAX_CMAP_CODES = 1_200_000
+MAX_KERN_PAIRS = 50000
+MAX_KERN_LISTED = 500
+MAX_TTC_FONTS = 64
+
+NAME_IDS = {0: "copyright", 1: "family", 2: "subfamily", 3: "unique id", 4: "full name", 5: "version", 6: "postscript name",
+            7: "trademark", 8: "manufacturer", 9: "designer", 10: "description", 11: "vendor url", 12: "designer url",
+            13: "license", 14: "license url", 16: "typographic family", 17: "typographic subfamily", 18: "compatible full",
+            19: "sample text", 20: "postscript cid", 21: "wws family", 22: "wws subfamily", 25: "variations ps prefix"}
+PLATFORMS = {0: "Unicode", 1: "Macintosh", 2: "ISO", 3: "Windows", 4: "Custom"}
+WEIGHTS = {100: "Thin", 200: "ExtraLight", 300: "Light", 400: "Regular", 500: "Medium", 600: "SemiBold", 700: "Bold",
+           800: "ExtraBold", 900: "Black"}
+BLOCKS = [(0x0000, 0x007F, "Basic Latin"), (0x0080, 0x00FF, "Latin-1 Supplement"), (0x0100, 0x024F, "Latin Extended-A/B"),
+          (0x0370, 0x03FF, "Greek"), (0x0400, 0x04FF, "Cyrillic"), (0x0590, 0x05FF, "Hebrew"), (0x0600, 0x06FF, "Arabic"),
+          (0x0900, 0x097F, "Devanagari"), (0x0E00, 0x0E7F, "Thai"), (0x1E00, 0x1EFF, "Latin Extended Additional"),
+          (0x2000, 0x206F, "General Punctuation"), (0x20A0, 0x20CF, "Currency"), (0x2100, 0x214F, "Letterlike"),
+          (0x2190, 0x21FF, "Arrows"), (0x2200, 0x22FF, "Math Operators"), (0x2500, 0x257F, "Box Drawing"),
+          (0x25A0, 0x25FF, "Geometric Shapes"), (0x2600, 0x26FF, "Misc Symbols"), (0x3040, 0x30FF, "Hiragana/Katakana"),
+          (0x4E00, 0x9FFF, "CJK Unified Ideographs"), (0xAC00, 0xD7AF, "Hangul"), (0xE000, 0xF8FF, "Private Use"),
+          (0x1F300, 0x1FAFF, "Emoji & pictographs")]
+WOFF2_TAGS = ["cmap", "head", "hhea", "hmtx", "maxp", "name", "OS/2", "post", "cvt ", "fpgm", "glyf", "loca", "prep", "CFF ",
+              "VORG", "EBDT", "EBLC", "gasp", "hdmx", "kern", "LTSH", "PCLT", "VDMX", "vhea", "vmtx", "BASE", "GDEF", "GPOS",
+              "GSUB", "EBSC", "JSTF", "MATH", "CBDT", "CBLC", "COLR", "CPAL", "SVG ", "sbix", "acnt", "avar", "bdat", "bloc",
+              "bsln", "cvar", "fdsc", "feat", "fmtx", "fvar", "gvar", "hsty", "just", "lcar", "mort", "morx", "opbd", "prop",
+              "trak", "Zapf", "Silf", "Glat", "Gloc", "Feat", "Sill"]
+
+
+def _u(b, fmt, off):
+    return struct.unpack_from(">" + fmt, b, off)
+
+
+def checksum(b):
+    b = b + b"\0" * (-len(b) % 4)
+    return sum(struct.unpack(">%dI" % (len(b) // 4), b)) & 0xFFFFFFFF
+
+
+def _tag(t):
+    return t.decode("latin-1")
+
+
+def dec_name(b, rep):
+    fmt, count, so = _u(b, "HHH", 0)
+    out = []
+    for i in range(min(count, MAX_NAME_RECORDS)):
+        p = 6 + i * 12
+        if p + 12 > len(b):
+            rep.warn("name table truncated")
+            break
+        pid, eid, lid, nid, ln, off = _u(b, "6H", p)
+        raw = b[so + off:so + off + ln]
+        if pid in (0, 3) or (pid == 2 and eid == 1):
+            s = raw.decode("utf-16-be", "replace")
+        else:
+            s = raw.decode("mac_roman", "replace")
+        out.append({"platform": PLATFORMS.get(pid, pid), "encoding": eid, "language": lid, "name_id": nid,
+                    "meaning": NAME_IDS.get(nid, "font-specific" if nid >= 256 else ""), "string": s})
+    return {"format": fmt, "records": out}
+
+
+def dec_os2(b):
+    ver, avg, wc, wd, fst = _u(b, "HhHHH", 0)
+    d = {"version": ver, "xAvgCharWidth": avg, "usWeightClass": wc, "weight": WEIGHTS.get(wc, ""), "usWidthClass": wd,
+         "fsType": fst, "embedding": "installable" if fst & 0xF == 0 else "restricted" if fst & 2 else "preview & print" if fst & 4
+         else "editable" if fst & 8 else f"0x{fst:x}"}
+    if len(b) >= 68:
+        d["panose"] = list(b[32:42])
+        d["ulUnicodeRange"] = ["%08x" % x for x in _u(b, "4I", 42)]
+        d["achVendID"] = b[58:62].decode("latin-1")
+        sel, first, last = _u(b, "HHH", 62)
+        d.update({"fsSelection": sel, "italic": bool(sel & 1), "bold": bool(sel & 32), "first_char": first, "last_char": last})
+    if len(b) >= 78:
+        d["sTypoAscender"], d["sTypoDescender"], d["sTypoLineGap"], d["usWinAscent"], d["usWinDescent"] = _u(b, "hhhHH", 68)
+    if ver >= 1 and len(b) >= 86:
+        d["ulCodePageRange"] = ["%08x" % x for x in _u(b, "2I", 78)]
+    if ver >= 2 and len(b) >= 96:
+        d["sxHeight"], d["sCapHeight"] = _u(b, "hh", 86)
+    return d
+
+
+def _cmap_codes(b, off):
+    fmt = _u(b, "H", off)[0]
+    codes = {}
+    if fmt == 0:
+        for c in range(256):
+            g = b[off + 6 + c]
+            if g:
+                codes[c] = g
+    elif fmt == 4:
+        segx2 = _u(b, "H", off + 6)[0]
+        n = segx2 // 2
+        ends = _u(b, "%dH" % n, off + 14)
+        starts = _u(b, "%dH" % n, off + 16 + segx2)
+        deltas = _u(b, "%dh" % n, off + 16 + 2 * segx2)
+        ro_pos = off + 16 + 3 * segx2
+        ros = _u(b, "%dH" % n, ro_pos)
+        for i in range(n):
+            if starts[i] > ends[i]:
+                continue
+            for c in range(starts[i], ends[i] + 1):
+                if c == 0xFFFF or len(codes) >= MAX_CMAP_CODES:
+                    break
+                if ros[i] == 0:
+                    g = (c + deltas[i]) & 0xFFFF
+                else:
+                    gp = ro_pos + 2 * i + ros[i] + 2 * (c - starts[i])
+                    g = _u(b, "H", gp)[0] if gp + 2 <= len(b) else 0
+                    g = (g + deltas[i]) & 0xFFFF if g else 0
+                if g:
+                    codes[c] = g
+    elif fmt == 6:
+        first, cnt = _u(b, "HH", off + 6)
+        for i, g in enumerate(_u(b, "%dH" % cnt, off + 10)):
+            if g:
+                codes[first + i] = g
+    elif fmt == 12 or fmt == 13:
+        n = _u(b, "I", off + 12)[0]
+        for i in range(min(n, 100000)):
+            s, e, g = _u(b, "3I", off + 16 + 12 * i)
+            for c in range(s, min(e, 0x10FFFF) + 1):
+                if len(codes) >= MAX_CMAP_CODES:
+                    break
+                codes[c] = g if fmt == 13 else g + c - s
+    else:
+        return fmt, None
+    return fmt, codes
+
+
+def dec_cmap(b, rep):
+    ver, n = _u(b, "HH", 0)
+    subs, best = [], None
+    for i in range(min(n, 64)):
+        pid, eid, off = _u(b, "HHI", 4 + 8 * i)
+        e = {"platform": PLATFORMS.get(pid, pid), "encoding": eid, "offset": off}
+        try:
+            fmt, codes = _cmap_codes(b, off)
+            e["format"] = fmt
+            if codes is not None:
+                e["mapped"] = len(codes)
+                if (pid, eid) in ((3, 10), (0, 4), (0, 6)) or (best is None and (pid, eid) in ((3, 1), (0, 3), (0, 1), (0, 0))) or \
+                        (best is not None and (pid, eid) in ((3, 1), (0, 3)) and len(codes) > len(best)):
+                    best = codes
+            else:
+                e["note"] = "format not expanded (kept raw)"
+        except struct.error as ex:
+            e["problem"] = f"truncated: {ex}"
+        subs.append(e)
+    out = {"version": ver, "subtables": subs}
+    if best:
+        cps = sorted(best)
+        ranges, s = [], cps[0]
+        for a, b2 in zip(cps, cps[1:] + [None]):
+            if b2 != a + 1:
+                ranges.append(f"U+{s:04X}" + (f"-U+{a:04X}" if a != s else ""))
+                s = b2
+        out["unicode"] = {"code_points": len(cps), "ranges": ranges[:500], "ranges_total": len(ranges),
+                          "blocks": {nm: sum(1 for c in cps if lo <= c <= hi) for lo, hi, nm in BLOCKS if any(lo <= c <= hi for c in cps)},
+                          "sample": "".join(chr(c) for c in cps if 0x20 < c < 0x2FFFF and chr(c).isprintable())[:200]}
+        out["_map"] = best
+    return out
+
+
+def dec_kern(b, rep, glyph_names):
+    ver, n = _u(b, "HH", 0)
+    out = {"version": ver, "subtables": []}
+    p = 4
+    for _ in range(min(n, 64)):
+        if p + 6 > len(b):
+            break
+        _sv, ln, cov = _u(b, "HHH", p)
+        fmt = cov >> 8
+        st = {"format": fmt, "horizontal": bool(cov & 1), "cross_stream": bool(cov & 4)}
+        if fmt == 0:
+            np_ = _u(b, "H", p + 6)[0]
+            st["pairs"] = np_
+            pairs = []
+            for i in range(min(np_, MAX_KERN_PAIRS, (len(b) - p - 14) // 6)):
+                l, r, v = _u(b, "HHh", p + 14 + 6 * i)
+                if i < MAX_KERN_LISTED:
+                    pairs.append({"left": glyph_names.get(l, l), "right": glyph_names.get(r, r), "value": v})
+            st["listed"] = pairs
+            if np_ > MAX_KERN_LISTED:
+                st["not_listed"] = np_ - MAX_KERN_LISTED
+        out["subtables"].append(st)
+        p += max(ln, 6)
+    return out
+
+
+def dec_post(b, ng):
+    ver = _u(b, "I", 0)[0]
+    ia = _u(b, "i", 4)[0] / 65536
+    d = {"version": f"{ver >> 16}.{(ver & 0xFFFF) >> 12}", "italicAngle": ia, "underlinePosition": _u(b, "h", 8)[0],
+         "isFixedPitch": bool(_u(b, "I", 12)[0])}
+    names = {}
+    if ver == 0x20000 and len(b) >= 34:
+        n = _u(b, "H", 32)[0]
+        idx = _u(b, "%dH" % n, 34)
+        p = 34 + 2 * n
+        extra = []
+        while p < len(b) and len(extra) < 65536:
+            ln = b[p]
+            extra.append(b[p + 1:p + 1 + ln].decode("latin-1"))
+            p += 1 + ln
+        for g, i in enumerate(idx):
+            if i >= 258 and i - 258 < len(extra):
+                names[g] = extra[i - 258]
+            elif i < 258:
+                names[g] = {0: ".notdef", 1: ".null", 2: "nonmarkingreturn", 3: "space"}.get(i, f"mac#{i}")
+        d["glyph_names"] = len(names)
+    return d, names
+
+
+def decode_sfnt(tables, rep, opts, directory):
+    """tables: {tag: bytes}. Returns data dict."""
+    D = {"table_directory": directory}
+    s = {}
+    g = tables.get
+    try:
+        if g("head") and len(g("head")) >= 54:
+            h = g("head")
+            ver, rev, csa, magic, flags, upem = _u(h, "IIIIHH", 0)
+            xmn, ymn, xmx, ymx = _u(h, "4h", 36)
+            D["head"] = {"fontRevision": round(rev / 65536, 4), "magic_ok": magic == 0x5F0F3CF5, "flags": flags, "unitsPerEm": upem,
+                         "bbox": [xmn, ymn, xmx, ymx], "macStyle": _u(h, "H", 44)[0], "indexToLocFormat": _u(h, "h", 50)[0],
+                         "checkSumAdjustment": f"{csa:08x}"}
+            s["unitsPerEm"] = upem
+        if g("maxp") and len(g("maxp")) >= 6:
+            D["maxp"] = {"version": hex(_u(g("maxp"), "I", 0)[0]), "numGlyphs": _u(g("maxp"), "H", 4)[0]}
+            s["glyphs"] = D["maxp"]["numGlyphs"]
+        if g("hhea") and len(g("hhea")) >= 36:
+            a, d_, lg = _u(g("hhea"), "hhh", 4)
+            D["hhea"] = {"ascender": a, "descender": d_, "lineGap": lg, "numberOfHMetrics": _u(g("hhea"), "H", 34)[0]}
+        if g("name"):
+            D["name"] = dec_name(g("name"), rep)
+            by = {}
+            for r in D["name"]["records"]:
+                if r["platform"] == "Windows" or r["name_id"] not in by:
+                    by[r["name_id"]] = r["string"]
+            s.update({"family": by.get(16) or by.get(1), "style": by.get(17) or by.get(2), "full_name": by.get(4),
+                      "version": by.get(5), "postscript_name": by.get(6)})
+        if g("OS/2") and len(g("OS/2")) >= 10:
+            D["OS/2"] = dec_os2(g("OS/2"))
+            s.update({"weight": D["OS/2"]["usWeightClass"], "vendor": D["OS/2"].get("achVendID"), "embedding": D["OS/2"]["embedding"]})
+        names = {}
+        if g("post") and len(g("post")) >= 32:
+            D["post"], names = dec_post(g("post"), s.get("glyphs", 0))
+        if g("cmap"):
+            D["cmap"] = dec_cmap(g("cmap"), rep)
+            cm = D["cmap"].pop("_map", None)
+            if D["cmap"].get("unicode"):
+                s["code_points"] = D["cmap"]["unicode"]["code_points"]
+                s["blocks"] = list(D["cmap"]["unicode"]["blocks"])
+            if cm and not names:
+                names = {gid: f"U+{c:04X}" for c, gid in sorted(cm.items(), reverse=True)}
+        if g("kern"):
+            D["kern"] = dec_kern(g("kern"), rep, names)
+            s["kern_pairs"] = sum(t.get("pairs", 0) for t in D["kern"]["subtables"])
+        s["kerning"] = ", ".join(x for x in ("kern table" if g("kern") else "", "GPOS" if g("GPOS") else "") if x) or "none"
+        s["outlines"] = "CFF2" if g("CFF2") else "CFF (PostScript)" if g("CFF ") else "TrueType (glyf)" if g("glyf") else "bitmap/other"
+        if g("fvar") and len(g("fvar")) >= 16:
+            f = g("fvar")
+            ao, _r, ac, asz = _u(f, "HHHH", 4)
+            axes = []
+            for i in range(min(ac, 64)):
+                p = ao + i * asz
+                if p + 20 <= len(f):
+                    t, mn, df, mx = _u(f, "4siii", p)
+                    axes.append({"tag": _tag(t), "min": mn / 65536, "default": df / 65536, "max": mx / 65536})
+            D["fvar"] = {"axes": axes}
+            s["variable_axes"] = [a["tag"] for a in axes]
+    except struct.error as ex:
+        rep.errors.append({"converter": "font", "error": f"table decode truncated: {ex}"})
+    for tag, b in tables.items():
+        if tag not in ("head", "maxp", "hhea", "name", "OS/2", "post", "cmap", "kern"):
+            D.setdefault("raw_tables", {})[tag] = Blob(b, None, f"table {tag}")
+    return D, s
+
+
+def _md(rep, D, opts):
+    nm = (D.get("name") or {}).get("records", [])
+    if nm:
+        rep.markdown_sections.append(("Names", table([{"id": r["name_id"], "meaning": r["meaning"], "platform": r["platform"],
+                                                        "lang": r["language"], "string": r["string"][:300]} for r in nm[:400]], opts)))
+    u = (D.get("cmap") or {}).get("unicode")
+    if u:
+        rep.markdown_sections.append(("Character coverage", f"{u['code_points']} code points in {u['ranges_total']} ranges.\n\n" +
+                                      "\n".join(f"- {esc(k)}: {v}" for k, v in u["blocks"].items()) + f"\n\nSample: {esc(u['sample'][:120])}"))
+    rep.markdown_sections.append(("Tables", table([{k: v for k, v in t.items()} for t in D.get("table_directory", [])], opts)))
+
+
+def parse_sfnt(data, base, rep, opts, full=None):
+    full = data if full is None else full
+    ver, n = _u(data, "4sH", base)
+    directory, tables = [], {}
+    for i in range(min(n, MAX_TABLES)):
+        p = base + 12 + 16 * i
+        if p + 16 > len(data):
+            rep.errors.append({"converter": "font", "error": "table directory truncated", "offset": p})
+            break
+        tag, cs, off, ln = _u(data, "4sIII", p)
+        t = _tag(tag)
+        body = data[off:off + ln]
+        e = {"tag": t, "checksum": f"{cs:08x}", "offset": off, "length": ln}
+        if len(body) < ln:
+            e["problem"] = f"runs past end of file ({len(body)} of {ln} bytes)"
+        elif t != "head":
+            e["checksum_ok"] = checksum(body) == cs
+        directory.append(e)
+        tables[t] = body
+    return ver, directory, tables
+
+
+class FontConverter:
+    id = "font"
+    name = "TrueType / OpenType / WOFF font"
+    extensions = (".ttf", ".otf", ".ttc", ".otc", ".woff", ".woff2", ".dfont")
+    description = ("Table directory with checksums, name strings, OS/2, head/hhea/maxp (glyph count), post, cmap coverage "
+                   "(ranges, Unicode blocks), kern pairs / GPOS, variable axes; TTC collections; WOFF inflated; WOFF2 header "
+                   "(Brotli payload kept raw without the brotli module).")
+
+    def sniff(self, head, path):
+        m = head[:4]
+        if m in (b"wOFF", b"wOF2", b"ttcf", b"OTTO"):
+            return 1.0
+        if m in (b"\0\1\0\0", b"true") and len(head) >= 12:
+            n = struct.unpack_from(">H", head, 4)[0]
+            if 0 < n < 200 and len(head) >= 12 + 16 * min(n, 4) and all(32 <= c < 127 for c in head[12:16]):
+                return 0.95
+        return 0.0
+
+    def convert(self, data, path, opts) -> Report:
+        rep = Report(self.id, self.name)
+        m = data[:4]
+        try:
+            if m == b"ttcf":
+                ver, n = _u(data, "II", 4)
+                rep.data["collection"] = {"version": hex(ver), "fonts": n}
+                fonts = []
+                for i in range(min(n, MAX_TTC_FONTS)):
+                    off = _u(data, "I", 12 + 4 * i)[0]
+                    sv, dirs, tables = parse_sfnt(data, off, rep, opts)
+                    D, s = decode_sfnt(tables, rep, opts, dirs)
+                    for k in list(D.get("raw_tables", {})):
+                        D["raw_tables"][k] = f"{len(tables[k])} bytes (shared file data kept once below)"
+                    fonts.append({"offset": off, "summary": s, **D})
+                rep.data["fonts"] = fonts
+                rep.data["raw"] = Blob(data, 0, "TTC file")
+                rep.summary.update({"kind": "TrueType collection", "fonts": n, "families": [f["summary"].get("full_name") for f in fonts]})
+                return rep
+            if m == b"wOFF":
+                return self._woff(data, rep, opts)
+            if m == b"wOF2":
+                return self._woff2(data, rep, opts)
+            sv, dirs, tables = parse_sfnt(data, 0, rep, opts)
+            D, s = decode_sfnt(tables, rep, opts, dirs)
+            rep.data.update({"sfnt_version": "OpenType (CFF)" if sv == b"OTTO" else "TrueType", **D})
+            rep.summary.update({"kind": "OpenType/CFF" if sv == b"OTTO" else "TrueType", "tables": len(dirs), **s})
+            _md(rep, D, opts)
+            covered = 12 + 16 * len(dirs) + sum(len(t) for t in tables.values())
+            if covered < len(data) - 3 * len(dirs) - 4:
+                rep.data["file"] = Blob(data, 0, "font file (padding / unreferenced bytes included)")
+        except (struct.error, IndexError, zlib.error, ValueError) as ex:
+            rep.errors.append({"converter": self.id, "error": f"truncated or damaged: {type(ex).__name__}: {ex}"})
+            rep.unparsed.append(Blob(data, 0, "font data"))
+        return rep
+
+    def _woff(self, data, rep, opts):
+        sig, flavor, length, n, _res, tot = _u(data, "4s4sIHHI", 0)
+        hdr = {"flavor": _tag(flavor) if flavor != b"\0\1\0\0" else "TrueType", "length": length, "numTables": n,
+               "totalSfntSize": tot, "version": f"{_u(data, 'H', 20)[0]}.{_u(data, 'H', 22)[0]}"}
+        mo, ml, mol, po, pl = _u(data, "5I", 24)
+        dirs, tables = [], {}
+        for i in range(min(n, MAX_TABLES)):
+            tag, off, cl, ol, cs = _u(data, "4s4I", 44 + 20 * i)
+            t = _tag(tag)
+            body = data[off:off + cl]
+            e = {"tag": t, "offset": off, "compressed": cl, "length": ol, "checksum": f"{cs:08x}"}
+            if cl < ol:
+                inf = budget.inflate(body, 15, max_out=ol)
+                body = bytes(inf)
+                if len(body) != ol:
+                    e["problem"] = f"inflated to {len(body)} of {ol} bytes"
+            if t != "head" and len(body) == ol:
+                e["checksum_ok"] = checksum(body) == cs
+            dirs.append(e)
+            tables[t] = body
+        if mo and ml:
+            inf = budget.inflate(data[mo:mo + ml], 15, max_out=mol or None)
+            meta = bytes(inf)
+            hdr["metadata_xml"] = meta.decode("utf-8", "replace")
+        if po and pl:
+            hdr["private_data"] = Blob(data[po:po + pl], po, "WOFF private data")
+        D, s = decode_sfnt(tables, rep, opts, dirs)
+        rep.data.update({"woff": hdr, **D, "file": Blob(data, 0, "WOFF file")})
+        rep.summary.update({"kind": f"WOFF ({hdr['flavor']})", "tables": len(dirs), **s})
+        _md(rep, D, opts)
+        return rep
+
+    def _woff2(self, data, rep, opts):
+        sig, flavor, length, n, _res, tot, ctot = _u(data, "4s4sIHHII", 0)
+        hdr = {"flavor": _tag(flavor) if flavor != b"\0\1\0\0" else "TrueType", "length": length, "numTables": n,
+               "totalSfntSize": tot, "totalCompressedSize": ctot}
+        mo, ml, mol, po, pl = _u(data, "5I", 28)
+
+        def b128(p):
+            v = 0
+            for k in range(5):
+                c = data[p + k]
+                v = (v << 7) | (c & 0x7F)
+                if not c & 0x80:
+                    return v, p + k + 1
+            raise struct.error("bad UIntBase128")
+
+        p = 48
+        dirs = []
+        for _ in range(min(n, MAX_TABLES)):
+            fl = data[p]
+            p += 1
+            if fl & 0x3F == 63:
+                tag = _tag(data[p:p + 4])
+                p += 4
+            else:
+                tag = WOFF2_TAGS[fl & 0x3F]
+            ol, p = b128(p)
+            tv = fl >> 6
+            e = {"tag": tag, "length": ol, "transform_version": tv}
+            if (tag in ("glyf", "loca") and tv == 0) or (tag not in ("glyf", "loca") and tv != 0):
+                e["transformLength"], p = b128(p)
+            dirs.append(e)
+        hdr["compressed_stream"] = {"offset": p, "length": ctot}
+        try:
+            import brotli  # type: ignore
+            raw = brotli.decompress(data[p:p + ctot])
+            q, tables = 0, {}
+            for e in dirs:
+                ln = e.get("transformLength", e["length"])
+                tables[e["tag"]] = raw[q:q + ln]
+                q += ln
+            D, s = decode_sfnt({k: v for k, v in tables.items() if k not in ("glyf", "loca", "hmtx")}, rep, opts, dirs)
+            rep.data.update(D)
+            rep.summary.update(s)
+            _md(rep, D, opts)
+        except ImportError:
+            rep.warn("WOFF2 tables are Brotli-compressed and the brotli module is not available (not in the standard library); "
+                     "header + table directory decoded, compressed stream kept raw")
+            hdr["brotli"] = "not available"
+            rep.markdown_sections.append(("Tables (WOFF2 directory)", table(dirs, opts)))
+        rep.data.update({"woff2": hdr, "table_directory": dirs, "file": Blob(data, 0, "WOFF2 file")})
+        rep.summary.update({"kind": f"WOFF2 ({hdr['flavor']})", "tables": len(dirs)})
+        return rep
+
+
+register(FontConverter)

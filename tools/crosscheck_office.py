@@ -5,6 +5,7 @@
 """
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -61,17 +62,66 @@ def check_pptx(path, d):
     return ref == mine, f"python-pptx titles {ref} vs ours {mine}"
 
 
+SOFFICE_TIMEOUT = int(os.environ.get("A2T_SOFFICE_TIMEOUT", "60"))
+
+
+def _kill_profile_procs(prof):
+    """Kill any soffice.bin still using our profile (the soffice wrapper can leave an orphaned soffice.bin)."""
+    try:
+        pids = os.listdir("/proc")
+    except OSError:
+        return
+    for pid in pids:
+        if not pid.isdigit() or int(pid) == os.getpid():
+            continue
+        try:
+            cmd = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+        except OSError:
+            continue
+        if any(b"soffice" in c for c in cmd[:1]) and any(c == f"-env:UserInstallation=file://{prof}".encode() for c in cmd):
+            try:
+                os.kill(int(pid), signal.SIGKILL)
+            except OSError:
+                pass
+
+
+def run_soffice(argv, prof):
+    """Run soffice under coreutils `timeout` (hard cap) in its own process group, then always clean up:
+    kill the whole group, kill any soffice.bin left on this profile, and drop the stale profile lock."""
+    to = shutil.which("timeout")
+    full = ([to, "-k", "5", str(SOFFICE_TIMEOUT)] if to else []) + argv
+    proc = subprocess.Popen(full, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    rc = None
+    try:
+        rc = proc.wait(timeout=SOFFICE_TIMEOUT + 15)
+    except subprocess.TimeoutExpired:
+        rc = "timeout"
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        _kill_profile_procs(prof)
+        try:
+            os.unlink(os.path.join(prof, "user", ".lock"))
+        except OSError:
+            pass
+    return "timeout" if rc in ("timeout", 124, 137) else rc
+
+
 def check_soffice(path, d, kind):
     exe = shutil.which("soffice")
     if not exe or kind not in ("docx", "odt") or "--soffice" not in sys.argv:
         return None, "skipped (pass --soffice)"
     prof = os.environ.get("A2T_SOFFICE_PROFILE", "/tmp/a2t-soffice-profile")  # a reused profile avoids slow first-run setup
     with tempfile.TemporaryDirectory() as t:
-        try:
-            subprocess.run([exe, "--headless", f"-env:UserInstallation=file://{prof}", "--convert-to", "txt:Text (encoded):UTF8", "--outdir", t, path],
-                           capture_output=True, timeout=90)
-        except subprocess.TimeoutExpired:
-            return None, "soffice timed out"
+        rc = run_soffice([exe, "--headless", f"-env:UserInstallation=file://{prof}", "--convert-to", "txt:Text (encoded):UTF8", "--outdir", t, path], prof)
+        if rc == "timeout":
+            return None, f"soffice timed out after {SOFFICE_TIMEOUT}s (killed)"
         out = os.path.join(t, os.path.splitext(os.path.basename(path))[0] + ".txt")
         if not os.path.exists(out):
             return None, "soffice produced nothing"
