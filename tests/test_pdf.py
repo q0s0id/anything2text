@@ -145,3 +145,51 @@ def test_hostile_budgets():
 def test_crosscheck_pdftotext():
     r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "crosscheck_pdf.py")], capture_output=True, text=True, timeout=300)
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+# ------------------------------------------------------------------ password-encrypted PDFs (fixtures made by pypdf)
+PENC = os.path.join(SAMPLES, "pdf_encrypted")
+PDF_PW_CASES = [  # file, method, R, user password, owner password
+    ("aes256_r6_user.pdf", "AES-256", 6, "Пароль user", "owner-pw"),
+    ("aes256_r6_empty.pdf", "AES-256", 6, "", "owner-pw"),
+    ("aes256_r5_user.pdf", "AES-256", 5, "user5", "owner5"),
+    ("aes128_user.pdf", "AES-128", 4, "user128", "own128"),
+    ("rc4_128_owner.pdf", "RC4", 3, "u-rc4", "o-rc4"),
+]
+
+
+@pytest.mark.parametrize("name,method,R,user,owner", PDF_PW_CASES)
+def test_password_encrypted_pdfs(name, method, R, user, owner):
+    path = os.path.join(PENC, name)
+    plain = [p["text"] for p in convert_bytes(open(os.path.join(D, "basic.pdf"), "rb").read(), "b.pdf").data["pages"]]
+    locked = convert_bytes(open(path, "rb").read(), name)
+    e = locked.data["encryption"]
+    assert e["method"] == method and e["R"] == R
+    if user:
+        assert e["decrypted"] is False and "--password" in e["why_not"] and locked.summary["title"] is None
+        assert "not decrypted" in locked.summary["encrypted"]
+    else:
+        assert e["decrypted"] and e["opened_with"] == "empty user password" and e["empty_user_password"]
+    for pw, how in ((user, "user"), (owner, "owner")):
+        rep = convert_bytes(open(path, "rb").read(), name, Options(passwords=("wrong", pw)))
+        e = rep.data["encryption"]
+        assert e["decrypted"] and [p["text"] for p in rep.data["pages"]] == plain
+        assert rep.summary["title"].startswith("Encrypted ")
+        if user:
+            assert e["opened_with"] == f"{how} password (supplied)"
+        if R >= 5:
+            assert e["perms_valid"] is True
+        md = render(rep, Options())
+        assert "decrypted (" in md and (not pw or pw not in md)
+    bad = convert_bytes(open(path, "rb").read(), name, Options(passwords=("nope",)))
+    if user:
+        assert "did not match" in bad.data["encryption"]["why_not"]
+
+
+def test_unsigned_P_and_r6_hash_vector():
+    # pypdf writes /P as an unsigned 32-bit number (4294967292); it used to break the key derivation
+    rep = convert_bytes(open(os.path.join(PENC, "rc4_128_owner.pdf"), "rb").read(), "x.pdf", Options(passwords=("u-rc4",)))
+    assert rep.data["encryption"]["P"] == -4 and not any("encryption dictionary" in w for w in rep.warnings)
+    # algorithm 2.B terminates and differs from plain SHA-256
+    assert P._r6_hash(b"pw", b"12345678", b"", 6) != P._r6_hash(b"pw", b"12345678", b"", 5)
+    assert len(P._r6_hash(b"pw", b"12345678", b"x" * 48, 6)) == 32

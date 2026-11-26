@@ -451,94 +451,50 @@ def rc4(key: bytes, data: bytes) -> bytes:
     return bytes(out)
 
 
-def _aes_tables():
-    sbox = [0] * 256
-    p = q = 1
-    while True:
-        p = (p ^ (p << 1) ^ (0x1B if p & 0x80 else 0)) & 0xFF
-        q ^= q << 1
-        q ^= q << 2
-        q ^= q << 4
-        q &= 0xFF
-        if q & 0x80:
-            q ^= 0x09
-        x = q ^ ((q << 1) | (q >> 7)) ^ ((q << 2) | (q >> 6)) ^ ((q << 3) | (q >> 5)) ^ ((q << 4) | (q >> 4))
-        sbox[p] = (x ^ 0x63) & 0xFF
-        if p == 1:
-            break
-    sbox[0] = 0x63
-    inv = [0] * 256
-    for i, v in enumerate(sbox):
-        inv[v] = i
-    return sbox, inv
-
-
-_SBOX, _INV = _aes_tables()
-
-
-def _xt(a):
-    return ((a << 1) ^ 0x1B) & 0xFF if a & 0x80 else a << 1
-
-
-def _mul(a, b):
-    r = 0
-    while b:
-        if b & 1:
-            r ^= a
-        a = _xt(a)
-        b >>= 1
-    return r
-
-
-def _expand(key: bytes):
-    nk = len(key) // 4
-    nr = nk + 6
-    w = [list(key[4 * i:4 * i + 4]) for i in range(nk)]
-    rcon = 1
-    for i in range(nk, 4 * (nr + 1)):
-        t = list(w[i - 1])
-        if i % nk == 0:
-            t = [_SBOX[x] for x in t[1:] + t[:1]]
-            t[0] ^= rcon
-            rcon = _xt(rcon)
-        elif nk > 6 and i % nk == 4:
-            t = [_SBOX[x] for x in t]
-        w.append([a ^ b for a, b in zip(w[i - nk], t)])
-    return [sum(w[4 * r:4 * r + 4], []) for r in range(nr + 1)], nr
-
-
 def aes_cbc_decrypt(key: bytes, data: bytes) -> bytes:
+    """PDF AES string/stream: 16-byte IV + CBC ciphertext + PKCS#5 padding (a2t.aes; pure Python or `cryptography`)."""
+    from .. import aes
     if len(data) < 32 or len(data) % 16:
         raise FilterError("AES data length")
-    rk, nr = _expand(key)
-    iv, out = data[:16], bytearray()
-    for o in range(16, len(data), 16):
-        blk = data[o:o + 16]
-        s = [a ^ b for a, b in zip(blk, rk[nr])]
-        for rnd in range(nr - 1, -1, -1):
-            # inv shift rows
-            s = [s[(r + 4 * ((c - r) % 4))] for c in range(4) for r in range(4)]
-            s = [_INV[x] for x in s]
-            s = [a ^ b for a, b in zip(s, rk[rnd])]
-            if rnd:
-                t = []
-                for c in range(4):
-                    a = s[4 * c:4 * c + 4]
-                    t += [_mul(a[0], 14) ^ _mul(a[1], 11) ^ _mul(a[2], 13) ^ _mul(a[3], 9),
-                          _mul(a[0], 9) ^ _mul(a[1], 14) ^ _mul(a[2], 11) ^ _mul(a[3], 13),
-                          _mul(a[0], 13) ^ _mul(a[1], 9) ^ _mul(a[2], 14) ^ _mul(a[3], 11),
-                          _mul(a[0], 11) ^ _mul(a[1], 13) ^ _mul(a[2], 9) ^ _mul(a[3], 14)]
-                s = t
-        out += bytes(a ^ b for a, b in zip(s, iv))
-        iv = blk
+    out = aes.cbc_decrypt(key, data[:16], data[16:])
     pad = out[-1] if out else 0
     if 1 <= pad <= 16 and out.endswith(bytes([pad]) * pad):
-        del out[-pad:]
-    return bytes(out)
+        out = out[:-pad]
+    return out
+
+
+def _legacy_pw(pw: str) -> bytes:
+    """Password bytes for R2-R4 (PDFDocEncoding ~ Latin-1; anything else as cp1252 / UTF-8 best effort), padded to 32."""
+    for enc in ("latin-1", "cp1252"):
+        try:
+            b = pw.encode(enc)
+            break
+        except UnicodeEncodeError:
+            continue
+    else:
+        b = pw.encode("utf-8")
+    return (b[:32] + PAD)[:32]
+
+
+def _r6_hash(pw: bytes, salt: bytes, udata: bytes, R: int) -> bytes:
+    """ISO 32000-2 algorithm 2.B (R6) / plain SHA-256 (R5)."""
+    from .. import aes
+    k = hashlib.sha256(pw + salt + udata).digest()
+    if R < 6:
+        return k
+    r = 0
+    while True:
+        k1 = (pw + k + udata) * 64
+        e = aes.cbc_encrypt(k[:16], k[16:32], k1)
+        h = ("sha256", "sha384", "sha512")[sum(e[:16]) % 3]
+        k = hashlib.new(h, e).digest()
+        r += 1
+        if r >= 64 and e[-1] <= r - 32:
+            return k[:32]
 
 
 class Crypt:
-    def __init__(self, enc: dict, file_id: bytes):
+    def __init__(self, enc: dict, file_id: bytes, passwords=()):
         self.info = {}
         self.key = None
         self.method = "RC4"
@@ -561,33 +517,88 @@ class Crypt:
             self.info["decrypted"] = False
             self.info["why_not"] = f"security handler {flt} not supported"
             return
-        if R >= 5:
-            self.info["decrypted"] = False
-            self.info["why_not"] = "R5/R6 (AES-256) key derivation not implemented"
-            return
+        tries = []
+        for pw in ("",) + tuple(passwords or ()):
+            if isinstance(pw, str) and pw not in tries:
+                tries.append(pw)
         O, U = bytes(enc.get("O") or b""), bytes(enc.get("U") or b"")
-        n = 5 if R == 2 else max(5, min(16, length // 8))
-        h = hashlib.md5(PAD + O[:32] + struct.pack("<i", _int(enc.get("P"))) + file_id)
+        P = _int(enc.get("P")) & 0xFFFFFFFF
+        self.info["P"] = P - (1 << 32) if P & 0x80000000 else P
+        found = None
+        if R >= 5:
+            self.method = "AES-256"
+            self.info["method"] = self.method
+            OE, UE = bytes(enc.get("OE") or b""), bytes(enc.get("UE") or b"")
+            if len(O) < 48 or len(U) < 48 or len(OE) < 32 or len(UE) < 32:
+                self.info["decrypted"] = False
+                self.info["why_not"] = "R5/R6 O/U/OE/UE entries truncated"
+                return
+            from .. import aes
+            for pw in tries:
+                b = pw.encode("utf-8")[:127]
+                if _r6_hash(b, U[32:40], b"", R) == U[:32]:
+                    found = (pw, "user", aes.cbc_decrypt(_r6_hash(b, U[40:48], b"", R), bytes(16), UE[:32]))
+                elif _r6_hash(b, O[32:40], U[:48], R) == O[:32]:
+                    found = (pw, "owner", aes.cbc_decrypt(_r6_hash(b, O[40:48], U[:48], R), bytes(16), OE[:32]))
+                if found:
+                    break
+            if found:
+                perms = bytes(enc.get("Perms") or b"")
+                if len(perms) >= 16:
+                    pd = aes.ecb_decrypt(found[2], perms[:16])
+                    self.info["perms_valid"] = pd[9:12] == b"adb" and int.from_bytes(pd[:4], "little") == P
+        else:
+            n = 5 if R == 2 else max(5, min(16, length // 8))
+            for pw in tries:
+                key = self._user_key(_legacy_pw(pw), O, P, file_id, R, n)
+                if self._check_user(key, U, file_id, R):
+                    found = (pw, "user", key)
+                    break
+                # owner password: RC4-decrypt O to recover the padded user password
+                h = hashlib.md5(_legacy_pw(pw)).digest()
+                if R >= 3:
+                    for _ in range(50):
+                        h = hashlib.md5(h).digest()
+                okey = h[:n]
+                upw = O[:32]
+                if R == 2:
+                    upw = rc4(okey, upw)
+                else:
+                    for i in range(19, -1, -1):
+                        upw = rc4(bytes(c ^ i for c in okey), upw)
+                key = self._user_key(upw, O, P, file_id, R, n)
+                if self._check_user(key, U, file_id, R):
+                    found = (pw, "owner", key)
+                    break
+        self.info["empty_user_password"] = bool(found and found[0] == "" and found[1] == "user")
+        if found:
+            self.key = found[2]
+            self.info["decrypted"] = True
+            self.info["opened_with"] = ("empty user password" if found[0] == "" and found[1] == "user"
+                                        else f"{found[1]} password" + (" (empty)" if found[0] == "" else " (supplied)"))
+        else:
+            self.info["decrypted"] = False
+            self.info["why_not"] = ("user password is not empty" + ("; supplied passwords did not match" if len(tries) > 1 else
+                                    " (supply it with --password)"))
+
+    def _user_key(self, padded: bytes, O: bytes, P: int, file_id: bytes, R: int, n: int) -> bytes:
+        h = hashlib.md5(padded + O[:32] + struct.pack("<I", P) + file_id)
         if R >= 4 and not self.info["encrypt_metadata"]:
             h.update(b"\xff\xff\xff\xff")
         key = h.digest()[:n]
         if R >= 3:
             for _ in range(50):
                 key = hashlib.md5(key[:n]).digest()[:n]
+        return key
+
+    @staticmethod
+    def _check_user(key: bytes, U: bytes, file_id: bytes, R: int) -> bool:
         if R == 2:
-            ok = rc4(key, PAD) == U[:32]
-        else:
-            x = rc4(key, hashlib.md5(PAD + file_id).digest())
-            for i in range(1, 20):
-                x = rc4(bytes(c ^ i for c in key), x)
-            ok = x == U[:16]
-        self.info["empty_user_password"] = ok
-        if ok:
-            self.key = key
-            self.info["decrypted"] = True
-        else:
-            self.info["decrypted"] = False
-            self.info["why_not"] = "user password is not empty"
+            return rc4(key, PAD) == U[:32]
+        x = rc4(key, hashlib.md5(PAD + file_id).digest())
+        for i in range(1, 20):
+            x = rc4(bytes(c ^ i for c in key), x)
+        return x == U[:16]
 
     def obj_key(self, num, gen, aes):
         k = self.key + struct.pack("<I", num)[:3] + struct.pack("<I", gen)[:2] + (b"sAlT" if aes else b"")
@@ -596,6 +607,8 @@ class Crypt:
     def decrypt(self, data: bytes, num, gen) -> bytes:
         if self.key is None:
             return data
+        if self.method == "AES-256":
+            return aes_cbc_decrypt(self.key, data)
         if self.method == "AES-128":
             return aes_cbc_decrypt(self.obj_key(num, gen, True), data)
         if self.method in ("RC4", "None") or self.method.startswith("RC4"):
@@ -1681,7 +1694,7 @@ class PdfConverter:
             fid = bytes(ids[0]) if isinstance(ids, list) and ids and isinstance(ids[0], bytes) else b""
             if isinstance(enc, dict):
                 try:
-                    doc.crypt = Crypt(enc, fid)
+                    doc.crypt = Crypt(enc, fid, getattr(opts, "passwords", ()) or ())
                 except Exception as ex:  # noqa: BLE001
                     rep.warn(f"encryption dictionary: {ex}")
                     doc.crypt = None
@@ -1919,12 +1932,15 @@ class PdfConverter:
         rep.summary.update({"version": version + (f" (catalog /Version {cat_ver})" if cat_ver else "") if version else None,
                             "pages": len(pages), "title": info_out.get("Title") or (xmp or {}).get("fields", {}).get("title"),
                             "author": info_out.get("Author"), "producer": info_out.get("Producer"),
-                            "encrypted": (doc.crypt.info.get("method") + (" (decrypted, empty user password)" if doc.crypt.key else " (not decrypted)")) if doc.crypt else False,
+                            "encrypted": (doc.crypt.info.get("method") + (f" (decrypted, {doc.crypt.info.get('opened_with')})" if doc.crypt.key else " (not decrypted)")) if doc.crypt else False,
                             "xref": "+".join(s["kind"] for s in doc.sections) or "scanned",
                             "incremental_updates": rep.data["incremental_updates"],
                             "text_chars": text_chars, "fonts": len(rep.data["fonts"]), "images": len(img_out),
                             "outline_items": _count_outline(outl), "form_fields": len(fields), "embedded_files": len(emb_out),
                             "annotations": sum(len(p["annotations"]) for p in page_out)})
+        if doc.crypt and not doc.crypt.key:
+            for k in ("title", "author", "producer"):  # still-encrypted strings would be noise here (they stay in data.info)
+                rep.summary[k] = None
         rep.stats["objects"] = len(objs)
         rep.stats["covered_bytes"] = cov.covered_bytes()
         rep.markdown_sections.append(("PDF", self._md(rep, opts)))
@@ -2140,7 +2156,7 @@ class PdfConverter:
         if d.get("encryption"):
             e = d["encryption"]
             out.append(f"\n**Encryption:** {e.get('method')} V{e.get('V')} R{e.get('R')} — "
-                       + ("decrypted (empty user password)" if e.get("decrypted") else f"not decrypted: {e.get('why_not')}"))
+                       + (f"decrypted ({e.get('opened_with')})" if e.get("decrypted") else f"not decrypted: {e.get('why_not')}"))
         if d.get("info"):
             out.append("\n### Document info\n")
             out.append(table([{"key": k, "value": v} for k, v in d["info"].items()], opts))
