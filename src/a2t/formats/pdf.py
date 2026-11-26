@@ -705,6 +705,22 @@ def glyph_to_unicode(name: str) -> str | None:
     return None
 
 
+def _code_named_glyph(name: str, code: int) -> str | None:
+    """Glyph names that just spell their own code (/C41, /G2c, /g65, /cid32 ...),
+    common in Type3 and subset fonts from real producers. Only trusted when the
+    number in the name equals the code it is assigned to (hex or decimal), the
+    same heuristic poppler/pdf.js apply; the code is then read as WinAnsi."""
+    m = re.fullmatch(r"(?:[A-Za-z]{1,2}|cid|Cid|index)([0-9A-Fa-f]{2,4})", name.split(".")[0])
+    if not m:
+        return None
+    digits = m.group(1)
+    ok = int(digits, 16) == code or (digits.isdigit() and int(digits) == code)
+    if not ok:
+        return None
+    ch = std_table("WinAnsiEncoding")[code]
+    return None if ch in (None, "\ufffd") or (code < 32) else ch
+
+
 # ------------------------------------------------------------------ CMaps
 
 def parse_cmap(data: bytes) -> dict:
@@ -1255,7 +1271,28 @@ class Font:
                     else:
                         break
             self.fd = r(df.get("FontDescriptor"))
-            if enc not in ("Identity-H", "Identity-V") and not self.cmap:
+            if isinstance(enc, Stream):
+                # embedded CMap stream: report its name and take its codespace for code splitting
+                cname = r(enc.dict.get("CMapName"))
+                data = doc.decode_stream(enc)
+                ecs = []
+                if data is not None:
+                    try:
+                        ec = parse_cmap(data)
+                        ecs = ec["codespace"]
+                        if not cname:
+                            m = re.search(rb"/CMapName\s*/([^\s/\[\]<>(){}]+)", data)
+                            cname = m.group(1).decode("latin-1") if m else None
+                    except Exception as ex:  # noqa: BLE001
+                        doc.rep.warn(f"font {name}: embedded CMap: {ex}")
+                if enc.ref:
+                    doc.streams_used.add(enc.ref.num)
+                if ecs and not self.codespace:
+                    self.codespace = ecs
+                self.encoding_desc = f"embedded CMap {cname or '(unnamed)'}"
+                if not self.cmap:
+                    self.encoding_desc += " (no ToUnicode — codes shown as CIDs)"
+            elif enc not in ("Identity-H", "Identity-V") and not self.cmap:
                 self.encoding_desc = f"{enc} (predefined CMap, no ToUnicode — codes shown as CIDs)"
         else:
             self.fd = r(self.d.get("FontDescriptor"))
@@ -1291,6 +1328,8 @@ class Font:
                         code = x
                     elif isinstance(x, str) and 0 <= code < 256:
                         u = glyph_to_unicode(x)
+                        if u is None:
+                            u = _code_named_glyph(x, code)
                         self.table[code] = u if u is not None else "\ufffd"
                         code += 1
                         nd += 1
@@ -1339,6 +1378,19 @@ class Font:
                 w = 500.0 if not self.two_byte else 1000.0
             out.append((u or "", w * self.scale, len(c) == 1 and code == 32))
         return out
+
+    def type3_em(self) -> float:
+        """text-space em of one unit of font size: 1 for normal fonts; for Type3 the FontMatrix scale times the
+        FontBBox height (glyph space has no fixed 1000-unit em), falling back to FontMatrix * 1000"""
+        if self.subtype != "Type3":
+            return 1.0
+        r = self.doc.r
+        bb = r(self.d.get("FontBBox"))
+        try:
+            hgt = abs(float(r(bb[3])) - float(r(bb[1])))
+        except Exception:
+            hgt = 0.0
+        return self.scale * (hgt if hgt > 0 else 1000.0)
 
     def describe(self):
         return {"resource": self.name, "base_font": self.base, "subtype": self.subtype,
@@ -1466,7 +1518,7 @@ class TextRun:
                             continue
                         for u, w, is_sp in font.decode(it):
                             adv = (w * size + tc + (tw if is_sp else 0)) * th
-                            self._emit(tm, gs[-1], size, u, adv, rise)
+                            self._emit(tm, gs[-1], size, u, adv, rise, em=font.type3_em())
                             tm = _mat([1, 0, 0, 1, adv, 0], tm)
                 elif op == "Do" and operands:
                     nm = operands[-1]
@@ -1517,12 +1569,16 @@ class TextRun:
                 self.doc.rep.warn(f"content stream ({where}): operator {op}: {type(ex).__name__}: {ex}")
             operands = []
 
-    def _emit(self, tm, ctm, size, u, adv, rise, synthetic=False):
+    def _emit(self, tm, ctm, size, u, adv, rise, synthetic=False, em=1.0):
         if not u or self.chars > MAX_TEXT_CHARS:
             return
         m = _mat([size, 0, 0, size, 0, rise], _mat(tm, ctm))
         x, y = m[4], m[5]
         h = (m[2] ** 2 + m[3] ** 2) ** .5 or abs(size)
+        # Type3: the FontMatrix (not 1/1000) maps glyph space, so the visual em is size * FontMatrix * 1000
+        # (real files use Tf 0.24 with FontMatrix [1 0 0 1 0 0]); spacing/line thresholds need that em
+        if em and em > 0 and em != 1.0:
+            h *= min(em, 1e4)
         m2 = _mat([1, 0, 0, 1, adv, 0], _mat(tm, ctm))
         dx, dy = m[0], m[1]
         d = 0 if abs(dx) >= abs(dy) and dx >= 0 else 180 if abs(dx) >= abs(dy) else 90 if dy > 0 else 270
@@ -1731,6 +1787,11 @@ class PdfConverter:
             if run.unknown_ops:
                 ent["unknown_operators"] = run.unknown_ops
             ent["text"] = "\n".join(lines)
+            n_bad = sum(ent["text"].count(c) for c in ("\ufffd", "\uffff"))
+            if n_bad:
+                ent["unmapped_glyphs"] = n_bad
+                rep.warn(f"page {i + 1}: {n_bad} glyph(s) have no Unicode mapping (no usable ToUnicode/encoding); "
+                         "shown as U+FFFD/U+FFFF")
             all_text.append(ent["text"])
             ent["images_drawn"] = run.images
             # XObject images in resources
@@ -1744,7 +1805,7 @@ class PdfConverter:
                         images[key]["names"].add(nm)
                         images[key]["pages"].add(i + 1)
             # annotations
-            ent["annotations"] = self._annots(doc, p, i + 1, rep)
+            ent["annotations"] = self._annots(doc, p, i + 1, rep, fonts_ctx)
             page_out.append(ent)
         rep.data["pages"] = page_out
         # outlines
@@ -1897,7 +1958,7 @@ class PdfConverter:
         else:
             out.append({"dict": node, "inh": inh, "ref": ref})
 
-    def _annots(self, doc, p, pageno, rep):
+    def _annots(self, doc, p, pageno, rep, fonts_ctx=None):
         out = []
         an = doc.r(p.get("Annots"))
         for a in an if isinstance(an, list) else []:
@@ -1934,8 +1995,43 @@ class PdfConverter:
             if e["subtype"] == "Widget":
                 nm = doc.r(a.get("T"))
                 e["field"] = text_string(nm) if isinstance(nm, bytes) else None
+                # field value (widgets often have no /AP; viewers build it from /V + /DA); inherited via /Parent
+                node, hops = a, 0
+                while isinstance(node, dict) and hops < 32:
+                    v = doc.r(node.get("V"))
+                    if v is not None:
+                        e["value"] = text_string(v) if isinstance(v, bytes) else v if isinstance(v, (str, int, float, bool)) else _plain(doc, v, 2)
+                        break
+                    node, hops = doc.r(node.get("Parent")), hops + 1
+            if fonts_ctx is not None and e["subtype"] not in ("Link", "Popup"):
+                # visible text of the normal appearance stream (what viewers and pdftotext show for
+                # filled form fields, FreeText/stamp annotations), laid out like page text
+                apt = self._appearance_text(doc, a, fonts_ctx, pageno, rep)
+                if apt:
+                    e["appearance_text"] = apt
             out.append(e)
         return out
+
+    def _appearance_text(self, doc, a, fonts_ctx, pageno, rep):
+        ap = doc.r(a.get("AP"))
+        n = doc.r(ap.get("N")) if isinstance(ap, dict) else None
+        if isinstance(n, dict) and not isinstance(n, Stream):
+            as_ = doc.r(a.get("AS"))
+            n = doc.r(n.get(as_)) if as_ is not None else None
+        if not isinstance(n, Stream):
+            return None
+        data = doc.decode_stream(n)
+        if not data or b"T" not in data:
+            return None
+        if n.ref:
+            doc.streams_used.add(n.ref.num)
+        run = TextRun(doc, fonts_ctx)
+        try:
+            run.run(bytes(data), doc.r(n.dict.get("Resources")), [1, 0, 0, 1, 0, 0], 1, f"page {pageno} annotation")
+        except (RecursionError, Exception) as ex:  # noqa: BLE001
+            rep.warn(f"page {pageno}: annotation appearance text: {ex}")
+            return None
+        return "\n".join(layout(run.spans, 0)).strip() or None
 
     def _dest_page(self, doc, dest, pages):
         dest = doc.r(dest)

@@ -91,6 +91,37 @@ Last updated: 2026-11-26 06:27 MSK (latest: **new format family — animator/gam
 - `.qir`: `q0qir/src/lib.rs` at 28eff08 (`MAGIC`, `Bundle::encode`/`decode`, `Trailer::read`, `checksum`,
   `Manifest::problems`); written by `q0build/src/app.rs`/`builder.rs`.
 
+## Real-file verification (2026-11-26 06:30 MSK session)
+
+Corpus (outside the repo): /workspace/a2t-realcorpus (NOTICE lists every source URL + licence; run.sh converts all
+files under ulimit -v 2 GB / timeout 60 s into /workspace/a2t-realcorpus-out). 53 files, 0 crashes, 0 timeouts.
+Reference cross-checks: tools/crosscheck_pdf.py (pdftotext), tools/crosscheck_office.py (python-docx/openpyxl/
+python-pptx), new tools/crosscheck_psd_gltf.py (psd-tools 1.27 / pygltflib 1.16, installed in /workspace/a2t-devvenv).
+Regression copies: tests/samples/real (9 files, own NOTICE) + tests/test_real_files.py (9 tests).
+
+| format | real files | reference | status |
+|---|---|---|---|
+| PDF | 12 pdf.js test PDFs (Type3, CID/Type0, embedded CMap, forms, encrypted incremental update, broken startxref, TCPDF, 22-page Word export) | pdftotext | 7/12 identical; 9655 fixed (was garbage); diffs left are glyphs with no Unicode mapping on both sides (poppler prints raw codes, we print U+FFFD + new warning) and widget text (now reported per annotation) |
+| DOCX/XLSX/PPTX | 9 Apache POI / python-docx / python-pptx files | python-docx, openpyxl, python-pptx | all match (paragraphs, 110 cells incl. shared formulas, slide titles) |
+| PSD | 8 psd-tools fixtures (8/16/32-bit, groups, text, effects, masks, vector masks) | psd-tools | all match (header, layer names, opacity, visibility, bbox, text) after vector_bounds fix |
+| glTF/GLB | 7 Khronos samples (skins, morphs, animations, cameras, embedded, external .bin) | pygltflib | node/mesh/material/skin/animation/camera/accessor counts match |
+| Aseprite | 7 asefile fixtures (RGBA/indexed/grayscale, old palette chunk, tags, background, cel overflow) | none (asefile PNG renders not compared) | no errors; summaries plausible |
+| .blend | 6 assimp files: 2.48 (32-bit ptr), 2.52 gzip x2, 2.52, 2.71, 2.79 | none (Blender not installed) | no errors; default-scene camera transform + cube 8v/12e/6f correct; "SN" screens fixed |
+
+Bugs found + fixed: (1) PDF Type3/subset fonts with code-named glyphs (/C41, /G2c, /g65 matching their code) decoded to
+U+FFFD -> now mapped like poppler/pdf.js; (2) PDF Type3 em: Tf 0.24 + FontMatrix [1 0 0 1 0 0] made every glyph gap look
+like a word break ("P ro p e rty") -> text-space em = FontMatrix x FontBBox height; (3) PDF Type0 fonts with an embedded
+CMap stream reported "<Stream object at 0x...>" as encoding and ignored its codespace -> "embedded CMap <name>" + codespace;
+(4) PDF pages with unmappable glyphs were silent -> per-page unmapped_glyphs + warning; (5) PDF widgets without /AP lost
+their value -> annotation value (inherited /V) + appearance_text from /AP /N for widgets/FreeText/stamps;
+(6) PSD shape layers have an empty pixel rect -> vector_bounds from the vector-mask path (matches psd-tools bbox);
+(7) Blender < 2.80 screens (ID code "SN") were listed as "SN".
+
+Real-file gaps: no Blender 2.8+/3.x/4.x/zstd .blend yet (assimp only has <= 2.79; Blender test-files are LFS/svn);
+PDF CID TrueType without ToUnicode (TAMReview pages 2-22) -> could map via the embedded font's cmap; no real PSB,
+CMYK/Lab/indexed PSD, smart-object PSD (fixture download failed); Aseprite/blend have no reference decoder;
+glTF only count-checked (keyframe values not compared); no real ODF, OBJ/MTL or font files checked this session.
+
 ## Known gaps
 
 - Office: verified on synthetic + library-generated files only (no real Word/Excel/PowerPoint/LibreOffice-authored documents on the box). Not done: legacy binary .doc/.xls/.ppt (still OLE2 generic), DOCX fields (TOC/PAGE/REF as fields; only their result text), text boxes inside drawings (wps:txbx) and SmartArt text, numbering text with lvlText patterns/start values (Markdown uses 1./- counters), section-level header/footer mapping (first/even), style inheritance for run formatting (only direct formatting); XLSX conditional formats, data validation, pivot tables, tables (ListObjects), sparklines, rich text formatting in cells, locale-specific built-in formats 27-36/50-58 rendered as ISO dates, fractions/`?` formats approximated, A1-shift of shared formulas does not handle ranges with sheet prefixes containing quotes perfectly; PPTX: placeholder text inherited from layouts, SmartArt, animation/timings, section list; ODS hidden sheets via automatic table styles (`table:display` in a style, as LibreOffice writes) not resolved yet, ODF styles (bold/italic via automatic text styles) not mapped; OOXML strict namespace handled by local names but not tested on a real strict file; encrypted OOXML (CFB EncryptedPackage) is still the CFB converter.
@@ -155,6 +186,9 @@ Last updated: 2026-11-26 06:27 MSK (latest: **new format family — animator/gam
 - FLP: PyFLP can build models for only 2 box samples (FL 20.8.4.flp, multi-channel.flp); PyFLP drops plugins from insert slots it cannot attribute (a2t keeps them: 2 inserts in FL 20.8.4.flp) and normalises bool bytes (0x03 -> 0x01; a2t keeps the file byte).
 
 ## Prioritized TODO (next sessions)
+- (real-file, 2026-11-26) PDF: unmapped CID TrueType glyphs -> embedded font cmap reverse map (TAMReview.pdf);
+  fetch real Blender 2.8+/4.x (zstd) files; real PSB/CMYK/smart-object PSDs; glTF keyframe-value cross-check with
+  pygltflib; Aseprite composite vs asefile PNG renders; real ODF/OBJ/font files; Subsurf levels in blend modifiers.
 
 1. (done: QVM bytecode, QIR bundles — tests/test_qvm.py; `.q7s` themes + `.q0build` profiles in
    src/a2t/formats/q7s.py — every field of editor settings.rs `Theme` (+ ThemeGradients/CursorColors) and player

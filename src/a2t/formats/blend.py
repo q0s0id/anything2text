@@ -34,7 +34,7 @@ OB_TYPES = {0: "empty", 1: "mesh", 2: "curve", 3: "surface", 4: "text", 5: "meta
             27: "grease pencil", 28: "curves", 29: "point cloud", 30: "volume", 31: "grease pencil v3"}
 ID_CODES = {"OB": "Object", "ME": "Mesh", "MA": "Material", "SC": "Scene", "CA": "Camera", "LA": "Light", "AC": "Action",
             "IM": "Image", "TE": "Texture", "WO": "World", "NT": "Node tree", "GR": "Collection", "BR": "Brush",
-            "LI": "Library", "WM": "Window manager", "SR": "Screen", "WS": "Workspace", "CU": "Curve", "AR": "Armature",
+            "LI": "Library", "WM": "Window manager", "SR": "Screen", "SN": "Screen", "WS": "Workspace", "CU": "Curve", "AR": "Armature",
             "TX": "Text", "SO": "Sound", "MC": "Movie clip", "LS": "Line style", "PA": "Particle settings", "PL": "Palette",
             "PC": "Paint curve", "GD": "Grease pencil", "GP": "Grease pencil", "CF": "Cache file", "LP": "Light probe",
             "SPK": "Speaker", "SK": "Speaker", "KE": "Shape key", "MB": "Metaball", "LT": "Lattice", "VF": "Font",

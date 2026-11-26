@@ -616,6 +616,23 @@ def decode_tagged(key: str, body: bytes, layer: dict | None, rep, ctx) -> dict |
     return None
 
 
+def vector_bounds(L: dict, ctx: dict):
+    """Shape layers often have an empty pixel rect (0,0,0,0); their visible extent is the vector mask path.
+    Bounds of the knot anchor points in document pixels: {left, top, right, bottom} (same as psd-tools' bbox)."""
+    w, h = ctx.get("width") or 0, ctx.get("height") or 0
+    xs, ys = [], []
+    for b in L.get("tagged_blocks", []):
+        if b.get("key") in ("vmsk", "vsms") and isinstance(b.get("decoded"), dict):
+            for rec in b["decoded"].get("path_records", []):
+                p = rec.get("points_yx") if isinstance(rec, dict) else None
+                if p and len(p) == 6:
+                    ys.append(p[2] * h)
+                    xs.append(p[3] * w)
+    if not xs or not w or not h:
+        return None
+    return {"left": round(min(xs)), "top": round(min(ys)), "right": round(max(xs)), "bottom": round(max(ys))}
+
+
 def read_tagged(r: Rd, psb: bool, layer, rep, ctx, where: str, pad: int) -> list:
     blocks = []
     while r.p + 12 <= r.end and len(blocks) < MAX_TAGGED:
@@ -707,6 +724,9 @@ def layer_info(r: Rd, psb, rep, ctx, raw_len=False) -> dict:
             L["pascal_name"] = xr.pascal(4)
             L["name"] = L["pascal_name"]
             L["tagged_blocks"] = read_tagged(xr, psb, L, rep, ctx, f"layer {i}", 1)
+            vb = vector_bounds(L, ctx)
+            if vb:
+                L["vector_bounds"] = vb
             if xr.p < xr.end:
                 L["extra_unparsed"] = Blob(r.b[xr.p:xr.end], xr.p, "layer extra data")
             layers.append(L)
@@ -810,7 +830,7 @@ class PsdConverter:
                "reserved_zero": reserved == b"\0" * 6, "channels": nch, "width": w, "height": h, "depth": depth, "color_mode": mname}
         rep.data["header"] = hdr
         rep.summary.update({"kind": hdr["kind"], "size": f"{w}x{h}", "depth": depth, "color_mode": mname, "channels": nch})
-        ctx = {"mode": mname, "depth": depth, "palette": None, "texts": [], "thumbnails": [], "linked": [], "previews": [], "decoded": 0}
+        ctx = {"width": w, "height": h, "mode": mname, "depth": depth, "palette": None, "texts": [], "thumbnails": [], "linked": [], "previews": [], "decoded": 0}
         # colour mode data
         st = r.p
         ln = r.u("I")

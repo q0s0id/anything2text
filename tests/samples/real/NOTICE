@@ -1,0 +1,8 @@
+Real-world third-party files used as regression samples (unchanged copies).
+AnimatedMorphCube.glb, SimpleSkin.gltf - KhronosGroup/glTF-Sample-Assets, CC0 1.0
+layers_and_tags.aseprite - alpine-alpaca/asefile tests/data, MIT (c) asefile authors
+BlenderDefault_250_Compressed.blend - assimp/assimp test/models/BLEND, BSD-3-Clause (c) assimp team
+vector-mask.psd, 16bit5x5.psd - psd-tools/psd-tools tests/psd_files, MIT (c) psd-tools authors
+issue9655_reduced.pdf, annotation-tx.pdf - mozilla/pdf.js test/pdfs, distributed in the Apache-2.0 pdf.js repo
+poi-shared_formulas.xlsx - apache/poi test-data/spreadsheet/shared_formulas.xlsx, Apache-2.0
+Full source URLs: see /workspace/a2t-realcorpus/NOTICE pattern (raw.githubusercontent.com/<repo>/<branch>/<path>).
