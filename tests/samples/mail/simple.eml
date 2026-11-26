@@ -1,0 +1,25 @@
+Return-Path: <q0s@q0id.com>
+Received: from mail.q0id.com (mail.q0id.com [203.0.113.5])
+	by mx.example.org with ESMTPS id abc123
+	for <goji@example.org>; Thu, 26 Nov 2026 07:00:01 +0300
+From: =?UTF-8?B?0JDRgNGC0LXQvA==?= <q0s@q0id.com>
+To: "Goji, the bot" <goji@example.org>, team: alice@example.org, bob@example.org (Bob B);
+Cc: =?ISO-8859-1?Q?Andr=E9?= <andre@example.fr>
+Subject: =?UTF-8?Q?q0editor_beta=2E6_=E2=80=94_?=
+ =?UTF-8?Q?=D0=BF=D1=80=D0=B8=D0=B2=D0=B5=D1=82?=
+Date: Thu, 26 Nov 2026 07:00:00 +0300
+Message-ID: <beta6.1@q0id.com>
+MIME-Version: 1.0
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+X-Mailer: q0mail 0.1
+
+Hi Goji,
+
+The Linux port of q0editor lands in beta.6 =E2=80=94 =D0=BF=D1=80=D0=B8=D0=
+=B2=D0=B5=D1=82!
+A soft=
+ break joins this line.
+
+-- 
+q0s

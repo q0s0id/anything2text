@@ -1,0 +1,27 @@
+From: <Saved by Blink>
+Snapshot-Content-Location: https://q0id.com/q0player
+Subject: q0player web port
+Date: Thu, 26 Nov 2026 06:50:00 +0300
+MIME-Version: 1.0
+Content-Type: multipart/related;
+	type="text/html";
+	boundary="----MultipartBoundary--q0"
+
+------MultipartBoundary--q0
+Content-Type: text/html
+Content-ID: <frame-1@mhtml.blink>
+Content-Transfer-Encoding: quoted-printable
+Content-Location: https://q0id.com/q0player
+
+<!DOCTYPE html><html><head><meta http-equiv=3D"Content-Type" content=3D"text/=
+html; charset=3DUTF-8"><title>q0player</title></head><body><h2>Embed q0play=
+er</h2><p>Paste the <code>&lt;iframe&gt;</code> snippet.</p><img src=3D"htt=
+ps://q0id.com/logo.png"></body></html>
+------MultipartBoundary--q0
+Content-Type: image/png
+Content-Transfer-Encoding: base64
+Content-Location: https://q0id.com/logo.png
+
+iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNg+M/AAAADAQEAGN2N
+sAAAAABJRU5ErkJggg==
+------MultipartBoundary--q0--

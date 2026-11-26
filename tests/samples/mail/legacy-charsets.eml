@@ -1,0 +1,27 @@
+From: =?koi8-r?B?8NLJ18XU?= <ivan@example.ru>
+To: q0s@q0id.com
+Subject: =?windows-1251?B?z/Do4uXy?=
+Date: Tue, 24 Nov 2026 10:00:00 +0300
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary=b1
+
+--b1
+Content-Type: text/plain; charset=koi8-r
+Content-Transfer-Encoding: 8bit
+
+Привет, это KOI8-R текст.
+
+--b1
+Content-Type: text/plain; charset=x-unknown-cs
+
+plain ascii with unknown charset
+--b1
+Content-Type: application/octet-stream; name=hello.txt
+Content-Transfer-Encoding: x-uuencode
+Content-Disposition: attachment; filename=hello.txt
+
+begin 644 hello.txt
+4:&5L;&\@9G)O;2!U=65N8V]D90H 
+`
+end
+--b1--

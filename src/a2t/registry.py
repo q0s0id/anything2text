@@ -41,6 +41,8 @@ FORMAT_MODULES = [
     "a2t.formats.blend",
     "a2t.formats.pdf",
     "a2t.formats.office",
+    "a2t.formats.mail",
+    "a2t.formats.htmldoc",
     "a2t.formats.model3d",
     "a2t.formats.fonts",
     "a2t.formats.containers",

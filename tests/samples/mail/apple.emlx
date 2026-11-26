@@ -1,0 +1,11 @@
+182
+From: Bob <bob@example.org>
+To: q0s@q0id.com
+Subject: Original question
+Date: Wed, 25 Nov 2026 20:15:00 +0000
+Message-ID: <orig@example.org>
+
+Does q0player embed in any site?
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>flags</key><integer>8590195713</integer></dict></plist>
