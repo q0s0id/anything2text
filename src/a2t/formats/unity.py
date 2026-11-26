@@ -14,7 +14,8 @@
   crunch layout, older DXT crunched: legacy Binomial layout) (else raw data child), resolving ``m_StreamData``
   against .resS siblings (bundle nodes or files next to the .assets); AudioClip -> resource (FSB5 etc.) child from
   ``m_Resource`` (.resource) or inline ``m_AudioData``; Mesh / Sprite (``m_RD``) -> vertex channels, indices,
-  submeshes, bounds as JSON + OBJ / vertex CSV children via ``unity_mesh``; Sprite rect / pivot / texture reference.
+  submeshes, bounds as JSON + OBJ / vertex CSV children via ``unity_mesh``; Sprite rect / pivot / texture
+  reference + PNG crop of its texture / SpriteAtlas page (``unity_sprite``); SpriteAtlas render-data summary.
 """
 from __future__ import annotations
 
@@ -24,7 +25,7 @@ import re
 import struct
 
 from .. import budget, crunch, texdecode
-from . import unity_mesh
+from . import unity_mesh, unity_sprite
 from ..core import Blob, Report, partial_convert as _partial
 from ..markdown import esc
 from ..registry import register
@@ -60,6 +61,14 @@ INLINE_ARRAY = 4096  # primitive arrays longer than this are kept as raw bytes (
 
 # name -> bytes of sibling files (UnityFS nodes) so m_StreamData / m_Resource can be resolved
 SIBLINGS: contextvars.ContextVar = contextvars.ContextVar("unity_siblings", default=None)
+# path_id -> (w, h, RGBA bottom-up) | None for textures used by Sprites / SpriteAtlases of the file being converted
+_SPRITE_TEX: contextvars.ContextVar = contextvars.ContextVar("unity_sprite_tex", default=None)
+
+
+def _remember(o, w, h, rgba):
+    keep = _SPRITE_TEX.get()
+    if keep is not None and o.get("path_id") in keep and rgba:
+        keep[o["path_id"]] = (w, h, rgba)
 
 
 class _R:
@@ -492,6 +501,7 @@ def _crunched(rep, info, v, raw, uver, label, data_path, opts):
     crunched ones Binomial's legacy crunch (falls back to the other layout when the chosen one does not decode)."""
     from .containers import convert_child
     from ..imaging import encode_png_rgba
+    out = None
     hdr = crunch.header(raw)
     if hdr is None:
         info["raw_data"] = "kept raw (CRN header unreadable)"
@@ -522,8 +532,10 @@ def _crunched(rep, info, v, raw, uver, label, data_path, opts):
                 info.update(child=len(rep.children), detected=ch.format_id,
                             png=f"first mip: crunch -> {bfmt} -> RGBA (pure-Python), flipped to top-down")
                 rep.children.append(ch)
+                out = (cw, ch_, rgba)
     if not isinstance(v.get("image data"), Blob) or not v["image data"].data:
         rep.unparsed.append(Blob(raw, None, f"{label}: crunched texture data ({TEXTURE_FORMATS.get(v.get('m_TextureFormat'))})"))
+    return out
 
 
 
@@ -556,6 +568,7 @@ def _extract(rep, o, v, data_path, big, opts, uver=""):
         if raw and isinstance(w, int) and isinstance(h, int) and 0 < w * h <= budget.MAX_DECODE_PIXELS and fmt in _BPP \
                 and len(raw) >= w * h * _BPP[fmt]:
             rgba = _to_rgba(fmt, w, h, raw, big)
+            _remember(o, w, h, rgba)
             png = encode_png_rgba(w, h, _flip(rgba, w, h))
             ch = convert_child(png, f"{data_path}!/{label}.png", opts)
             info.update(child=len(rep.children), detected=ch.format_id, png="first mip, flipped to top-down")
@@ -563,7 +576,9 @@ def _extract(rep, o, v, data_path, big, opts, uver=""):
             if len(raw) > w * h * _BPP[fmt] and not isinstance(v.get("image data"), Blob):
                 rep.unparsed.append(Blob(raw, None, f"{label}: full texture data incl. mips (streamed)"))
         elif raw and fmt in _CRUNCHED and raw[:2] == b"Hx":
-            _crunched(rep, info, v, raw, uver, label, data_path, opts)
+            res = _crunched(rep, info, v, raw, uver, label, data_path, opts)
+            if res:
+                _remember(o, *res)
         elif raw and isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0 and TEXTURE_FORMATS.get(fmt) in texdecode.FORMATS \
                 and len(raw) >= texdecode.data_size(TEXTURE_FORMATS[fmt], w, h) and w * h <= MAX_BLOCK_DECODE_PIXELS:
             fname = TEXTURE_FORMATS[fmt]
@@ -573,6 +588,7 @@ def _extract(rep, o, v, data_path, big, opts, uver=""):
                 rgba = None
                 info["raw_data"] = f"kept raw ({ex})"
             if rgba is not None:
+                _remember(o, w, h, rgba)
                 png = encode_png_rgba(w, h, _flip(rgba, w, h))
                 ch = convert_child(png, f"{data_path}!/{label}.png", opts)
                 info.update(child=len(rep.children), detected=ch.format_id,
@@ -759,6 +775,93 @@ def _hand_decode(o, body, e, uver=""):
     return v, 0
 
 
+def _pid(ref):
+    return ref.get("m_PathID") if isinstance(ref, dict) and ref.get("m_FileID") == 0 and ref.get("m_PathID") else None
+
+
+def _sprite_textures(decoded):
+    """Same-file Texture2D path IDs referenced by Sprite render data / SpriteAtlas entries (decoded RGBA kept for them)."""
+    out = set()
+    for o, v in decoded:
+        if not isinstance(v, dict):
+            continue
+        if o["class"] == "Sprite" and isinstance(v.get("m_RD"), dict):
+            out.update(p for p in (_pid(v["m_RD"].get("texture")), _pid(v["m_RD"].get("alphaTexture"))) if p)
+        elif o["class"] == "SpriteAtlas" and isinstance(v.get("m_RenderDataMap"), dict):
+            for kv in v["m_RenderDataMap"].get("$map", []):
+                if isinstance(kv, list) and len(kv) == 2 and isinstance(kv[1], dict):
+                    out.update(p for p in (_pid(kv[1].get("texture")), _pid(kv[1].get("alphaTexture"))) if p)
+    return out
+
+
+def _sprite_images(rep, decoded, texcache, data_path, big, opts, uver):
+    """Sprite -> PNG child cropped from its (atlas) texture (``unity_sprite``); SpriteAtlas -> packed sprite summary."""
+    from .containers import convert_child
+    from ..imaging import encode_png_rgba
+    atlases, by_name = {}, {}
+    for o, v in decoded:
+        if o["class"] == "SpriteAtlas" and isinstance(v, dict):
+            atlases[o["path_id"]] = v
+            if isinstance(v.get("m_Name"), str):
+                by_name.setdefault(v["m_Name"], o["path_id"])
+            m = v.get("m_RenderDataMap")
+            entries = m.get("$map", []) if isinstance(m, dict) else []
+            info = o.setdefault("extracted", {"kind": "SpriteAtlas", "path_id": o["path_id"], "name": o.get("name")})
+            info.update(tag=v.get("m_Tag"), is_variant=v.get("m_IsVariant"),
+                        packed_sprites=len(v.get("m_PackedSprites") or []) if isinstance(v.get("m_PackedSprites"), list) else None,
+                        sprite_names=v.get("m_PackedSpriteNamesToIndex") if isinstance(v.get("m_PackedSpriteNamesToIndex"), list) else None,
+                        render_data=len(entries),
+                        textures=sorted({p for kv in entries if isinstance(kv, list) and len(kv) == 2 and isinstance(kv[1], dict)
+                                         for p in [_pid(kv[1].get("texture"))] if p}))
+    texcache = texcache or {}
+    for o, v in decoded:
+        if o["class"] != "Sprite" or not isinstance(v, dict) or not isinstance(o.get("extracted"), dict):
+            continue
+        info = o["extracted"]
+        try:
+            rd, src = v.get("m_RD") if isinstance(v.get("m_RD"), dict) else {}, "m_RD"
+            apid = _pid(v.get("m_SpriteAtlas"))
+            if apid is None and isinstance(v.get("m_AtlasTags"), list) and v["m_AtlasTags"]:
+                apid = by_name.get(v["m_AtlasTags"][0])
+            if apid in atlases:
+                ent = unity_sprite.atlas_entry(atlases[apid], v.get("m_RenderDataKey"))
+                if ent is not None:
+                    rd, src = ent, f"SpriteAtlas {atlases[apid].get('m_Name')!r} (path_id {apid})"
+            tex = rd.get("texture") if isinstance(rd, dict) else None
+            tpid = _pid(tex)
+            if tpid is None:
+                ext = isinstance(tex, dict) and tex.get("m_FileID")
+                info["image_note"] = (f"not cropped: texture is in external file #{tex.get('m_FileID')}" if ext
+                                      else "not cropped: no texture reference (atlas not in this file?)")
+                continue
+            t = texcache.get(tpid)
+            if t is None:
+                info["image_note"] = f"not cropped: texture path_id {tpid} not decoded / not in this file"
+                continue
+            mesh = None
+            s = rd.get("settingsRaw")
+            if isinstance(s, int) and not s >> 1 & 1 and not s >> 6 & 1 and isinstance(v.get("m_RD"), dict):
+                try:
+                    _, attrs, fg = unity_mesh.decode_arrays(v["m_RD"], uver, ">" if big else "<")
+                    tris = [f for _, topo, fl in fg if topo == "triangles" for f in fl]
+                    if attrs.get("uv0") and tris:
+                        mesh = (attrs["uv0"], tris)
+                except (ValueError, struct.error, KeyError, TypeError):
+                    mesh = None
+            w, h, rgba, notes = unity_sprite.sprite_image(t, rd, texcache.get(_pid(rd.get("alphaTexture"))), mesh)
+            if not w or not h:
+                info["image_note"] = "not cropped: empty texture rect"
+                continue
+            label = info.get("name") or f"Sprite_{o['path_id']}"
+            ch = convert_child(encode_png_rgba(w, h, rgba), f"{data_path}!/{label}.sprite.png", opts)
+            info["image"] = {"child": len(rep.children), "detected": ch.format_id, "size": [w, h], "texture_path_id": tpid,
+                             "render_data": src, **notes}
+            rep.children.append(ch)
+        except Exception as ex:  # noqa: BLE001 - one bad sprite must not lose the rest
+            info["image_note"] = f"not cropped: {type(ex).__name__}: {ex}"
+
+
+
 @register
 class UnitySerializedConverter:
     id = "unity_serialized"
@@ -831,19 +934,25 @@ class UnitySerializedConverter:
                             container.setdefault(kv[1]["asset"]["m_PathID"], kv[0])
                     except (KeyError, TypeError, IndexError):
                         pass
-        for o, v in decoded:
-            if o["path_id"] in container:
-                o["container_path"] = container[o["path_id"]]
-            try:
-                info = _extract(rep, o, v, path, big, opts, h.get("unity_version") or "") if isinstance(v, dict) else {}
-            except Exception as ex:  # noqa: BLE001
-                info = {"error": f"{type(ex).__name__}: {ex}"}
-            if info:
-                info.update(path_id=o["path_id"], name=o.get("name"))
-                if o.get("container_path"):
-                    info["container_path"] = o["container_path"]
-                o["extracted"] = info
-                extracted.append(info)
+        tok = _SPRITE_TEX.set({pid: None for pid in _sprite_textures(decoded)})
+        try:
+            for o, v in decoded:
+                if o["path_id"] in container:
+                    o["container_path"] = container[o["path_id"]]
+                try:
+                    info = _extract(rep, o, v, path, big, opts, h.get("unity_version") or "") if isinstance(v, dict) else {}
+                except Exception as ex:  # noqa: BLE001
+                    info = {"error": f"{type(ex).__name__}: {ex}"}
+                if info:
+                    info.update(path_id=o["path_id"], name=o.get("name"))
+                    if o.get("container_path"):
+                        info["container_path"] = o["container_path"]
+                    o["extracted"] = info
+                    extracted.append(info)
+            texcache = _SPRITE_TEX.get()
+        finally:
+            _SPRITE_TEX.reset(tok)
+        _sprite_images(rep, decoded, texcache, path, big, opts, h.get("unity_version") or "")
         names = {o["path_id"]: (o["class"], o.get("name")) for o in objs}
         for info in extracted:   # same-file PPtrs (sprite -> texture / atlas) get the target's class + name
             for k in ("texture", "alpha_texture", "sprite_atlas"):

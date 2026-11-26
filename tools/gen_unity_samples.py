@@ -16,6 +16,10 @@
 * tt_mobile_tex.assets  v22, BC6H (ramp into the HDR range + constant block, random blocks), ATC RGB4 (both colour
   methods) / ATC RGBA8 (interpolated alpha) + random blocks, PVRTC 4bpp (solid / punch-through) + random PVRTC
   RGB/RGBA 2bpp/4bpp (Morton-ordered power-of-two block grids) for the texture2ddecoder / PVRTDecompress cross-check
+* tt_sprite_crop.assets  v22 / Unity 2020.3: 8x8 RGBA32 sheet + R8 alpha texture, Sprites (with m_RenderDataKey /
+  m_AtlasTags / m_SpriteAtlas) cropped plain, packed with flip H / flip V / rotate 180 / rotate 90, fractional rect,
+  split alpha, tight mesh (one triangle), via SpriteAtlas PPtr and via atlas tag, external texture; SpriteAtlas with
+  m_RenderDataMap (pair<GUID, SInt64> keys)
 * tt_crunch_legacy.assets  v17 / Unity 2017.1: DXT1Crunched + DXT5Crunched in the legacy (Binomial v1.04) layout
 * tt_mesh.assets       v22 / Unity 2020.3 type trees (written by a generic tree serializer): Mesh "mixed" (two vertex
   streams, Float/Float16/UNorm8/UNorm16/UInt8 channels, 32-bit indices, triangles + quads (baseVertex) + lines
@@ -543,7 +547,10 @@ def ser(nd, val, w):
         w.s(val)
     elif t == "TypelessData":
         w.p("i", len(val)); w.b += val
-    elif t == "vector":
+    elif t == "pair":
+        ser(ch[0], val[0], w)
+        ser(ch[1], val[1], w)
+    elif t in ("vector", "map"):
         elem = ch[0][5][1]
         if elem[0] == "UInt8":
             w.p("i", len(val)); w.b += bytes(val)
@@ -722,9 +729,102 @@ def mesh_file():
     return serialized(22, e, [(43, MESH_TREE), (213, SPRITE_TREE), (28, TEX_TREE)], objs, uver="2020.3.1f1")
 
 
+# ---------------------------------------------------------------- sprites cropped from textures / SpriteAtlas
+GUID_NODE = N("GUID", "first", -1, 0, [N("unsigned int", f"data[{i}]", 4) for i in range(4)])
+RDKEY = N("pair", "m_RenderDataKey", -1, 0, [GUID_NODE, N("SInt64", "second", 8)])
+SPRITE_TREE2 = N("Sprite", "Base", -1, 0, SPRITE_TREE[5][:8] + [
+    RDKEY, V("m_AtlasTags", S("data")), PPTR("m_SpriteAtlas", "SpriteAtlas")] + SPRITE_TREE[5][8:])
+ATLAS_DATA = N("SpriteAtlasData", "second", -1, 0, [
+    PPTR("texture", "Texture2D"), PPTR("alphaTexture", "Texture2D"),
+    N("Rectf", "textureRect", -1, 0, [N("float", k, 4) for k in ("x", "y", "width", "height")]),
+    _vec("textureRectOffset", 2), _vec("atlasRectOffset", 2), _vec("uvTransform", 4), N("float", "downscaleMultiplier", 4),
+    N("unsigned int", "settingsRaw", 4)])
+ATLAS_TREE = N("SpriteAtlas", "Base", -1, 0, [
+    S("m_Name"), V("m_PackedSprites", PPTR("data", "Sprite")), V("m_PackedSpriteNamesToIndex", S("data")),
+    N("map", "m_RenderDataMap", -1, 0, [N("Array", "Array", -1, 0, [
+        N("int", "size", 4), N("pair", "data", -1, 0, [N("pair", "first", -1, 0, [GUID_NODE, N("SInt64", "second", 8)]),
+                                                         ATLAS_DATA])], arr=1)]),
+    S("m_Tag"), N("bool", "m_IsVariant", 1, AL)])
+SHEET = bytes(c for y in range(8) for x in range(8) for c in (x * 30 + 1, y * 30 + 1, 77, 255))   # bottom-up rows
+SPRITE_SPECS = (  # name, textureRect (x, y, w, h), settingsRaw, atlas key / tags, texture pid, alpha pid
+    ("plain", (1, 2, 3, 2), 2 | 64, None, 1, 0),
+    ("flip_h", (0, 0, 3, 2), 1 | 2 | (1 << 2) | 64, None, 1, 0),
+    ("flip_v", (0, 0, 3, 2), 1 | 2 | (2 << 2) | 64, None, 1, 0),
+    ("rot180", (0, 0, 3, 2), 1 | 2 | (3 << 2) | 64, None, 1, 0),
+    ("rot90", (4, 4, 2, 3), 1 | 2 | (4 << 2) | 64, None, 1, 0),
+    ("fractional", (0.6, 1.4, 2.5, 2.2), 2 | 64, None, 1, 0),
+    ("split_alpha", (2, 2, 4, 4), 2 | 64, None, 1, 2),
+    ("tight", (0, 4, 4, 4), 1, None, 1, 0),
+    ("atlased", (0, 0, 0, 0), 2 | 64, ("ptr", (1, 2, 3, 4)), 0, 0),
+    ("by_tag", (0, 0, 0, 0), 2 | 64, ("tag", (5, 6, 7, 8)), 0, 0),
+    ("external", (0, 0, 2, 2), 2 | 64, None, ("ext", 7), 0),
+)
+ATLAS_RECTS = {(1, 2, 3, 4): (5, 0, 3, 3), (5, 6, 7, 8): (2, 5, 2, 2)}
+
+
+def _rect(r):
+    return dict(zip(("x", "y", "width", "height"), map(float, r)))
+
+
+def sprite_obj(e, name, rect, settings, atlas, tex, alpha):
+    """Sprite (SPRITE_TREE2): 4-vertex quad (tight: one triangle) whose UVs cover ``rect`` of the 8x8 sheet."""
+    x, y, w_, h_ = rect
+    if name == "tight":
+        uv = [(x / 8, y / 8), ((x + w_) / 8, y / 8), (x / 8, (y + h_) / 8)]
+        idx = (0, 1, 2)
+    else:
+        uv = [(x / 8, y / 8), ((x + w_) / 8, y / 8), ((x + w_) / 8, (y + h_) / 8), (x / 8, (y + h_) / 8)]
+        idx = (0, 1, 2, 2, 3, 0)
+    pos = [((u * 8 - x) / 2, (v * 8 - y) / 2, 0.0) for u, v in uv]
+    s0 = b"".join(struct.pack(e + "3f", *p) for p in pos)
+    data = s0 + bytes((-len(s0)) % 16) + b"".join(struct.pack(e + "2f", *t) for t in uv)
+    fid, pid = (tex[1], 1) if isinstance(tex, tuple) else (0, tex)
+    rd = {"texture": {"m_FileID": fid, "m_PathID": pid}, "alphaTexture": {"m_FileID": 0, "m_PathID": alpha},
+          "m_SubMeshes": [_sub(0, len(idx), 0, 0, 0, len(uv))], "m_IndexBuffer": list(struct.pack(e + f"{len(idx)}H", *idx)),
+          "m_VertexData": {"m_VertexCount": len(uv), "m_Channels": _channels({0: (0, 0, 0, 3), 4: (1, 0, 0, 2)}), "m_DataSize": data},
+          "textureRect": _rect(rect), "textureRectOffset": {"x": 0.0, "y": 0.0}, "atlasRectOffset": {"x": -1.0, "y": -1.0},
+          "settingsRaw": settings, "uvTransform": dict(zip("xyzw", (2.0, 0.0, 2.0, 0.0))), "downscaleMultiplier": 1.0}
+    key = atlas[1] if atlas else (0, 0, 0, 0)
+    v = {"m_Name": name, "m_Rect": _rect((0, 0, w_, h_)), "m_Offset": {"x": 0.0, "y": 0.0},
+         "m_Border": dict(zip("xyzw", (0.0,) * 4)), "m_PixelsToUnits": 2.0, "m_Pivot": {"x": 0.5, "y": 0.5},
+         "m_Extrude": 1, "m_IsPolygon": False,
+         "m_RenderDataKey": [{f"data[{i}]": key[i] for i in range(4)}, 21300000 if atlas else 0],
+         "m_AtlasTags": ["sheet_atlas"] if atlas and atlas[0] == "tag" else [],
+         "m_SpriteAtlas": {"m_FileID": 0, "m_PathID": 3 if atlas and atlas[0] == "ptr" else 0},
+         "m_RD": rd, "m_PhysicsShape": []}
+    w = W(e); ser(SPRITE_TREE2, v, w)
+    return bytes(w.b)
+
+
+def atlas_obj(e, sprite_pids):
+    data = []
+    for key, r in ATLAS_RECTS.items():
+        data.append([[{f"data[{i}]": key[i] for i in range(4)}, 21300000],
+                     {"texture": {"m_FileID": 0, "m_PathID": 1}, "alphaTexture": {"m_FileID": 0, "m_PathID": 0},
+                      "textureRect": _rect(r), "textureRectOffset": {"x": 0.0, "y": 0.0}, "atlasRectOffset": {"x": 0.0, "y": 0.0},
+                      "uvTransform": dict(zip("xyzw", (2.0, 0.0, 2.0, 0.0))), "downscaleMultiplier": 1.0, "settingsRaw": 3 | 64}])
+    v = {"m_Name": "sheet_atlas", "m_PackedSprites": [{"m_FileID": 0, "m_PathID": p} for p in sprite_pids],
+         "m_PackedSpriteNamesToIndex": ["atlased", "by_tag"], "m_RenderDataMap": data, "m_Tag": "sheet_atlas", "m_IsVariant": False}
+    w = W(e); ser(ATLAS_TREE, v, w)
+    return bytes(w.b)
+
+
+def sprite_crop_file():
+    e = "<"
+    objs = [(1, 0, tex_obj(e, "sheet", 8, 8, 4, SHEET)), (2, 0, tex_obj(e, "alpha_tex", 8, 8, 63, bytes(range(0, 256, 4))))]
+    pids = {}
+    for i, (name, rect, st, atlas, tex, alpha) in enumerate(SPRITE_SPECS):
+        pids[name] = 10 + i
+        objs.append((10 + i, 1, sprite_obj(e, name, rect, st, atlas, tex, alpha)))
+    objs.append((3, 2, atlas_obj(e, [pids["atlased"], pids["by_tag"]])))
+    objs.sort()
+    return serialized(22, e, [(28, TEX_TREE), (213, SPRITE_TREE2), (687078895, ATLAS_TREE)], objs, uver="2020.3.1f1",
+                      externals=("other.assets",))
+
+
 FILES = {"pcm16.fsb": fsb5_pcm16, "tt_v22.assets": v22, "tt_v22.assets.resS": resS, "tt_v22.resource": resource, "tt_bundle.unity3d": bundle,
          "notree_v17.assets": notree, "tt_v15_be.assets": v15_be, "tt_compressed_tex.assets": compressed_tex, "tt_crunch_legacy.assets": crunch_legacy,
-         "tt_mesh.assets": mesh_file, "tt_mobile_tex.assets": mobile_tex}
+         "tt_mesh.assets": mesh_file, "tt_mobile_tex.assets": mobile_tex, "tt_sprite_crop.assets": sprite_crop_file}
 
 
 def main():
