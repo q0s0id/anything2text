@@ -53,7 +53,7 @@ def convert_child(data: bytes, name: str, opts) -> Report:
 class ZipConverter:
     id = "zip"
     name = "ZIP archive"
-    extensions = (".zip", ".jar", ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".epub", ".whl", ".nupkg", ".vsix")
+    extensions = (".zip", ".jar", ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".whl", ".nupkg", ".vsix")
     description = "Every entry with metadata (method, sizes, CRC, times) and a fully converted child report per file."
 
     def sniff(self, head, path):
