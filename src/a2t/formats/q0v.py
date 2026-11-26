@@ -28,6 +28,7 @@ import hashlib
 import struct
 import zlib
 
+from .. import budget as _budget
 from ..core import Blob, Coverage, Report
 from ..imaging import stats_and_preview
 from ..markdown import table
@@ -47,6 +48,14 @@ FIELDS = [("magic", 0, "4s"), ("version", 4, "H"), ("flags", 6, "H"), ("width", 
 
 def read_header(b: bytes) -> dict:
     return {n: struct.unpack_from("<" + f, b, o)[0] for n, o, f in FIELDS if o + struct.calcsize(f) <= len(b)}
+
+
+def _png_ihdr_pixels(png: bytes) -> int:
+    """width*height declared by the IHDR chunk (0 if absent), read before any decoding."""
+    if len(png) >= 24 and png[12:16] == b"IHDR":
+        w, h = struct.unpack_from(">II", png, 16)
+        return w * h
+    return 0
 
 
 def png_rgba(png: bytes):
@@ -76,7 +85,12 @@ def png_rgba(png: bytes):
         elif typ == b"IDAT":
             idat += body
         pos += 12 + ln
-    px = png_pixels(ihdr, zlib.decompress(bytes(idat)), pal, trns)
+    if ihdr["width"] * ihdr["height"] > _budget.MAX_DECODE_PIXELS:
+        raise ValueError("frame over the pixel decode budget")
+    raw = _budget.inflate(bytes(idat), 15, strict=True)
+    if raw.truncated:
+        raise ValueError(f"IDAT inflates beyond the {raw.cap}-byte budget")
+    px = png_pixels(ihdr, raw, pal, trns)
     return ihdr["width"], ihdr["height"], px, {"color_type": ihdr["color_type"], "png_width": ihdr["width"], "png_height": ihdr["height"]}
 
 
@@ -210,6 +224,10 @@ class Q0vConverter:
                 u["error"] = "payload is not a PNG"
                 u["raw"] = Blob(png, off, f"frame {fi} payload")
                 bad(f"frame {fi} payload is not a PNG")
+            elif budget > 0 and _png_ihdr_pixels(png) > _budget.MAX_DECODE_PIXELS:
+                pxn = _png_ihdr_pixels(png)
+                u["note"] = f"frame PNG declares {pxn} pixels (over the {_budget.MAX_DECODE_PIXELS}-pixel decode budget); not decoded (bytes covered by sha256 + offset)"
+                _budget.note(rep, "decoded pixels per q0v frame", _budget.MAX_DECODE_PIXELS, frame=fi, pixels=pxn)
             elif budget > 0:
                 try:
                     w, hh, px, info = png_rgba(png)
@@ -234,6 +252,7 @@ class Q0vConverter:
                     rep.warn(f"frame {fi}: could not decode PNG: {u['error']}")
             else:
                 u["note"] = "pixel budget exhausted; payload not decoded (bytes still covered by sha256 + offset)"
+                _budget.note(rep, "decoded pixels per q0v file", 12_000_000, kept="remaining frame payloads: offset, length, sha256")
             uniq.append(u)
 
         # ---------------- audio
@@ -271,8 +290,13 @@ class Q0vConverter:
                         if p + 8 + cl > len(payload):
                             bad("truncated q0v audio block"); blocks.append(blk); break
                         try:
-                            dec = zlib.decompress(payload[p + 8:p + 8 + cl])
-                            if len(dec) != dl:
+                            dec = _budget.inflate(payload[p + 8:p + 8 + cl], 15, max_out=dl + 1, strict=True)
+                            if dec.truncated:
+                                blk["decoded_actual"] = f">{len(dec) - 1}"
+                                bad(f"audio block at {ao + p} inflates to more than {dl} bytes, header says {dl}")
+                                if dec.budget_hit:
+                                    _budget.note(rep, "inflated q0v audio bytes", dec.cap, block_offset=ao + p)
+                            elif len(dec) != dl:
                                 blk["decoded_actual"] = len(dec)
                                 bad(f"audio block at {ao + p} inflates to {len(dec)} bytes, header says {dl}")
                             out += dec

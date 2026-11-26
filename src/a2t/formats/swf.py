@@ -14,6 +14,7 @@ import lzma
 import struct
 import zlib
 
+from .. import budget
 from ..core import Blob, Report
 from ..imaging import stats_and_preview
 from ..markdown import esc, table
@@ -398,10 +399,21 @@ def decode_lossless(code: int, r: Rd) -> dict:
     d = {"id": cid, "format": {3: "8-bit colormapped", 4: "15-bit RGB", 5: "32-bit ARGB" if alpha else "24-bit RGB (XRGB)"}.get(fmt, fmt), "width": w, "height": h}
     ncol = r.u8() + 1 if fmt == 3 else 0
     comp = r.bytes()
+    # a valid bitmap inflates to palette + padded rows; cap there (+ slack) so a zlib bomb stops early
+    expect = ncol * (4 if alpha else 3) + h * (((w + 3) & ~3) if fmt == 3 else ((w * 2 + 3) & ~3) if fmt == 4 else w * 4)
     try:
-        raw = zlib.decompress(comp)
+        raw = budget.inflate(comp, 15, max_out=max(expect, 1 << 20) + (1 << 20), strict=True)
     except zlib.error as e:
         d["error"] = f"zlib: {e}"
+        return d
+    if raw.truncated:
+        d["budget_exceeded"] = {"what": "inflated bitmap bytes", "limit": raw.cap, "expected": expect}
+        d["decompressed_bytes"] = len(raw)
+        d["note"] = "zlib data inflates beyond the bitmap size: stopped (budget); tag bytes kept raw"
+        return d
+    if w * h > budget.MAX_DECODE_PIXELS:
+        d["budget_exceeded"] = {"what": "decoded bitmap pixels", "limit": budget.MAX_DECODE_PIXELS, "pixels": w * h}
+        d["decompressed_bytes"] = len(raw)
         return d
     out = bytearray(w * h * 4)
     try:
@@ -870,6 +882,9 @@ class SwfParser:
             self.define(d["id"], "morph shape", d)
         elif code in (20, 36):
             d = decode_lossless(code, r)
+            if d.get("budget_exceeded"):
+                bx = dict(d["budget_exceeded"])
+                budget.note(self.rep, bx.pop("what"), bx.pop("limit"), bitmap_id=d["id"], **bx)
             t.update(id=d["id"], width=d["width"], height=d["height"])
             self.define(d["id"], "bitmap", d)
         elif code in (6, 21, 35, 90):
@@ -883,7 +898,12 @@ class SwfParser:
                 alpha = r.bytes()
                 if alpha:
                     try:
-                        d["alpha_bytes"] = len(zlib.decompress(alpha))
+                        ab = budget.inflate(alpha, 15, strict=True)
+                        d["alpha_bytes"] = len(ab)
+                        if ab.truncated:
+                            d["alpha_truncated"] = True
+                            d["alpha_raw"] = Blob(alpha, None, "alpha (not fully inflated: budget)")
+                            budget.note(self.rep, "inflated JPEG alpha bytes", ab.cap, bitmap_id=cid)
                     except zlib.error:
                         d["alpha_raw"] = Blob(alpha, None, "alpha (undecoded)")
             else:
@@ -1249,21 +1269,28 @@ class SwfConverter:
             body = data
         elif sig == "CWS":
             d = zlib.decompressobj()
-            out, pos, good, cap = [], 8, 8, max(flen, 1 << 20) * 2 + (64 << 20)
+            full_cap = max(flen, 1 << 20) * 2 + (64 << 20)
+            cap = min(full_cap, budget.inflate_cap())
+            out, pos, good = bytearray(), 8, 8
             try:
-                while pos < len(data) and sum(map(len, out)) < cap and not d.eof:
+                while pos < len(data) and len(out) < cap and not d.eof:
                     good = pos
-                    out.append(d.decompress(data[pos:pos + 4096], cap - sum(map(len, out))))
+                    out += d.decompress(data[pos:pos + 4096], cap - len(out))
                     pos += 4096
-                    while d.unconsumed_tail and sum(map(len, out)) < cap:
-                        out.append(d.decompress(d.unconsumed_tail, cap - sum(map(len, out))))
+                    while d.unconsumed_tail and len(out) < cap:
+                        out += d.decompress(d.unconsumed_tail, cap - len(out))
             except zlib.error as e:
                 # keep everything inflated before the damage; the corrupt rest stays as raw bytes
-                done = sum(map(len, out))
+                done = len(out)
                 rep.errors.append({"converter": "swf", "error": f"zlib stream damaged after {done} inflated bytes: {e}"})
                 rep.warn(f"zlib error: {e}; using the {done} bytes inflated so far")
                 rep.unparsed.append(Blob(data[good:], good, "zlib stream from the damaged 4 KiB block on"))
-            body = data[:8] + b"".join(out)
+            budget.charge(len(out))
+            if len(out) >= cap and not d.eof and cap < full_cap:
+                budget.note(rep, "inflated SWF body bytes", cap, declared=flen, kept="zlib stream after the cut as raw bytes")
+                rep.unparsed.append(Blob(data[good:], good, "zlib stream not inflated (budget) from this 4 KiB block on"))
+            body = data[:8] + bytes(out)
+            del out
             if d.unused_data:
                 rep.unparsed.append(Blob(d.unused_data, len(data) - len(d.unused_data), "bytes after zlib stream"))
             if not d.eof:
@@ -1275,7 +1302,12 @@ class SwfConverter:
             filt = lzma._decode_filter_properties(lzma.FILTER_LZMA1, props)
             dec = lzma.LZMADecompressor(lzma.FORMAT_RAW, filters=[filt])
             try:
-                body = data[:8] + dec.decompress(data[17:17 + clen], max_length=flen - 8)
+                lcap = min(max(flen - 8, 0), budget.inflate_cap())
+                body = data[:8] + dec.decompress(data[17:17 + clen], max_length=lcap)
+                budget.charge(len(body) - 8)
+                if lcap < flen - 8 and len(body) - 8 >= lcap and not dec.eof:
+                    budget.note(rep, "inflated SWF body bytes", lcap, declared=flen, kept="LZMA stream raw")
+                    rep.unparsed.append(Blob(data[17:17 + clen], 17, "LZMA stream (not fully decompressed: budget)"))
             except lzma.LZMAError as e:
                 rep.warn(f"LZMA: {e}")
                 body = data[:8]

@@ -31,6 +31,7 @@ import shutil
 import subprocess
 import zlib
 
+from .. import budget
 from ..core import Blob, BinReader, Coverage, Report
 from ..registry import register
 
@@ -131,11 +132,12 @@ def open_container(data: bytes) -> dict:
         if version == Q1S_CONTAINER_PACKED:
             bv = int.from_bytes(data[6:8], "little")
             ln = int.from_bytes(data[8:12], "little")
-            body = zlib.decompressobj(-15)
-            raw = body.decompress(data[12:], ln + 1)
+            raw = budget.inflate(data[12:], -15, max_out=ln + 1)
             info.update(layout="q1s packed container (900)", body_version=bv, body_length=ln, packed=True,
-                        compressed_length=len(data) - 12, body=raw, body_offset=None,
-                        inflate_ok=len(raw) == ln and body.eof, trailing_after_deflate=len(body.unused_data))
+                        compressed_length=len(data) - 12, body=bytes(raw), body_offset=None,
+                        inflate_ok=len(raw) == ln and raw.eof, trailing_after_deflate=len(raw.unused_data))
+            if raw.budget_hit:
+                info["budget_truncated"] = {"inflated": len(raw), "limit": raw.cap}
         else:
             info.update(layout="q1s unpacked", body_version=version, packed=False, body=data[6:], body_offset=6)
         info["header_version_name"] = "CONTAINER_PACKED" if version == 900 else Q1S_BODY_VERSIONS.get(version, "UNKNOWN")
@@ -145,11 +147,12 @@ def open_container(data: bytes) -> dict:
         if version == Q0S_VERSION_PACKED:
             bv = int.from_bytes(data[6:8], "little")
             ln = int.from_bytes(data[8:12], "little")
-            d = zlib.decompressobj(-15)
-            raw = d.decompress(data[12:], ln + 1)
+            raw = budget.inflate(data[12:], -15, max_out=ln + 1)
             info.update(layout="q0s v42 packed", body_version=bv, body_length=ln, packed=True,
-                        compressed_length=len(data) - 12, body=raw, body_offset=None,
-                        inflate_ok=len(raw) == ln and d.eof, trailing_after_deflate=len(d.unused_data))
+                        compressed_length=len(data) - 12, body=bytes(raw), body_offset=None,
+                        inflate_ok=len(raw) == ln and raw.eof, trailing_after_deflate=len(raw.unused_data))
+            if raw.budget_hit:
+                info["budget_truncated"] = {"inflated": len(raw), "limit": raw.cap}
         else:
             info.update(layout="q0s unpacked vector", body_version=version + 1, packed=False, body=data[6:], body_offset=6)
     else:
@@ -187,6 +190,14 @@ def find_bridge() -> str | None:
     return shutil.which("q0dump")
 
 
+def _bridge_limits():  # child process: address-space cap (a hostile file must not take the machine down)
+    try:
+        import resource
+        resource.setrlimit(resource.RLIMIT_AS, (budget.BRIDGE_MAX_MEMORY, budget.BRIDGE_MAX_MEMORY))
+    except Exception:
+        pass
+
+
 def run_bridge(path: str, data: bytes) -> dict | None:
     exe = find_bridge()
     if not exe:
@@ -200,8 +211,15 @@ def run_bridge(path: str, data: bytes) -> dict | None:
         os.close(fd)
         path = tmp
     try:
-        p = subprocess.run([exe, "dump", path], capture_output=True, timeout=600)
-        out = p.stdout.decode("utf-8", "replace").strip()
+        import tempfile
+        with tempfile.TemporaryFile() as fo:
+            p = subprocess.run([exe, "dump", path], stdout=fo, stderr=subprocess.PIPE, timeout=budget.BRIDGE_TIMEOUT_S,
+                               preexec_fn=_bridge_limits)
+            size = fo.tell()
+            if size > budget.BRIDGE_MAX_OUTPUT:
+                return {"error": f"budget exceeded: q0dump output of {size} bytes is over the {budget.BRIDGE_MAX_OUTPUT}-byte limit; native decode used"}
+            fo.seek(0)
+            out = fo.read().decode("utf-8", "replace").strip()
         return json.loads(out) if out else {"error": p.stderr.decode("utf-8", "replace")}
     except Exception as e:  # pragma: no cover
         return {"error": f"bridge failed: {e}"}
@@ -369,6 +387,9 @@ class _Q0Base:
                 cov.mark(0, 12 if info.get("packed") else 6, "container header")
                 bh, used = parse_body_header(body, info["body_version"])
                 native = {"kind": "project_v2_container", "container": info, "body_header": bh}
+                if info.get("budget_truncated"):
+                    budget.note(rep, "inflated q0 body bytes", info["budget_truncated"]["limit"], declared=info.get("body_length"),
+                                inflated=info["budget_truncated"]["inflated"], kept="deflated body is covered by the file bytes; q0dump bridge skipped")
                 if info.get("packed"):
                     cov.mark(12, len(data) - 12, "deflated body (inflated and parsed below)")
                     native["body_rest"] = Blob(body[used:], used, "inflated body after header (offsets relative to inflated body)")
@@ -379,7 +400,8 @@ class _Q0Base:
             rep.errors.append({"converter": self.id, "error": f"native decode: {type(e).__name__}: {e}"})
         rep.data = {"native": native}
 
-        bridged = run_bridge(path, data) if opts.use_bridge and native.get("kind") != "q0s_v1_movie" else None
+        skip_bridge = bool((native.get("container") or {}).get("budget_truncated"))
+        bridged = run_bridge(path, data) if opts.use_bridge and native.get("kind") != "q0s_v1_movie" and not skip_bridge else None
         if bridged is not None:
             if "error" in bridged:
                 rep.errors.append({"converter": "q0dump", "error": bridged["error"]})
@@ -416,7 +438,7 @@ class _Q0Base:
             return False
         info = native["container"]
         try:
-            body = zlib.decompressobj(-15).decompress(data[12:]) if info.get("packed") else data[6:]
+            body = bytes(budget.inflate(data[12:], -15)) if info.get("packed") else data[6:]
             dec = q0_v2.parse_body(body, info["body_version"])
         except Exception as e:
             rep.warn(f"native v2 decoder (q0_v2) stopped: {type(e).__name__}: {e}")

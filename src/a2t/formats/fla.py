@@ -23,6 +23,7 @@ import xml.etree.ElementTree as ET
 from collections import Counter
 
 from ..cfb import CFBError, open_cfb
+from .. import budget
 from ..core import Blob, Report
 from ..markdown import esc, table
 from ..registry import register
@@ -229,6 +230,13 @@ def video_dat_to_flv(b: bytes, v: dict) -> bytes:
     return bytes(out)
 
 
+def _bitmap_budget_note(rep, d: dict, name: str) -> None:
+    bx = d.get("budget_exceeded")
+    if bx:
+        bx = dict(bx)
+        budget.note(rep, bx.pop("what"), bx.pop("limit"), item=name, kept="bitmap bytes raw", **bx)
+
+
 def decode_bitmap_dat(b: bytes) -> dict:
     """Flash bitmap .dat (XFL bin/ and legacy Media streams) and other embedded media sniffing.
 
@@ -243,12 +251,16 @@ def decode_bitmap_dat(b: bytes) -> dict:
         d = {"kind": "flash lossless bitmap " + ("ARGB32" if b[1] == 5 else "palette"), "row_bytes": row, "width": w, "height": h,
              "frame_twips": [fl, ft, fr, fb]}
         rgba = None
+        if w * h > budget.MAX_DECODE_PIXELS:
+            d["pixels_decoded"] = False
+            d["budget_exceeded"] = {"what": "decoded bitmap pixels", "limit": budget.MAX_DECODE_PIXELS, "pixels": w * h}
+            return d
         try:
             if b[1] == 5:
                 d["has_alpha"] = bool(b[24] & 1)
                 d["chunked"] = b[25] == 1
                 raw = _chunks(b, 26)[0] if b[25] == 1 else b[26:]
-                px = zlib.decompress(raw)
+                px = budget.inflate(raw, 15, max_out=w * h * 4 + 1, strict=True)
                 out = bytearray(w * h * 4)
                 for i in range(w * h):
                     a, r_, g, bb = px[i * 4:i * 4 + 4]
@@ -264,7 +276,7 @@ def decode_bitmap_dat(b: bytes) -> dict:
                 p = 27 + 4 * n
                 d["chunked"] = b[p] == 1
                 raw = _chunks(b, p + 1)[0] if b[p] == 1 else b[p + 1:]
-                px = zlib.decompress(raw)
+                px = budget.inflate(raw, 15, max_out=max(row, w) * h + 1, strict=True)
                 out = bytearray(w * h * 4)
                 for y in range(h):
                     for x in range(w):
@@ -402,6 +414,8 @@ def xfl_from_zip(data: bytes) -> XflSource:
                 info["undecoded"] = True
                 files[e.name] = None
                 info["raw"] = Blob(z.raw(e), e.data_offset, e.name, "compressed/encrypted bytes")
+                if e.budget_hit:
+                    info["budget_exceeded"] = dict(e.budget_hit)
             else:
                 files[e.name] = b
         if e.warnings:
@@ -465,6 +479,10 @@ def convert_xfl(src: XflSource, rep: Report, opts) -> None:
     data: dict = {"container": src.kind, "archive": {"entries": src.entries, "warnings": src.warnings}}
     for w in src.warnings:
         rep.warn(w)
+    for ent in src.entries:
+        if ent.get("budget_exceeded"):
+            bh = dict(ent["budget_exceeded"])
+            budget.note(rep, bh.pop("what"), bh.pop("limit"), **bh)
     raw_doc = src.get("DOMDocument.xml")
     if raw_doc is None:
         rep.errors.append({"error": "DOMDocument.xml missing — not a complete XFL document"})
@@ -541,6 +559,7 @@ def convert_xfl(src: XflSource, rep: Report, opts) -> None:
             info["decoded"] = decode_symdepend(b)
         elif ext in (".dat", ".swf", ".png", ".jpg", ".jpeg", ".mp3", ".wav", ".flv", ".gif", ".swc"):
             info["decoded"] = decode_bitmap_dat(b)
+            _bitmap_budget_note(rep, info["decoded"], name)
             vd = decode_video_dat(b) if ext == ".dat" and info["decoded"].get("kind") == "unknown" else None
             if vd:
                 info["decoded"] = vd
@@ -786,6 +805,7 @@ def convert_cfb_fla(data: bytes, rep: Report, opts) -> None:
                 rep.warn(f"{s['name']}: object tree decode failed ({ex}); raw bytes kept")
         if kind == "media":
             s["decoded"] = decode_bitmap_dat(b) if b else {"kind": "empty"}
+            _bitmap_budget_note(rep, s["decoded"], s["name"])
             if s["decoded"]["kind"] == "unknown" and b:
                 s["decoded"]["kind"] = "raw (PCM sound or Flash lossless variant)"
         strs = flash_strings(b)

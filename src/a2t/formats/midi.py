@@ -12,6 +12,7 @@ import struct
 
 import bisect
 
+from .. import budget
 from ..core import Blob, BinReader, Coverage, Report
 from ..markdown import esc, table
 from ..registry import register
@@ -101,7 +102,7 @@ def decode_sysex(kind: int, d: bytes) -> dict:
     return e
 
 
-def parse_track(data: bytes, start: int, end: int, track_no: int, warnings: list) -> list[dict]:
+def parse_track(data: bytes, start: int, end: int, track_no: int, warnings: list, max_events: int | None = None) -> list[dict]:
     r = BinReader(data, start, end, big=True)
     events = []
     tick = 0
@@ -109,6 +110,10 @@ def parse_track(data: bytes, start: int, end: int, track_no: int, warnings: list
     idx = 0
     while not r.eof():
         ev_start = r.pos
+        if max_events is not None and idx >= max_events:
+            events.append({"index": idx, "offset": ev_start, "type": "undecoded_bytes", "tick": tick, "budget_exceeded": True,
+                           "raw": Blob(data[ev_start:end], ev_start, "track tail not decoded (event budget)")})
+            break
         try:
             delta = r.vlq_be()
             tick += delta
@@ -338,9 +343,14 @@ def parse_midi(data: bytes, rep: Report) -> dict:
 
     warnings: list = []
     tracks = []
+    left = budget.MAX_EVENTS
     for i, (a, b, off) in enumerate(tracks_raw):
         # parse with offsets relative to the whole file
-        evs = parse_track(smf, a, b, i, warnings)
+        evs = parse_track(smf, a, b, i, warnings, max(left, 0))
+        left -= len(evs)
+        if evs and evs[-1].get("budget_exceeded"):
+            budget.note(rep, "decoded MIDI events per file", budget.MAX_EVENTS, track=i, offset=base + evs[-1]["offset"],
+                        kept="rest of the track (and later tracks) as raw bytes")
         if base:
             for e in evs:
                 e["offset"] += base

@@ -16,6 +16,7 @@ from __future__ import annotations
 import datetime
 import struct
 
+from .. import budget
 from ..core import Blob, BinReader, Report
 from ..markdown import esc, table
 from ..registry import register
@@ -546,6 +547,11 @@ def parse_flp(data: bytes, rep: Report) -> dict:
     r.end = end
     while not r.eof():
         off = r.pos
+        if len(events) >= budget.MAX_EVENTS:
+            budget.note(rep, "decoded FLP events per file", budget.MAX_EVENTS, offset=off, kept="rest of the event stream as raw bytes")
+            events.append({"index": len(events), "offset": off, "id": None, "group": "budget", "name": "UndecodedTail",
+                           "kind": "undecoded_tail", "size": end - off, "raw": Blob(data[off:end], off, "event stream not decoded (event budget)")})
+            break
         try:
             eid = r.u8()
             k = kind_for(eid)
