@@ -232,8 +232,12 @@ class MarshalReader:
             if not 0 <= i < len(self.objs):
                 raise ValueError(f"bad object link {i}")
             tgt = self.objs[i]
+            if isinstance(tgt, (float, int)) and not isinstance(tgt, bool):
+                return tgt  # immutable Float/Bignum: the value itself (no identity worth keeping)
             ref = {"$link": i}
-            if isinstance(tgt, dict) and "$class" in tgt:
+            if isinstance(tgt, str):
+                ref["$value"] = tgt  # same String object again: identity kept, text inlined for readers
+            elif isinstance(tgt, dict) and "$class" in tgt:
                 ref["$class"] = tgt["$class"]
             return ref
         if t == "I":
@@ -426,6 +430,7 @@ class RubyMarshalConverter:
                 if isinstance(it, list) and len(it) >= 3:
                     title = it[1] if isinstance(it[1], str) else f"script_{i}"
                     raw = it[2].get("$binary").data if isinstance(it[2], dict) and "$binary" in it[2] else \
+                        it[2]["$string"].data if isinstance(it[2], dict) and isinstance(it[2].get("$string"), Blob) else \
                         it[2].encode("latin-1") if isinstance(it[2], str) else None
                     if raw is None:
                         continue

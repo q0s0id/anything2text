@@ -112,3 +112,34 @@ def test_rubymarshal_crosscheck():
     res = json.loads(out.stdout)
     bad = {k: v for k, v in res.items() if v != "ok"}
     assert len(res) >= 150 and not bad, list(bad.items())[:1]
+
+
+REAL = "/workspace/a2t-realcorpus/rpgmaker"  # RMEx/RME VX Ace project Data/*.rvdata2 (fetched from GitHub)
+
+
+def test_real_vx_ace_data_files():
+    if not os.path.isdir(REAL):
+        pytest.skip("real RPG Maker corpus not present")
+    for n in sorted(os.listdir(REAL)):
+        r = convert_file(os.path.join(REAL, n))
+        assert r.format_id == "ruby_marshal" and not r.errors and not r.unparsed, n
+    s = convert_file(os.path.join(REAL, "Scripts.rvdata2"))
+    assert s.summary["scripts"] == 129 and s.data["scripts"][2]["title"] == "Vocab"
+    assert "Vocab" in json.dumps(s.children[2].to_json())
+    a = convert_file(os.path.join(REAL, "Actors.rvdata2"))
+    assert a.summary["element_classes"] == {"RPG::Actor": 10}
+
+
+def test_real_files_match_rubymarshal():
+    if not os.path.isdir(REAL) or not os.path.exists(DEVPY) or subprocess.run([DEVPY, "-c", "import rubymarshal"], capture_output=True).returncode:
+        pytest.skip("real corpus or rubymarshal not available")
+    code = ("import sys, json, glob; sys.path.insert(0, %r); sys.path.insert(0, %r)\n"
+            "import crosscheck_marshal as C\nfrom rubymarshal.reader import loads\nfrom a2t.formats.rpgmaker import marshal_load\n"
+            "res = {}\n"
+            "for p in sorted(glob.glob(%r + '/*.rvdata2')):\n"
+            "    if p.endswith('Scripts.rvdata2'): continue  # rubymarshal fails on its strings\n"
+            "    b = open(p, 'rb').read()\n"
+            "    res[p] = json.dumps(C.ours_norm(marshal_load(b)[0]), sort_keys=True, default=str) == json.dumps(C.theirs_norm(loads(b), set()), sort_keys=True, default=str)\n"
+            "print(json.dumps(res))\n") % (os.path.join(ROOT, "tools"), os.path.join(ROOT, "src"), REAL)
+    res = json.loads(subprocess.run([DEVPY, "-c", code], capture_output=True, text=True, check=True).stdout)
+    assert len(res) == 15 and all(res.values()), res

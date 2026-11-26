@@ -46,7 +46,7 @@ def ours_norm(v):
     from a2t.core import Blob
     if isinstance(v, dict):
         if "$link" in v:
-            return "$link"
+            return v["$value"] if "$value" in v else "$link"
         if v.get("$class") in ("Table", "Color", "Tone", "Rect") and "$dump" not in v or "$dump" in v:
             if "$ivars" not in v and ("$dump" in v or "dim" in v or "red" in v or "width" in v):
                 return "$userdef:" + v["$class"]
