@@ -1,0 +1,2150 @@
+"""PDF (Portable Document Format) — native, stdlib-only reader.
+
+Decodes the header/version, every cross-reference section (classic tables and xref streams, object
+streams, incremental updates via /Prev chains, brute-force object scan when the xref is broken), the
+trailer and /Info, XMP metadata, the page tree (inherited MediaBox/CropBox/Rotate/Resources), per-page
+text from content streams (Tj/TJ/'/" with simple-font encodings: Standard/WinAnsi/MacRoman/PDFDoc +
+/Differences, ToUnicode CMaps, Type0/CID fonts) laid out in reading order, outlines, annotations and
+links, AcroForm fields, embedded files (child reports), image XObjects and inline images (JPEG streams are
+handed to the JPEG converter as children), the font list and encryption (detected and reported; the
+empty-user-password RC4 / AESV2 case is decrypted). Filters: Flate/LZW (with PNG/TIFF predictors),
+ASCIIHex, ASCII85, RunLength. Every stream that is not decoded+interpreted is kept raw with its offset,
+and bytes not covered by any object / xref / trailer stay in ``unparsed``.
+"""
+from __future__ import annotations
+
+import codecs
+import hashlib
+import re
+import struct
+
+from .. import budget
+from ..core import Blob, Coverage, Report
+from ..markdown import esc, table
+from ..registry import register
+
+MAX_OBJECTS = 2_000_000
+MAX_XREF_SECTIONS = 1000
+MAX_PAGES = 100_000
+MAX_DEPTH = 64
+MAX_OPS = 5_000_000          # content-stream operators interpreted per file
+MAX_TEXT_CHARS = 20_000_000
+MAX_OUTLINE_ITEMS = 100_000
+MAX_FIELDS = 100_000
+MAX_LZW_OUT = 128 << 20
+
+WS = b"\x00\t\n\x0c\r "
+DELIM = b"()<>[]{}/%"
+
+
+class Name(str):
+    pass
+
+
+class PStr(bytes):
+    hexform = False
+
+
+class Ref:
+    __slots__ = ("num", "gen")
+
+    def __init__(self, num, gen):
+        self.num, self.gen = num, gen
+
+    def __eq__(self, o):
+        return isinstance(o, Ref) and (o.num, o.gen) == (self.num, self.gen)
+
+    def __hash__(self):
+        return hash((self.num, self.gen))
+
+    def __repr__(self):
+        return f"{self.num} {self.gen} R"
+
+
+class Stream:
+    __slots__ = ("dict", "raw", "offset", "ref")
+
+    def __init__(self, d, raw, offset, ref=None):
+        self.dict, self.raw, self.offset, self.ref = d, raw, offset, ref
+
+
+class Op(str):
+    pass
+
+
+class PdfSyntax(ValueError):
+    pass
+
+
+# ------------------------------------------------------------------ lexer / parser
+
+_TOKEN_RE = re.compile(rb"[^\x00\t\n\x0c\r ()<>\[\]{}/%]+")
+
+
+class Lexer:
+    def __init__(self, b: bytes, pos: int = 0, end: int | None = None):
+        self.b, self.p = b, pos
+        self.end = len(b) if end is None else min(end, len(b))
+
+    def skip_ws(self):
+        b, p, e = self.b, self.p, self.end
+        while p < e:
+            c = b[p]
+            if c in WS:
+                p += 1
+            elif c == 37:  # %
+                while p < e and b[p] not in b"\r\n":
+                    p += 1
+            else:
+                break
+        self.p = p
+
+    def token(self):
+        """Next raw token: ('num'|'name'|'str'|'hex'|'['|']'|'<<'|'>>'|'{'|'}'|'kw', value) or None."""
+        self.skip_ws()
+        b, p = self.b, self.p
+        if p >= self.end:
+            return None
+        c = b[p]
+        if c == 0x2F:  # /
+            m = _TOKEN_RE.match(b, p + 1, self.end)
+            raw = m.group(0) if m else b""
+            self.p = p + 1 + len(raw)
+            return ("name", Name(_unhash(raw)))
+        if c == 0x28:
+            return ("str", self._literal())
+        if c == 0x3C:
+            if b[p + 1:p + 2] == b"<":
+                self.p = p + 2
+                return ("<<", None)
+            q = b.find(b">", p + 1, self.end)
+            if q < 0:
+                q = self.end
+            hx = re.sub(rb"[^0-9A-Fa-f]", b"", b[p + 1:q])
+            if len(hx) & 1:
+                hx += b"0"
+            self.p = q + 1
+            s = PStr(bytes.fromhex(hx.decode()))
+            s.hexform = True
+            return ("hex", s)
+        if c == 0x3E:
+            self.p = p + (2 if b[p + 1:p + 2] == b">" else 1)
+            return (">>", None)
+        if c in b"[]{}":
+            self.p = p + 1
+            return (chr(c), None)
+        if c in b")":
+            self.p = p + 1
+            return ("kw", Op(")"))
+        m = _TOKEN_RE.match(b, p, self.end)
+        if not m:
+            self.p = p + 1
+            return ("kw", Op(chr(c)))
+        t = m.group(0)
+        self.p = m.end()
+        if t[:1] in b"+-.0123456789":
+            try:
+                return ("num", int(t))
+            except ValueError:
+                try:
+                    return ("num", float(t))
+                except ValueError:
+                    pass
+        return ("kw", Op(t.decode("latin-1")))
+
+    def _literal(self):
+        b, p, e = self.b, self.p + 1, self.end
+        out = bytearray()
+        depth = 1
+        while p < e:
+            c = b[p]
+            if c == 0x5C:  # backslash
+                p += 1
+                if p >= e:
+                    break
+                c = b[p]
+                if c in b"nrtbf":
+                    out.append(b"\n\r\t\b\x0c"[b"nrtbf".index(c)])
+                    p += 1
+                elif 0x30 <= c <= 0x37:
+                    n, k = 0, 0
+                    while k < 3 and p < e and 0x30 <= b[p] <= 0x37:
+                        n = n * 8 + b[p] - 0x30
+                        p += 1
+                        k += 1
+                    out.append(n & 0xFF)
+                elif c == 0x0D:
+                    p += 1
+                    if p < e and b[p] == 0x0A:
+                        p += 1
+                elif c == 0x0A:
+                    p += 1
+                else:
+                    out.append(c)
+                    p += 1
+                continue
+            if c == 0x28:
+                depth += 1
+            elif c == 0x29:
+                depth -= 1
+                if depth == 0:
+                    p += 1
+                    break
+            out.append(c)
+            p += 1
+        self.p = p
+        return PStr(bytes(out))
+
+
+def _unhash(raw: bytes) -> str:
+    if b"#" in raw:
+        raw = re.sub(rb"#([0-9A-Fa-f]{2})", lambda m: bytes([int(m.group(1), 16)]), raw)
+    return raw.decode("latin-1")
+
+
+def parse_object(lx: Lexer, depth: int = 0):
+    """Parse one PDF object (incl. 'n g R'); returns the value or raises PdfSyntax."""
+    if depth > MAX_DEPTH:
+        raise PdfSyntax("object nesting too deep")
+    t = lx.token()
+    if t is None:
+        raise PdfSyntax("unexpected end of data")
+    k, v = t
+    if k == "num":
+        if isinstance(v, int) and v >= 0:
+            save = lx.p
+            t2 = lx.token()
+            if t2 and t2[0] == "num" and isinstance(t2[1], int) and t2[1] >= 0:
+                t3 = lx.token()
+                if t3 and t3[0] == "kw" and t3[1] == "R":
+                    return Ref(v, t2[1])
+            lx.p = save
+        return v
+    if k in ("name", "str", "hex"):
+        return v
+    if k == "[":
+        arr = []
+        while True:
+            lx.skip_ws()
+            if lx.p >= lx.end:
+                raise PdfSyntax("unterminated array")
+            if lx.b[lx.p] == 0x5D:
+                lx.p += 1
+                return arr
+            arr.append(parse_object(lx, depth + 1))
+            if len(arr) > budget.MAX_TABLE_ENTRIES:
+                raise PdfSyntax("array too long")
+    if k == "<<":
+        d = {}
+        while True:
+            t = lx.token()
+            if t is None:
+                raise PdfSyntax("unterminated dictionary")
+            if t[0] == ">>":
+                return d
+            if t[0] != "name":
+                if t[0] == "kw" and t[1] in ("endobj", "stream"):
+                    raise PdfSyntax("dictionary not closed")
+                continue
+            lx.skip_ws()
+            if lx.p < lx.end and lx.b[lx.p:lx.p + 2] == b">>":
+                d[t[1]] = None
+                continue
+            d[t[1]] = parse_object(lx, depth + 1)
+    if k == "kw":
+        if v == "true":
+            return True
+        if v == "false":
+            return False
+        if v == "null":
+            return None
+        return v
+    raise PdfSyntax(f"unexpected token {k}")
+
+
+# ------------------------------------------------------------------ filters
+
+class FilterError(ValueError):
+    pass
+
+
+def _predict(data: bytes, parms: dict) -> bytes:
+    pred = _int(parms.get("Predictor"), 1)
+    if pred <= 1:
+        return data
+    cols = max(1, _int(parms.get("Columns"), 1))
+    colors = max(1, min(32, _int(parms.get("Colors"), 1)))
+    bpc = _int(parms.get("BitsPerComponent"), 8)
+    if bpc not in (1, 2, 4, 8, 16) or cols > 1 << 24:
+        raise FilterError(f"bad predictor parameters {cols=} {colors=} {bpc=}")
+    bpp = max(1, colors * bpc // 8)
+    row = (cols * colors * bpc + 7) // 8
+    if pred == 2:  # TIFF
+        if bpc != 8:
+            raise FilterError("TIFF predictor only for 8-bit components")
+        out = bytearray(data)
+        for r0 in range(0, len(out) - row + 1, row):
+            for i in range(r0 + bpp, r0 + row):
+                out[i] = (out[i] + out[i - bpp]) & 0xFF
+        return bytes(out)
+    out = bytearray()
+    prev = bytearray(row)
+    p = 0
+    n = len(data)
+    while p < n:
+        ft = data[p]
+        cur = bytearray(data[p + 1:p + 1 + row])
+        p += 1 + row
+        if len(cur) < row:
+            cur += bytes(row - len(cur))
+        if ft == 1:
+            for i in range(bpp, row):
+                cur[i] = (cur[i] + cur[i - bpp]) & 0xFF
+        elif ft == 2:
+            for i in range(row):
+                cur[i] = (cur[i] + prev[i]) & 0xFF
+        elif ft == 3:
+            for i in range(row):
+                a = cur[i - bpp] if i >= bpp else 0
+                cur[i] = (cur[i] + ((a + prev[i]) >> 1)) & 0xFF
+        elif ft == 4:
+            for i in range(row):
+                a = cur[i - bpp] if i >= bpp else 0
+                c = prev[i - bpp] if i >= bpp else 0
+                bb = prev[i]
+                pa, pb, pc = abs(bb - c), abs(a - c), abs(a + bb - 2 * c)
+                cur[i] = (cur[i] + (a if pa <= pb and pa <= pc else bb if pb <= pc else c)) & 0xFF
+        elif ft != 0:
+            raise FilterError(f"bad PNG predictor row filter {ft}")
+        out += cur
+        prev = cur
+    return bytes(out)
+
+
+def ascii_hex(data: bytes) -> bytes:
+    e = data.find(b">")
+    hx = re.sub(rb"[^0-9A-Fa-f]", b"", data if e < 0 else data[:e])
+    if len(hx) & 1:
+        hx += b"0"
+    return bytes.fromhex(hx.decode())
+
+
+def ascii85(data: bytes) -> bytes:
+    data = re.sub(rb"[\x00\t\n\x0c\r ]", b"", data)
+    if data.startswith(b"<~"):
+        data = data[2:]
+    e = data.find(b"~>")
+    if e >= 0:
+        data = data[:e]
+    out = bytearray()
+    grp = []
+    for c in data:
+        if c == 0x7A and not grp:  # z
+            out += b"\0\0\0\0"
+            continue
+        if not 33 <= c <= 117:
+            raise FilterError(f"bad ASCII85 byte {c}")
+        grp.append(c - 33)
+        if len(grp) == 5:
+            n = 0
+            for x in grp:
+                n = n * 85 + x
+            out += struct.pack(">I", n & 0xFFFFFFFF)
+            grp = []
+    if grp:
+        k = len(grp)
+        grp += [84] * (5 - k)
+        n = 0
+        for x in grp:
+            n = n * 85 + x
+        out += struct.pack(">I", n & 0xFFFFFFFF)[:k - 1]
+    return bytes(out)
+
+
+def lzw(data: bytes, early: int = 1) -> bytes:
+    out = bytearray()
+    table = [bytes([i]) for i in range(256)] + [b"", b""]
+    width, buf, nbits, prev = 9, 0, 0, None
+    for byte in data:
+        buf = (buf << 8) | byte
+        nbits += 8
+        while nbits >= width:
+            nbits -= width
+            code = (buf >> nbits) & ((1 << width) - 1)
+            buf &= (1 << nbits) - 1
+            if code == 256:
+                table = table[:258]
+                width, prev = 9, None
+                continue
+            if code == 257:
+                return bytes(out)
+            if prev is None:
+                if code >= len(table):
+                    raise FilterError("LZW code out of range")
+                entry = table[code]
+            elif code < len(table):
+                entry = table[code]
+                table.append(prev + entry[:1])
+            elif code == len(table):
+                entry = prev + prev[:1]
+                table.append(entry)
+            else:
+                raise FilterError("LZW code out of range")
+            out += entry
+            if len(out) > MAX_LZW_OUT:
+                raise FilterError("LZW output budget")
+            prev = entry
+            if len(table) + early >= (1 << width) and width < 12:
+                width += 1
+    return bytes(out)
+
+
+def run_length(data: bytes) -> bytes:
+    out = bytearray()
+    p, n = 0, len(data)
+    while p < n:
+        L = data[p]
+        p += 1
+        if L == 128:
+            break
+        if L < 128:
+            out += data[p:p + L + 1]
+            p += L + 1
+        else:
+            out += data[p:p + 1] * (257 - L)
+            p += 1
+    return bytes(out)
+
+
+ABBR = {"AHx": "ASCIIHexDecode", "A85": "ASCII85Decode", "LZW": "LZWDecode", "Fl": "FlateDecode",
+        "RL": "RunLengthDecode", "CCF": "CCITTFaxDecode", "DCT": "DCTDecode"}
+IMAGE_FILTERS = {"DCTDecode", "JPXDecode", "CCITTFaxDecode", "JBIG2Decode"}
+
+
+def _int(v, default=0):
+    return v if isinstance(v, int) and not isinstance(v, bool) else int(v) if isinstance(v, float) else default
+
+
+def _num(v, default=0.0):
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else default
+
+
+# ------------------------------------------------------------------ crypto (empty user password)
+
+PAD = bytes.fromhex("28BF4E5E4E758A4164004E56FFFA01082E2E00B6D0683E802F0CA9FE6453697A")
+
+
+def rc4(key: bytes, data: bytes) -> bytes:
+    S = list(range(256))
+    j = 0
+    kl = len(key)
+    for i in range(256):
+        j = (j + S[i] + key[i % kl]) & 0xFF
+        S[i], S[j] = S[j], S[i]
+    out = bytearray(len(data))
+    i = j = 0
+    for n, c in enumerate(data):
+        i = (i + 1) & 0xFF
+        j = (j + S[i]) & 0xFF
+        S[i], S[j] = S[j], S[i]
+        out[n] = c ^ S[(S[i] + S[j]) & 0xFF]
+    return bytes(out)
+
+
+def _aes_tables():
+    sbox = [0] * 256
+    p = q = 1
+    while True:
+        p = (p ^ (p << 1) ^ (0x1B if p & 0x80 else 0)) & 0xFF
+        q ^= q << 1
+        q ^= q << 2
+        q ^= q << 4
+        q &= 0xFF
+        if q & 0x80:
+            q ^= 0x09
+        x = q ^ ((q << 1) | (q >> 7)) ^ ((q << 2) | (q >> 6)) ^ ((q << 3) | (q >> 5)) ^ ((q << 4) | (q >> 4))
+        sbox[p] = (x ^ 0x63) & 0xFF
+        if p == 1:
+            break
+    sbox[0] = 0x63
+    inv = [0] * 256
+    for i, v in enumerate(sbox):
+        inv[v] = i
+    return sbox, inv
+
+
+_SBOX, _INV = _aes_tables()
+
+
+def _xt(a):
+    return ((a << 1) ^ 0x1B) & 0xFF if a & 0x80 else a << 1
+
+
+def _mul(a, b):
+    r = 0
+    while b:
+        if b & 1:
+            r ^= a
+        a = _xt(a)
+        b >>= 1
+    return r
+
+
+def _expand(key: bytes):
+    nk = len(key) // 4
+    nr = nk + 6
+    w = [list(key[4 * i:4 * i + 4]) for i in range(nk)]
+    rcon = 1
+    for i in range(nk, 4 * (nr + 1)):
+        t = list(w[i - 1])
+        if i % nk == 0:
+            t = [_SBOX[x] for x in t[1:] + t[:1]]
+            t[0] ^= rcon
+            rcon = _xt(rcon)
+        elif nk > 6 and i % nk == 4:
+            t = [_SBOX[x] for x in t]
+        w.append([a ^ b for a, b in zip(w[i - nk], t)])
+    return [sum(w[4 * r:4 * r + 4], []) for r in range(nr + 1)], nr
+
+
+def aes_cbc_decrypt(key: bytes, data: bytes) -> bytes:
+    if len(data) < 32 or len(data) % 16:
+        raise FilterError("AES data length")
+    rk, nr = _expand(key)
+    iv, out = data[:16], bytearray()
+    for o in range(16, len(data), 16):
+        blk = data[o:o + 16]
+        s = [a ^ b for a, b in zip(blk, rk[nr])]
+        for rnd in range(nr - 1, -1, -1):
+            # inv shift rows
+            s = [s[(r + 4 * ((c - r) % 4))] for c in range(4) for r in range(4)]
+            s = [_INV[x] for x in s]
+            s = [a ^ b for a, b in zip(s, rk[rnd])]
+            if rnd:
+                t = []
+                for c in range(4):
+                    a = s[4 * c:4 * c + 4]
+                    t += [_mul(a[0], 14) ^ _mul(a[1], 11) ^ _mul(a[2], 13) ^ _mul(a[3], 9),
+                          _mul(a[0], 9) ^ _mul(a[1], 14) ^ _mul(a[2], 11) ^ _mul(a[3], 13),
+                          _mul(a[0], 13) ^ _mul(a[1], 9) ^ _mul(a[2], 14) ^ _mul(a[3], 11),
+                          _mul(a[0], 11) ^ _mul(a[1], 13) ^ _mul(a[2], 9) ^ _mul(a[3], 14)]
+                s = t
+        out += bytes(a ^ b for a, b in zip(s, iv))
+        iv = blk
+    pad = out[-1] if out else 0
+    if 1 <= pad <= 16 and out.endswith(bytes([pad]) * pad):
+        del out[-pad:]
+    return bytes(out)
+
+
+class Crypt:
+    def __init__(self, enc: dict, file_id: bytes):
+        self.info = {}
+        self.key = None
+        self.method = "RC4"
+        flt = enc.get("Filter")
+        V, R = _int(enc.get("V")), _int(enc.get("R"))
+        length = _int(enc.get("Length"), 40)
+        self.info = {"filter": flt, "V": V, "R": R, "length_bits": length, "P": _int(enc.get("P")),
+                     "encrypt_metadata": enc.get("EncryptMetadata", True) is not False}
+        self.stmf = "Identity"
+        if V >= 4:
+            cf = enc.get("CF") if isinstance(enc.get("CF"), dict) else {}
+            self.stmf = enc.get("StmF", "Identity")
+            m = (cf.get(self.stmf) or {}).get("CFM") if isinstance(cf.get(self.stmf), dict) else None
+            self.method = {"AESV2": "AES-128", "AESV3": "AES-256", "V2": "RC4"}.get(m, str(m))
+            self.info["crypt_filter"] = {"StmF": self.stmf, "StrF": enc.get("StrF"), "CFM": m}
+            if m == "AESV2":
+                length = 128
+        self.info["method"] = self.method
+        if flt != "Standard":
+            self.info["decrypted"] = False
+            self.info["why_not"] = f"security handler {flt} not supported"
+            return
+        if R >= 5:
+            self.info["decrypted"] = False
+            self.info["why_not"] = "R5/R6 (AES-256) key derivation not implemented"
+            return
+        O, U = bytes(enc.get("O") or b""), bytes(enc.get("U") or b"")
+        n = 5 if R == 2 else max(5, min(16, length // 8))
+        h = hashlib.md5(PAD + O[:32] + struct.pack("<i", _int(enc.get("P"))) + file_id)
+        if R >= 4 and not self.info["encrypt_metadata"]:
+            h.update(b"\xff\xff\xff\xff")
+        key = h.digest()[:n]
+        if R >= 3:
+            for _ in range(50):
+                key = hashlib.md5(key[:n]).digest()[:n]
+        if R == 2:
+            ok = rc4(key, PAD) == U[:32]
+        else:
+            x = rc4(key, hashlib.md5(PAD + file_id).digest())
+            for i in range(1, 20):
+                x = rc4(bytes(c ^ i for c in key), x)
+            ok = x == U[:16]
+        self.info["empty_user_password"] = ok
+        if ok:
+            self.key = key
+            self.info["decrypted"] = True
+        else:
+            self.info["decrypted"] = False
+            self.info["why_not"] = "user password is not empty"
+
+    def obj_key(self, num, gen, aes):
+        k = self.key + struct.pack("<I", num)[:3] + struct.pack("<I", gen)[:2] + (b"sAlT" if aes else b"")
+        return hashlib.md5(k).digest()[:min(16, len(self.key) + 5)]
+
+    def decrypt(self, data: bytes, num, gen) -> bytes:
+        if self.key is None:
+            return data
+        if self.method == "AES-128":
+            return aes_cbc_decrypt(self.obj_key(num, gen, True), data)
+        if self.method in ("RC4", "None") or self.method.startswith("RC4"):
+            return rc4(self.obj_key(num, gen, False), data)
+        return data
+
+
+# ------------------------------------------------------------------ encodings
+
+STD_DIFF = {0x27: "\u2019", 0x60: "\u2018", 0xA1: "¡", 0xA2: "¢", 0xA3: "£", 0xA4: "⁄", 0xA5: "¥", 0xA6: "ƒ", 0xA7: "§",
+            0xA8: "¤", 0xA9: "'", 0xAA: "“", 0xAB: "«", 0xAC: "‹", 0xAD: "›", 0xAE: "ﬁ", 0xAF: "ﬂ", 0xB1: "–",
+            0xB2: "†", 0xB3: "‡", 0xB4: "·", 0xB6: "¶", 0xB7: "•", 0xB8: "‚", 0xB9: "„", 0xBA: "”", 0xBB: "»",
+            0xBC: "…", 0xBD: "‰", 0xBF: "¿", 0xC1: "`", 0xC2: "´", 0xC3: "ˆ", 0xC4: "˜", 0xC5: "¯", 0xC6: "˘",
+            0xC7: "˙", 0xC8: "¨", 0xCA: "˚", 0xCB: "¸", 0xCD: "˝", 0xCE: "˛", 0xCF: "ˇ", 0xD0: "—", 0xE1: "Æ",
+            0xE3: "ª", 0xE8: "Ł", 0xE9: "Ø", 0xEA: "Œ", 0xEB: "º", 0xF1: "æ", 0xF5: "ı", 0xF8: "ł", 0xF9: "ø",
+            0xFA: "œ", 0xFB: "ß"}
+PDFDOC_HI = "•†‡…—–ƒ⁄‹›−‰„“”‘’‚™ﬁﬂŁŒŠŸŽıłœšž\ufffd"
+PDFDOC_LO = {0x18: "˘", 0x19: "ˇ", 0x1A: "ˆ", 0x1B: "˙", 0x1C: "˝", 0x1D: "˛", 0x1E: "˚", 0x1F: "˜"}
+
+
+def std_table(name: str) -> list:
+    if name == "WinAnsiEncoding":
+        t = [bytes([i]).decode("cp1252", "replace") for i in range(256)]
+        for i in (0x81, 0x8D, 0x8F, 0x90, 0x9D):
+            t[i] = "\ufffd"
+        t[0xA0] = " "
+        t[0xAD] = "-"
+        return t
+    if name == "MacRomanEncoding":
+        return [bytes([i]).decode("mac_roman") for i in range(256)]
+    if name == "PDFDocEncoding":
+        return [pdfdoc_char(i) for i in range(256)]
+    t = [chr(i) if 32 <= i < 127 else "\ufffd" for i in range(256)]  # StandardEncoding
+    for k, v in STD_DIFF.items():
+        t[k] = v
+    return t
+
+
+def pdfdoc_char(i: int) -> str:
+    if 0x80 <= i <= 0x9F:
+        return PDFDOC_HI[i - 0x80]
+    if i in PDFDOC_LO:
+        return PDFDOC_LO[i]
+    if i == 0xAD:
+        return "\ufffd"
+    return chr(i)
+
+
+def text_string(v) -> str | None:
+    """PDF text string (UTF-16BE/LE with BOM, UTF-8 with BOM (PDF 2.0), otherwise PDFDocEncoding)."""
+    if not isinstance(v, bytes):
+        return v if isinstance(v, str) else None
+    if v[:2] == b"\xfe\xff":
+        return v[2:].decode("utf-16-be", "replace")
+    if v[:2] == b"\xff\xfe":
+        return v[2:].decode("utf-16-le", "replace")
+    if v[:3] == b"\xef\xbb\xbf":
+        return v[3:].decode("utf-8", "replace")
+    return "".join(pdfdoc_char(c) for c in v)
+
+
+GLYPHS = {"space": " ", "exclam": "!", "quotedbl": '"', "numbersign": "#", "dollar": "$", "percent": "%", "ampersand": "&",
+          "quotesingle": "'", "quoteright": "’", "parenleft": "(", "parenright": ")", "asterisk": "*", "plus": "+",
+          "comma": ",", "hyphen": "-", "period": ".", "slash": "/", "colon": ":", "semicolon": ";", "less": "<", "equal": "=",
+          "greater": ">", "question": "?", "at": "@", "bracketleft": "[", "backslash": "\\", "bracketright": "]",
+          "asciicircum": "^", "underscore": "_", "grave": "`", "quoteleft": "‘", "braceleft": "{", "bar": "|",
+          "braceright": "}", "asciitilde": "~", "bullet": "•", "endash": "–", "emdash": "—", "ellipsis": "…",
+          "quotedblleft": "“", "quotedblright": "”", "quotesinglbase": "‚", "quotedblbase": "„", "fi": "fi", "fl": "fl",
+          "ff": "ff", "ffi": "ffi", "ffl": "ffl", "trademark": "™", "copyright": "©", "registered": "®", "degree": "°",
+          "section": "§", "paragraph": "¶", "dagger": "†", "daggerdbl": "‡", "Euro": "€", "minus": "−", "multiply": "×",
+          "divide": "÷", "nbspace": "\u00a0", "germandbls": "ß", "dotlessi": "ı", "florin": "ƒ", "perthousand": "‰",
+          "guillemotleft": "«", "guillemotright": "»", "guilsinglleft": "‹", "guilsinglright": "›", "sterling": "£",
+          "yen": "¥", "cent": "¢", "currency": "¤", "brokenbar": "¦", "dieresis": "¨", "macron": "¯", "acute": "´",
+          "cedilla": "¸", "ordfeminine": "ª", "ordmasculine": "º", "logicalnot": "¬", "plusminus": "±", "mu": "µ",
+          "periodcentered": "·", "onehalf": "½", "onequarter": "¼", "threequarters": "¾", "questiondown": "¿",
+          "exclamdown": "¡", "AE": "Æ", "ae": "æ", "OE": "Œ", "oe": "œ", "Oslash": "Ø", "oslash": "ø", "Lslash": "Ł",
+          "lslash": "ł", "Eth": "Ð", "eth": "ð", "Thorn": "Þ", "thorn": "þ", "circumflex": "ˆ", "tilde": "˜",
+          "fraction": "⁄", "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4", "five": "5", "six": "6",
+          "seven": "7", "eight": "8", "nine": "9", "uni00A0": "\u00a0", "softhyphen": "\u00ad", "Scaron": "Š",
+          "scaron": "š", "Zcaron": "Ž", "zcaron": "ž", "Ydieresis": "Ÿ"}
+_ACC = {"acute": "\u0301", "grave": "\u0300", "circumflex": "\u0302", "dieresis": "\u0308", "tilde": "\u0303",
+        "ring": "\u030a", "cedilla": "\u0327", "caron": "\u030c"}
+
+
+def glyph_to_unicode(name: str) -> str | None:
+    if name in GLYPHS:
+        return GLYPHS[name]
+    base = name.split(".")[0].split("_")[0]
+    if len(base) == 1:
+        return base
+    if base in GLYPHS:
+        return GLYPHS[base]
+    m = re.fullmatch(r"uni((?:[0-9A-F]{4})+)", base)
+    if m:
+        h = m.group(1)
+        try:
+            return "".join(chr(int(h[i:i + 4], 16)) for i in range(0, len(h), 4))
+        except ValueError:
+            return None
+    m = re.fullmatch(r"u([0-9A-F]{4,6})", base)
+    if m and int(m.group(1), 16) <= 0x10FFFF:
+        return chr(int(m.group(1), 16))
+    for acc, comb in _ACC.items():
+        if base.endswith(acc) and len(base) == len(acc) + 1:
+            import unicodedata
+            return unicodedata.normalize("NFC", base[0] + comb)
+    return None
+
+
+# ------------------------------------------------------------------ CMaps
+
+def parse_cmap(data: bytes) -> dict:
+    """ToUnicode CMap -> {'map': {code_bytes: str}, 'ranges': [(len, lo, hi)], 'name'}"""
+    lx = Lexer(data)
+    out = {"map": {}, "codespace": [], "bfranges": 0}
+    stack = []
+    n_ops = 0
+    while True:
+        t = lx.token()
+        if t is None:
+            break
+        n_ops += 1
+        if n_ops > 2_000_000:
+            break
+        k, v = t
+        if k == "kw" and v in ("begincodespacerange", "beginbfchar", "beginbfrange", "begincidchar", "begincidrange"):
+            stack = []
+            mode = v
+            items = []
+            while True:
+                lx.skip_ws()
+                if lx.b[lx.p:lx.p + 3] == b"end":
+                    lx.token()
+                    break
+                try:
+                    items.append(parse_object(lx))
+                except PdfSyntax:
+                    break
+                if len(items) > 400_000:
+                    break
+            if mode == "begincodespacerange":
+                for i in range(0, len(items) - 1, 2):
+                    a, b = items[i], items[i + 1]
+                    if isinstance(a, bytes) and isinstance(b, bytes) and a:
+                        out["codespace"].append((len(a), int.from_bytes(a, "big"), int.from_bytes(b, "big")))
+            elif mode == "beginbfchar":
+                for i in range(0, len(items) - 1, 2):
+                    a, b = items[i], items[i + 1]
+                    if isinstance(a, bytes):
+                        out["map"][bytes(a)] = _utf16(b) if isinstance(b, bytes) else str(b)
+            elif mode == "beginbfrange":
+                for i in range(0, len(items) - 2, 3):
+                    a, b, dst = items[i], items[i + 1], items[i + 2]
+                    if not (isinstance(a, bytes) and isinstance(b, bytes) and a):
+                        continue
+                    lo, hi = int.from_bytes(a, "big"), int.from_bytes(b, "big")
+                    if hi < lo or hi - lo > 65535:
+                        continue
+                    out["bfranges"] += 1
+                    for j, code in enumerate(range(lo, hi + 1)):
+                        key = code.to_bytes(len(a), "big")
+                        if isinstance(dst, list):
+                            if j < len(dst) and isinstance(dst[j], bytes):
+                                out["map"][key] = _utf16(dst[j])
+                        elif isinstance(dst, bytes) and dst:
+                            base = int.from_bytes(dst, "big") + j
+                            out["map"][key] = _utf16(base.to_bytes(len(dst), "big"))
+        elif k == "name":
+            stack.append(v)
+            if len(stack) >= 2 and stack[-2] == "CMapName":
+                out["name"] = v
+    return out
+
+
+def _utf16(b: bytes) -> str:
+    if len(b) == 1:
+        return chr(b[0])
+    return bytes(b[:len(b) & ~1]).decode("utf-16-be", "replace")
+
+
+# ------------------------------------------------------------------ document
+
+class Doc:
+    def __init__(self, data: bytes, rep: Report, cov: Coverage):
+        self.b = data
+        self.rep = rep
+        self.cov = cov
+        self.xref: dict = {}       # num -> ('n', offset, gen) | ('c', stmnum, idx)
+        self.cache: dict = {}
+        self.objstm_cache: dict = {}
+        self.sections = []
+        self.trailer: dict = {}
+        self.crypt: Crypt | None = None
+        self.encrypt_ref = None
+        self.streams_used: set = set()   # stream nums decoded+interpreted
+        self.stream_info: dict = {}
+        self.resolving: set = set()
+        self.decoded_total = 0
+        self.superseded = []    # (num, offset, section index) of older revisions
+
+    # ---- xref
+    def load_xref(self):
+        b = self.b
+        for mm in re.finditer(rb"startxref\s+\d+", b):
+            self.cov.mark(mm.start(), mm.end() - mm.start(), "startxref")
+        sx = b.rfind(b"startxref", max(0, len(b) - 4096))
+        if sx < 0:
+            sx = b.rfind(b"startxref")
+        offs = []
+        if sx >= 0:
+            m = re.match(rb"startxref\s+(\d+)", b[sx:sx + 40])
+            if m:
+                offs.append(int(m.group(1)))
+                self.cov.mark(sx, m.end(), "startxref")
+        seen = set()
+        trailers = []
+        while offs and len(self.sections) < MAX_XREF_SECTIONS:
+            off = offs.pop(0)
+            if off in seen or not 0 <= off < len(b):
+                if off not in seen:
+                    self.rep.warn(f"xref offset {off} outside file")
+                break
+            seen.add(off)
+            try:
+                sec = self._read_section(off)
+            except (PdfSyntax, ValueError, IndexError, struct.error) as ex:
+                # tolerate a slightly wrong startxref: look for 'xref' nearby
+                alt = b.find(b"xref", max(0, off - 64), off + 64)
+                if alt >= 0 and alt != off and alt not in seen:
+                    offs.insert(0, alt)
+                    self.rep.warn(f"xref at {off} unreadable ({ex}); using 'xref' at {alt}")
+                    continue
+                self.rep.errors.append({"converter": "pdf", "error": f"xref section at {off}: {ex}", "offset": off})
+                break
+            self.sections.append(sec)
+            tr = sec["trailer"]
+            trailers.append(tr)
+            for k in ("XRefStm", "Prev"):
+                v = tr.get(k)
+                if isinstance(v, int) and v not in seen:
+                    offs.append(v) if k == "Prev" else offs.insert(0, v)
+        merged = {}
+        for tr in reversed(trailers):
+            merged.update(tr)
+        for k in ("Prev", "XRefStm", "Index", "W", "Length", "Filter", "DecodeParms", "Type"):
+            merged.pop(k, None)
+        self.trailer = merged
+        if not self.xref or "Root" not in self.trailer:
+            self.rep.warn("cross-reference data missing or broken; objects recovered by scanning the file")
+            self.scan_objects()
+
+    def _read_section(self, off: int) -> dict:
+        b = self.b
+        lx = Lexer(b, off)
+        lx.skip_ws()
+        if b.startswith(b"xref", lx.p):
+            start = lx.p
+            lx.p += 4
+            entries = 0
+            subs = []
+            while True:
+                lx.skip_ws()
+                m = re.match(rb"(\d+)\s+(\d+)[ \t]*\r?\n?", b[lx.p:lx.p + 40])
+                if not m:
+                    break
+                first, cnt = int(m.group(1)), int(m.group(2))
+                lx.p += m.end()
+                subs.append([first, cnt])
+                if cnt > MAX_OBJECTS:
+                    raise PdfSyntax(f"xref subsection count {cnt}")
+                for i in range(cnt):
+                    lx.skip_ws()
+                    ent = b[lx.p:lx.p + 20]
+                    m2 = re.match(rb"(\d{1,10})\s+(\d{1,5})\s+([nf])", ent)
+                    if not m2:
+                        raise PdfSyntax(f"bad xref entry at {lx.p}")
+                    lx.p += m2.end()
+                    num = first + i
+                    if num in self.xref and m2.group(3) == b"n" and self.xref[num][:2] != ("n", int(m2.group(1))):
+                        self.superseded.append((num, int(m2.group(1)), len(self.sections)))
+                    if num not in self.xref and m2.group(3) == b"n":
+                        self.xref[num] = ("n", int(m2.group(1)), int(m2.group(2)))
+                    elif num not in self.xref:
+                        self.xref[num] = ("f", int(m2.group(1)), int(m2.group(2)))
+                    entries += 1
+            lx.skip_ws()
+            if not b.startswith(b"trailer", lx.p):
+                raise PdfSyntax("trailer keyword missing")
+            lx.p += 7
+            tr = parse_object(lx)
+            if not isinstance(tr, dict):
+                raise PdfSyntax("trailer is not a dictionary")
+            self.cov.mark(start, lx.p - start, "xref table + trailer")
+            return {"offset": off, "kind": "table", "subsections": subs, "entries": entries, "trailer": tr}
+        # xref stream
+        num, gen, obj, end = self.parse_indirect(off)
+        if not isinstance(obj, Stream) or obj.dict.get("Type") != "XRef":
+            raise PdfSyntax("neither 'xref' nor an XRef stream")
+        d = obj.dict
+        raw = self.decode_stream(obj, num, gen, crypt=False)
+        if raw is None:
+            raise PdfSyntax("xref stream not decodable")
+        W = d.get("W")
+        if not (isinstance(W, list) and len(W) == 3 and all(isinstance(w, int) and 0 <= w <= 8 for w in W)):
+            raise PdfSyntax(f"bad /W {W}")
+        size = _int(d.get("Size"))
+        idx = d.get("Index") if isinstance(d.get("Index"), list) else [0, size]
+        rl = sum(W)
+        p = 0
+        entries = 0
+        for si in range(0, len(idx) - 1, 2):
+            first, cnt = _int(idx[si]), _int(idx[si + 1])
+            for i in range(min(cnt, MAX_OBJECTS)):
+                if p + rl > len(raw):
+                    break
+                f = []
+                q = p
+                for w in W:
+                    f.append(int.from_bytes(raw[q:q + w], "big") if w else None)
+                    q += w
+                p += rl
+                t = 1 if f[0] is None else f[0]
+                n = first + i
+                entries += 1
+                if n in self.xref:
+                    if t == 1 and self.xref[n][:2] != ("n", f[1]):
+                        self.superseded.append((n, f[1] or 0, len(self.sections)))
+                    continue
+                if t == 1:
+                    self.xref[n] = ("n", f[1] or 0, f[2] or 0)
+                elif t == 2:
+                    self.xref[n] = ("c", f[1] or 0, f[2] or 0)
+                elif t == 0:
+                    self.xref[n] = ("f", f[1] or 0, f[2] or 0)
+        self.streams_used.add(num)
+        self.cov.mark(off, end - off, f"xref stream {num}")
+        return {"offset": off, "kind": "stream", "object": num, "W": W, "index": idx, "entries": entries, "trailer": dict(d)}
+
+    def scan_objects(self):
+        for m in re.finditer(rb"(?<![0-9])(\d{1,10})\s+(\d{1,5})\s+obj\b", self.b):
+            n = int(m.group(1))
+            self.xref[n] = ("n", m.start(), int(m.group(2)))
+            if len(self.xref) > MAX_OBJECTS:
+                break
+        if "Root" not in self.trailer:
+            for m in re.finditer(rb"trailer\s*<<", self.b):
+                try:
+                    tr = parse_object(Lexer(self.b, m.start() + 7))
+                    if isinstance(tr, dict):
+                        self.trailer.update(tr)
+                except PdfSyntax:
+                    pass
+        if "Root" not in self.trailer:
+            for n, e in sorted(self.xref.items()):
+                o = self.get(n)
+                if isinstance(o, dict) and o.get("Type") == "Catalog":
+                    self.trailer["Root"] = Ref(n, e[2])
+                if isinstance(o, Stream) and o.dict.get("Type") == "ObjStm":
+                    self._index_objstm(n)
+
+    def _index_objstm(self, n):
+        st = self.get(n)
+        hdr = self._objstm(n, st)
+        if hdr:
+            for i, (on, _) in enumerate(hdr[0]):
+                self.xref.setdefault(on, ("c", n, i))
+
+    # ---- objects
+    def parse_indirect(self, off: int):
+        lx = Lexer(self.b, off)
+        lx.skip_ws()
+        m = re.match(rb"(\d+)\s+(\d+)\s+obj", self.b[lx.p:lx.p + 32])
+        if not m:
+            raise PdfSyntax(f"no 'n g obj' at {off}")
+        num, gen = int(m.group(1)), int(m.group(2))
+        lx.p += m.end()
+        obj = parse_object(lx)
+        lx.skip_ws()
+        if isinstance(obj, dict) and self.b.startswith(b"stream", lx.p):
+            p = lx.p + 6
+            if self.b[p:p + 2] == b"\r\n":
+                p += 2
+            elif self.b[p:p + 1] in (b"\n", b"\r"):
+                p += 1
+            ln = obj.get("Length")
+            if isinstance(ln, Ref):
+                ln = self._resolve_length(ln)
+            ok = False
+            if isinstance(ln, int) and 0 <= ln <= len(self.b) - p:
+                q = p + ln
+                tail = self.b[q:q + 32]
+                ok = re.match(rb"\s*endstream", tail) is not None
+            if not ok:
+                q = self.b.find(b"endstream", p)
+                if q < 0:
+                    q = len(self.b)
+                    raw_end = q
+                else:
+                    raw_end = q
+                    # strip the EOL before endstream
+                    if self.b[q - 2:q] == b"\r\n":
+                        raw_end = q - 2
+                    elif self.b[q - 1:q] in (b"\n", b"\r"):
+                        raw_end = q - 1
+                if ln is not None:
+                    self.rep.warn(f"object {num}: /Length {ln!r} wrong, stream end found by searching 'endstream'")
+                q = raw_end
+            obj = Stream(obj, self.b[p:q], p, Ref(num, gen))
+            e = self.b.find(b"endstream", q)
+            lx.p = e + 9 if e >= 0 else len(self.b)
+            lx.skip_ws()
+        if self.b.startswith(b"endobj", lx.p):
+            lx.p += 6
+        return num, gen, obj, lx.p
+
+    def _resolve_length(self, ref):
+        e = self.xref.get(ref.num)
+        if not e or e[0] != "n" or ref.num in self.resolving:
+            return None
+        self.resolving.add(ref.num)
+        try:
+            lx = Lexer(self.b, e[1])
+            m = re.match(rb"\s*(\d+)\s+(\d+)\s+obj\s*(\d+)", self.b[e[1]:e[1] + 64])
+            return int(m.group(3)) if m else None
+        finally:
+            self.resolving.discard(ref.num)
+
+    def get(self, num: int):
+        if num in self.cache:
+            return self.cache[num]
+        e = self.xref.get(num)
+        obj = None
+        if e is None or e[0] == "f":
+            return None
+        if num in self.resolving:
+            return None
+        self.resolving.add(num)
+        try:
+            if e[0] == "n":
+                try:
+                    n2, gen, obj, end = self.parse_indirect(e[1])
+                    if n2 != num:
+                        self.rep.warn(f"xref for object {num} points at object {n2} (offset {e[1]})")
+                    self.cov.mark(e[1], end - e[1], f"object {num}")
+                    if self.crypt and self.crypt.key and Ref(num, gen) != self.encrypt_ref:
+                        obj = self._decrypt_strings(obj, num, gen)
+                except (PdfSyntax, ValueError, IndexError) as ex:
+                    self.rep.errors.append({"converter": "pdf", "error": f"object {num}: {ex}", "offset": e[1]})
+                    obj = None
+            else:
+                obj = self._from_objstm(e[1], e[2], num)
+        finally:
+            self.resolving.discard(num)
+        self.cache[num] = obj
+        return obj
+
+    def _decrypt_strings(self, obj, num, gen, depth=0):
+        if depth > MAX_DEPTH:
+            return obj
+        if isinstance(obj, PStr):
+            try:
+                s = PStr(self.crypt.decrypt(bytes(obj), num, gen))
+            except FilterError:
+                return obj
+            s.hexform = obj.hexform
+            return s
+        if isinstance(obj, list):
+            return [self._decrypt_strings(x, num, gen, depth + 1) for x in obj]
+        if isinstance(obj, dict):
+            return {k: self._decrypt_strings(v, num, gen, depth + 1) for k, v in obj.items()}
+        if isinstance(obj, Stream):
+            obj.dict = self._decrypt_strings(obj.dict, num, gen, depth + 1)
+        return obj
+
+    def _objstm(self, stnum, st):
+        if stnum in self.objstm_cache:
+            return self.objstm_cache[stnum]
+        self.objstm_cache[stnum] = None
+        if not isinstance(st, Stream):
+            return None
+        data = self.decode_stream(st, stnum, st.ref.gen if st.ref else 0)
+        if data is None:
+            return None
+        n, first = _int(st.dict.get("N")), _int(st.dict.get("First"))
+        lx = Lexer(data, 0, first)
+        pairs = []
+        for _ in range(min(n, MAX_OBJECTS)):
+            t1, t2 = lx.token(), lx.token()
+            if not (t1 and t2 and t1[0] == "num" and t2[0] == "num"):
+                break
+            pairs.append((int(t1[1]), int(t2[1])))
+        self.streams_used.add(stnum)
+        self.objstm_cache[stnum] = (pairs, data, first)
+        return self.objstm_cache[stnum]
+
+    def _from_objstm(self, stnum, idx, num):
+        hdr = self._objstm(stnum, self.get(stnum))
+        if not hdr or idx >= len(hdr[0]):
+            return None
+        pairs, data, first = hdr
+        on, off = pairs[idx]
+        try:
+            return parse_object(Lexer(data, first + off))
+        except PdfSyntax as ex:
+            self.rep.errors.append({"converter": "pdf", "error": f"object {num} in object stream {stnum}: {ex}"})
+            return None
+
+    def r(self, v, depth=0):
+        """Resolve references (one level)."""
+        while isinstance(v, Ref) and depth < 32:
+            v = self.get(v.num)
+            depth += 1
+        return v
+
+    def rd(self, d, key, default=None):
+        if isinstance(d, Stream):
+            d = d.dict
+        if not isinstance(d, dict):
+            return default
+        v = self.r(d.get(key))
+        return default if v is None else v
+
+    # ---- streams
+    def filters(self, st: Stream):
+        f = self.r(st.dict.get("Filter"))
+        p = self.r(st.dict.get("DecodeParms", st.dict.get("DP")))
+        fl = f if isinstance(f, list) else [f] if f else []
+        pl = p if isinstance(p, list) else [p] * len(fl) if p else [None] * len(fl)
+        fl = [ABBR.get(self.r(x), self.r(x)) for x in fl]
+        pl = [self.r(x) if isinstance(self.r(x), dict) else {} for x in pl] + [{}] * len(fl)
+        return fl, pl[:len(fl)]
+
+    def decode_stream(self, st: Stream, num=None, gen=0, crypt=True, stop_at_image=True):
+        """Decoded bytes, or None when a filter is unsupported/failed (reason in stream_info)."""
+        if not isinstance(st, Stream):
+            return None
+        if num is None and st.ref is not None:
+            num, gen = st.ref.num, st.ref.gen
+        data = st.raw
+        info = self.stream_info.setdefault(num, {})
+        if crypt and self.crypt is not None and st.dict.get("Type") != "XRef":
+            if self.crypt.key is None:
+                info["problem"] = "encrypted (no key)"
+                return None
+            fl0 = self.r(st.dict.get("Filter"))
+            if not (fl0 == "Crypt" or (isinstance(fl0, list) and "Crypt" in fl0)) and self.crypt.stmf != "Identity" or self.crypt.info["V"] < 4:
+                if not (st.dict.get("Type") == "Metadata" and not self.crypt.info["encrypt_metadata"]):
+                    try:
+                        data = self.crypt.decrypt(data, num or 0, gen or 0)
+                    except FilterError as ex:
+                        info["problem"] = f"decrypt: {ex}"
+                        return None
+        fl, pl = self.filters(st)
+        info["filters"] = fl
+        for f, parms in zip(fl, pl):
+            try:
+                if f == "FlateDecode":
+                    res = budget.inflate(data, 15)
+                    out = bytes(res)
+                    if not out and data:
+                        res = budget.inflate(data, -15)
+                        out = bytes(res)
+                    if getattr(res, "truncated", False):
+                        budget.note(self.rep, "PDF stream inflate", budget.MAX_INFLATE_STREAM, object=num)
+                    data = _predict(out, parms)
+                elif f == "LZWDecode":
+                    data = _predict(lzw(data, _int(parms.get("EarlyChange"), 1)), parms)
+                    budget.charge(len(data))
+                elif f == "ASCIIHexDecode":
+                    data = ascii_hex(data)
+                elif f == "ASCII85Decode":
+                    data = ascii85(data)
+                elif f == "RunLengthDecode":
+                    data = run_length(data)
+                elif f == "Crypt":
+                    continue
+                elif f in IMAGE_FILTERS and stop_at_image:
+                    info["image_filter"] = f
+                    info["partially_decoded"] = data
+                    return None
+                else:
+                    info["problem"] = f"unsupported filter {f}"
+                    return None
+            except Exception as ex:  # noqa: BLE001
+                info["problem"] = f"{f}: {type(ex).__name__}: {ex}"
+                # zlib streams cut short: keep what inflates
+                if f == "FlateDecode":
+                    try:
+                        d = __import__("zlib").decompressobj()
+                        part = d.decompress(data, budget.MAX_INFLATE_STREAM)
+                        if part:
+                            info["problem"] += f" (partial: {len(part)} bytes recovered)"
+                            data = _predict(part, parms)
+                            continue
+                    except Exception:  # noqa: BLE001
+                        pass
+                return None
+        info["decoded_length"] = len(data)
+        return data
+
+
+# ------------------------------------------------------------------ fonts
+
+class Font:
+    def __init__(self, doc: Doc, fd, name):
+        self.name = name
+        self.doc = doc
+        r = doc.r
+        self.d = fd if isinstance(fd, dict) else {}
+        self.subtype = r(self.d.get("Subtype"))
+        self.base = r(self.d.get("BaseFont"))
+        self.cmap = None
+        self.two_byte = False
+        self.codespace = []
+        self.widths = {}
+        self.default_w = 0.0
+        self.table = None
+        self.encoding_desc = None
+        self.embedded = None
+        self.scale = 0.001
+        enc = r(self.d.get("Encoding"))
+        tu = r(self.d.get("ToUnicode"))
+        if isinstance(tu, Stream):
+            data = doc.decode_stream(tu)
+            if data is not None:
+                try:
+                    self.cmap = parse_cmap(data)
+                    self.codespace = self.cmap["codespace"]
+                    if tu.ref:
+                        doc.streams_used.add(tu.ref.num)
+                except Exception as ex:  # noqa: BLE001
+                    doc.rep.warn(f"font {name}: ToUnicode CMap: {ex}")
+        if self.subtype == "Type0":
+            self.two_byte = True
+            self.encoding_desc = enc if isinstance(enc, str) else "embedded CMap" if isinstance(enc, Stream) else None
+            desc = r(self.d.get("DescendantFonts"))
+            df = r(desc[0]) if isinstance(desc, list) and desc else {}
+            df = df if isinstance(df, dict) else {}
+            self.cid_subtype = r(df.get("Subtype"))
+            self.default_w = _num(r(df.get("DW")), 1000.0)
+            W = r(df.get("W"))
+            if isinstance(W, list):
+                i = 0
+                n = 0
+                while i < len(W) - 1 and n < 200_000:
+                    a, b = r(W[i]), r(W[i + 1])
+                    if isinstance(b, list):
+                        for j, w in enumerate(b):
+                            self.widths[_int(a) + j] = _num(r(w))
+                        i += 2
+                        n += len(b)
+                    elif i + 2 < len(W):
+                        for c in range(_int(a), min(_int(b), _int(a) + 65536) + 1):
+                            self.widths[c] = _num(r(W[i + 2]))
+                        i += 3
+                        n += 1
+                    else:
+                        break
+            self.fd = r(df.get("FontDescriptor"))
+            if enc not in ("Identity-H", "Identity-V") and not self.cmap:
+                self.encoding_desc = f"{enc} (predefined CMap, no ToUnicode — codes shown as CIDs)"
+        else:
+            self.fd = r(self.d.get("FontDescriptor"))
+            fc = _int(r(self.d.get("FirstChar")))
+            ws = r(self.d.get("Widths"))
+            if isinstance(ws, list):
+                for i, w in enumerate(ws[:256]):
+                    self.widths[fc + i] = _num(r(w))
+            if self.subtype == "Type3":
+                fm = r(self.d.get("FontMatrix"))
+                if isinstance(fm, list) and fm:
+                    self.scale = abs(_num(r(fm[0]), 0.001))
+            base_name = None
+            diffs = None
+            if isinstance(enc, str):
+                base_name = enc
+            elif isinstance(enc, dict):
+                base_name = r(enc.get("BaseEncoding"))
+                diffs = r(enc.get("Differences"))
+            std14 = str(self.base or "").split("+")[-1]
+            if base_name is None:
+                base_name = ("Symbolic (built-in)" if std14.startswith(("Symbol", "ZapfDingbats")) else "StandardEncoding")
+            self.table = std_table(base_name if isinstance(base_name, str) else "StandardEncoding")
+            if std14.startswith("Symbol"):
+                self.table = [chr(i) if 32 <= i < 127 else "\ufffd" for i in range(256)]
+            self.encoding_desc = base_name
+            if isinstance(diffs, list):
+                code = 0
+                nd = 0
+                for x in diffs:
+                    x = r(x)
+                    if isinstance(x, int):
+                        code = x
+                    elif isinstance(x, str) and 0 <= code < 256:
+                        u = glyph_to_unicode(x)
+                        self.table[code] = u if u is not None else "\ufffd"
+                        code += 1
+                        nd += 1
+                self.encoding_desc = f"{base_name} + {nd} Differences"
+        if isinstance(self.fd, dict):
+            for k in ("FontFile", "FontFile2", "FontFile3"):
+                if self.fd.get(k) is not None:
+                    st = r(self.fd.get(k))
+                    sub = r(st.dict.get("Subtype")) if isinstance(st, Stream) else None
+                    self.embedded = {"FontFile": "Type1", "FontFile2": "TrueType", "FontFile3": sub or "CFF"}[k]
+
+    def codes(self, s: bytes):
+        if not self.two_byte:
+            return [bytes([c]) for c in s]
+        if self.codespace:
+            out = []
+            i = 0
+            lens = sorted({c[0] for c in self.codespace})
+            while i < len(s):
+                for L in lens:
+                    v = int.from_bytes(s[i:i + L], "big")
+                    if any(cl == L and lo <= v <= hi for cl, lo, hi in self.codespace) and i + L <= len(s):
+                        out.append(s[i:i + L])
+                        i += L
+                        break
+                else:
+                    out.append(s[i:i + 2])
+                    i += 2
+            return out
+        return [s[i:i + 2] for i in range(0, len(s), 2)]
+
+    def decode(self, s: bytes):
+        """-> list of (unicode, width_in_text_space, is_space)"""
+        out = []
+        for c in self.codes(s):
+            code = int.from_bytes(c, "big")
+            u = None
+            if self.cmap and c in self.cmap["map"]:
+                u = self.cmap["map"][c]
+            elif self.table is not None:
+                u = self.table[code & 0xFF]
+            elif self.two_byte:
+                u = "\ufffd"
+            w = self.widths.get(code, self.default_w if self.two_byte else 0.0)
+            if not w:
+                w = 500.0 if not self.two_byte else 1000.0
+            out.append((u or "", w * self.scale, len(c) == 1 and code == 32))
+        return out
+
+    def describe(self):
+        return {"resource": self.name, "base_font": self.base, "subtype": self.subtype,
+                "encoding": self.encoding_desc, "to_unicode": bool(self.cmap),
+                "embedded": self.embedded or False,
+                "descendant": getattr(self, "cid_subtype", None)}
+
+
+# ------------------------------------------------------------------ content streams
+
+def _mat(a, b):
+    return [a[0] * b[0] + a[1] * b[2], a[0] * b[1] + a[1] * b[3], a[2] * b[0] + a[3] * b[2],
+            a[2] * b[1] + a[3] * b[3], a[4] * b[0] + a[5] * b[2] + b[4], a[4] * b[1] + a[5] * b[3] + b[5]]
+
+
+class TextRun:
+    def __init__(self, doc: Doc, page_ctx):
+        self.doc = doc
+        self.ctx = page_ctx
+        self.spans = []      # (x, y, size, text, x_end)
+        self.ops = 0
+        self.images = []
+        self.chars = 0
+        self.unknown_ops = {}
+
+    def run(self, data: bytes, resources, ctm, depth=0, where="page"):
+        doc = self.doc
+        r = doc.r
+        res = resources if isinstance(resources, dict) else {}
+        fonts_d = r(res.get("Font")) if isinstance(r(res.get("Font")), dict) else {}
+        xobj_d = r(res.get("XObject")) if isinstance(r(res.get("XObject")), dict) else {}
+        fonts = self.ctx["fonts"]
+        gs = [list(ctm)]
+        tm = [1, 0, 0, 1, 0, 0]
+        tlm = list(tm)
+        font = None
+        size = 12.0
+        tc = tw = rise = 0.0
+        th = 1.0
+        tl = 0.0
+        operands = []
+        lx = Lexer(data)
+        while True:
+            if self.ops > MAX_OPS:
+                budget.note(doc.rep, "PDF content operators", MAX_OPS)
+                return
+            lx.skip_ws()
+            if lx.p >= lx.end:
+                break
+            try:
+                start = lx.p
+                t = lx.token()
+                if t is None:
+                    break
+                if t[0] != "kw" or t[1] in ("true", "false", "null"):
+                    lx.p = start
+                    operands.append(parse_object(lx))
+                    if len(operands) > 10000:
+                        operands = operands[-100:]
+                    continue
+            except PdfSyntax:
+                break
+            op = t[1]
+            self.ops += 1
+            try:
+                if op == "BT":
+                    tm, tlm = [1, 0, 0, 1, 0, 0], [1, 0, 0, 1, 0, 0]
+                elif op == "q":
+                    if len(gs) < 256:
+                        gs.append(list(gs[-1]))
+                elif op == "Q":
+                    if len(gs) > 1:
+                        gs.pop()
+                elif op == "cm" and len(operands) >= 6:
+                    gs[-1] = _mat([_num(x) for x in operands[-6:]], gs[-1])
+                elif op == "Tf" and len(operands) >= 2:
+                    fname, size = operands[-2], _num(operands[-1], 12.0)
+                    key = (id(fonts_d), fname)
+                    if key not in fonts:
+                        fd = r(fonts_d.get(fname))
+                        fonts[key] = Font(doc, fd, fname)
+                        fref = fonts_d.get(fname)
+                        self.ctx["font_refs"].setdefault(repr(fref) if isinstance(fref, Ref) else f"{where}:{fname}", fonts[key])
+                    font = fonts[key]
+                elif op == "Tc" and operands:
+                    tc = _num(operands[-1])
+                elif op == "Tw" and operands:
+                    tw = _num(operands[-1])
+                elif op == "Tz" and operands:
+                    th = _num(operands[-1], 100.0) / 100.0
+                elif op == "TL" and operands:
+                    tl = _num(operands[-1])
+                elif op == "Ts" and operands:
+                    rise = _num(operands[-1])
+                elif op in ("Td", "TD") and len(operands) >= 2:
+                    tx, ty = _num(operands[-2]), _num(operands[-1])
+                    if op == "TD":
+                        tl = -ty
+                    tlm = _mat([1, 0, 0, 1, tx, ty], tlm)
+                    tm = list(tlm)
+                elif op == "Tm" and len(operands) >= 6:
+                    tlm = [_num(x) for x in operands[-6:]]
+                    tm = list(tlm)
+                elif op == "T*":
+                    tlm = _mat([1, 0, 0, 1, 0, -tl], tlm)
+                    tm = list(tlm)
+                elif op in ("Tj", "TJ", "'", '"'):
+                    if op in ("'", '"'):
+                        if op == '"' and len(operands) >= 3:
+                            tw, tc = _num(operands[-3]), _num(operands[-2])
+                        tlm = _mat([1, 0, 0, 1, 0, -tl], tlm)
+                        tm = list(tlm)
+                    arg = operands[-1] if operands else b""
+                    items = arg if op == "TJ" and isinstance(arg, list) else [arg]
+                    if font is None:
+                        font = Font(doc, {}, "<none>")
+                    for it in items:
+                        if isinstance(it, (int, float)):
+                            adj = -_num(it) / 1000.0 * size * th
+                            if adj > size * 0.2:
+                                self._emit(tm, gs[-1], size, " ", 0, rise, synthetic=True)
+                            tm = _mat([1, 0, 0, 1, adj, 0], tm)
+                            continue
+                        if not isinstance(it, bytes):
+                            continue
+                        for u, w, is_sp in font.decode(it):
+                            adv = (w * size + tc + (tw if is_sp else 0)) * th
+                            self._emit(tm, gs[-1], size, u, adv, rise)
+                            tm = _mat([1, 0, 0, 1, adv, 0], tm)
+                elif op == "Do" and operands:
+                    nm = operands[-1]
+                    xo = r(xobj_d.get(nm))
+                    if isinstance(xo, Stream):
+                        sub = r(xo.dict.get("Subtype"))
+                        if sub == "Form" and depth < 12:
+                            data2 = doc.decode_stream(xo)
+                            if data2 is not None:
+                                if xo.ref:
+                                    doc.streams_used.add(xo.ref.num)
+                                m = r(xo.dict.get("Matrix"))
+                                fm = [_num(r(x)) for x in m] if isinstance(m, list) and len(m) == 6 else [1, 0, 0, 1, 0, 0]
+                                res2 = r(xo.dict.get("Resources"))
+                                self.run(data2, res2 if isinstance(res2, dict) else res, _mat(fm, gs[-1]), depth + 1, f"form {nm}")
+                        elif sub == "Image":
+                            c = gs[-1]
+                            self.images.append({"name": nm, "ref": repr(xo.ref) if xo.ref else None,
+                                                "placed_at": [round(c[4], 2), round(c[5], 2)],
+                                                "placed_size": [round((c[0] ** 2 + c[1] ** 2) ** .5, 2), round((c[2] ** 2 + c[3] ** 2) ** .5, 2)]})
+                elif op == "BI":
+                    d = {}
+                    for i in range(0, len(operands) - 1, 2):
+                        pass
+                    # inline image dict follows: key value pairs until ID
+                    ib = {}
+                    while True:
+                        t2 = lx.token()
+                        if t2 is None or (t2[0] == "kw" and t2[1] == "ID"):
+                            break
+                        if t2[0] == "name":
+                            ib[t2[1]] = parse_object(lx)
+                    st = lx.p + 1
+                    m = re.compile(rb"[\x00\t\n\x0c\r ]EI(?=[\x00\t\n\x0c\r ]|$)").search(data, st)
+                    en = m.start() if m else len(data)
+                    lx.p = m.end() if m else len(data)
+                    self.images.append({"inline": True, "W": ib.get("W", ib.get("Width")), "H": ib.get("H", ib.get("Height")),
+                                        "BPC": ib.get("BPC", ib.get("BitsPerComponent")), "CS": ib.get("CS", ib.get("ColorSpace")),
+                                        "F": ib.get("F", ib.get("Filter")), "data_length": en - st, "offset_in_stream": st})
+                    del d
+                elif op in ("ET", "re", "m", "l", "c", "v", "y", "h", "S", "s", "f", "F", "f*", "B", "B*", "b", "b*", "n", "W", "W*",
+                            "w", "J", "j", "M", "d", "ri", "i", "gs", "CS", "cs", "SC", "SCN", "sc", "scn", "G", "g", "RG", "rg",
+                            "K", "k", "sh", "BMC", "BDC", "EMC", "MP", "DP", "d0", "d1", "BX", "EX", "Tr"):
+                    pass
+                else:
+                    self.unknown_ops[op] = self.unknown_ops.get(op, 0) + 1
+            except (PdfSyntax, ValueError, TypeError, IndexError, ZeroDivisionError, OverflowError) as ex:
+                self.doc.rep.warn(f"content stream ({where}): operator {op}: {type(ex).__name__}: {ex}")
+            operands = []
+
+    def _emit(self, tm, ctm, size, u, adv, rise, synthetic=False):
+        if not u or self.chars > MAX_TEXT_CHARS:
+            return
+        m = _mat([size, 0, 0, size, 0, rise], _mat(tm, ctm))
+        x, y = m[4], m[5]
+        h = (m[2] ** 2 + m[3] ** 2) ** .5 or abs(size)
+        m2 = _mat([1, 0, 0, 1, adv, 0], _mat(tm, ctm))
+        dx, dy = m[0], m[1]
+        d = 0 if abs(dx) >= abs(dy) and dx >= 0 else 180 if abs(dx) >= abs(dy) else 90 if dy > 0 else 270
+        self.spans.append((x, y, h, u, m2[4], synthetic, d, m2[5]))
+        self.chars += len(u)
+
+
+def layout(spans, rotate=0, box=None) -> list:
+    """Group glyph spans into lines (reading order: top-to-bottom, left-to-right in the dominant text
+    direction, so text drawn rotated - or upright on a /Rotate page - reads as lines) -> list of strings."""
+    if not spans:
+        return []
+    dirs = {}
+    for s in spans:
+        dirs[s[6]] = dirs.get(s[6], 0) + 1
+    rot = max(dirs, key=lambda k: (dirs[k], k == 0))
+    pts = []
+    for x, y, h, u, xe, syn, d, ye in spans:
+        if rot == 90:
+            x, y, xe = y, -x, ye
+        elif rot == 180:
+            x, y, xe = -x, -y, -xe
+        elif rot == 270:
+            x, y, xe = -y, x, -ye
+        pts.append((x, y, h, u, xe, syn))
+    pts.sort(key=lambda s: (-s[1], s[0]))
+    lines = []
+    for s in pts:
+        if lines and abs(lines[-1]["y"] - s[1]) <= max(1.0, 0.35 * max(s[2], lines[-1]["h"])):
+            lines[-1]["spans"].append(s)
+        else:
+            lines.append({"y": s[1], "h": s[2], "spans": [s]})
+    out = []
+    for ln in lines:
+        ss = sorted(ln["spans"], key=lambda s: s[0])
+        txt = ""
+        last_end = None
+        for x, y, h, u, xe, syn in ss:
+            if syn:
+                if txt and not txt.endswith(" "):
+                    txt += " "
+                continue
+            if last_end is not None and x - last_end > 0.25 * h and not txt.endswith(" ") and u != " ":
+                txt += " "
+            txt += u
+            last_end = max(xe, x) if last_end is None or xe > last_end else last_end
+        out.append(re.sub(r" {2,}", " ", txt).rstrip())
+    return out
+
+
+# ------------------------------------------------------------------ converter
+
+@register
+class PdfConverter:
+    id = "pdf"
+    name = "PDF document"
+    extensions = (".pdf", ".ai", ".fdf")
+    description = ("Native PDF reader: header/version, xref tables + xref/object streams, incremental updates, trailer/Info, "
+                   "XMP, encryption (empty-user-password RC4/AES-128 decrypted), page tree (sizes, rotation), per-page text in "
+                   "reading order (Tj/TJ/'/\" with Standard/WinAnsi/MacRoman/Differences/ToUnicode/CID fonts), outlines, "
+                   "annotations + links, AcroForm fields, embedded files and JPEG images as children, image XObjects, fonts; "
+                   "Flate/LZW (+predictors)/ASCIIHex/ASCII85/RunLength; undecoded streams kept raw with offsets.")
+
+    def sniff(self, head, path):
+        i = head.find(b"%PDF-")
+        if i == 0:
+            return 1.0
+        if 0 < i < 1024:
+            return 0.9
+        return 0.0
+
+    def convert(self, data, path, opts) -> Report:
+        rep = Report(self.id, self.name)
+        cov = Coverage(len(data))
+        doc = Doc(data, rep, cov)
+        hi = data.find(b"%PDF-", 0, 1024)
+        m = re.match(rb"%PDF-(\d+\.\d+)", data[hi:hi + 16]) if hi >= 0 else None
+        version = m.group(1).decode() if m else None
+        if hi >= 0:
+            e = data.find(b"\n", hi)
+            e2 = data.find(b"\r", hi)
+            e = min(x for x in (e, e2, hi + 64) if x >= 0)
+            cov.mark(hi, e - hi + 1, "header")
+            # binary marker comment
+            m2 = re.match(rb"[\r\n]*%[^\r\n]*[\r\n]+", data[e:e + 64])
+            if m2:
+                cov.mark(e, m2.end(), "binary marker comment")
+        eofs = [mm.start() for mm in re.finditer(rb"%%EOF", data)]
+        for o in eofs:
+            cov.mark(o, 5, "%%EOF")
+        rep.data["header"] = {"offset": hi, "version": version, "eof_markers": eofs, "garbage_before_header": max(hi, 0)}
+        doc.load_xref()
+        tr = doc.trailer
+        # encryption
+        enc_ref = tr.get("Encrypt")
+        if enc_ref is not None:
+            doc.encrypt_ref = enc_ref if isinstance(enc_ref, Ref) else None
+            enc = doc.r(enc_ref)
+            ids = tr.get("ID")
+            fid = bytes(ids[0]) if isinstance(ids, list) and ids and isinstance(ids[0], bytes) else b""
+            if isinstance(enc, dict):
+                try:
+                    doc.crypt = Crypt(enc, fid)
+                except Exception as ex:  # noqa: BLE001
+                    rep.warn(f"encryption dictionary: {ex}")
+                    doc.crypt = None
+                if doc.crypt:
+                    rep.data["encryption"] = doc.crypt.info
+                    if not doc.crypt.key:
+                        rep.warn(f"encrypted PDF ({doc.crypt.info.get('why_not')}); strings and streams stay encrypted (raw)")
+                    # objects cached before the key was known must be re-read
+                    doc.cache.clear()
+                    doc.objstm_cache.clear()
+                    doc.stream_info.clear()
+        # version override in catalog
+        root = doc.r(tr.get("Root"))
+        root = root if isinstance(root, dict) else {}
+        cat_ver = doc.r(root.get("Version"))
+        # xref summary + incremental updates
+        rep.data["xref"] = {"sections": [{k: v for k, v in s.items() if k != "trailer"} | {"trailer_keys": sorted(s["trailer"].keys())}
+                                         for s in doc.sections],
+                            "objects": len(doc.xref),
+                            "in_use": sum(1 for e in doc.xref.values() if e[0] != "f"),
+                            "compressed": sum(1 for e in doc.xref.values() if e[0] == "c")}
+        prev_rev = []
+        for num, off, sec in doc.superseded[:100000]:
+            e = {"num": num, "offset": off, "revision_from_end": sec}
+            try:
+                n2, g2, obj, end = doc.parse_indirect(off)
+                cov.mark(off, end - off, f"superseded object {num}")
+                e["value"] = _plain(doc, obj.dict if isinstance(obj, Stream) else obj, 3)
+                if isinstance(obj, Stream):
+                    e["raw"] = Blob(obj.raw, obj.offset, f"superseded stream {num}")
+            except (PdfSyntax, ValueError, IndexError) as ex:
+                e["problem"] = str(ex)
+            prev_rev.append(e)
+        rep.data["superseded_objects"] = prev_rev
+        rep.data["incremental_updates"] = max(0, len(doc.sections) - 1 - sum(1 for s in doc.sections if s.get("hybrid")))
+        rep.data["trailer"] = {k: _plain(doc, v) for k, v in tr.items() if k != "Encrypt"}
+        info = doc.r(tr.get("Info"))
+        info_out = {}
+        if isinstance(info, dict):
+            for k, v in info.items():
+                v = doc.r(v)
+                info_out[k] = text_string(v) if isinstance(v, bytes) else _plain(doc, v)
+        rep.data["info"] = info_out
+        # XMP
+        xmp = None
+        md = doc.r(root.get("Metadata"))
+        if isinstance(md, Stream):
+            raw = doc.decode_stream(md)
+            if raw is not None:
+                if md.ref:
+                    doc.streams_used.add(md.ref.num)
+                txt = raw.decode("utf-8", "replace")
+                xmp = {"length": len(raw), "fields": _xmp_fields(txt), "xml": txt}
+        rep.data["xmp"] = xmp
+        # pages
+        pages = []
+        fonts_ctx = {"fonts": {}, "font_refs": {}}
+        self._walk_pages(doc, doc.r(root.get("Pages")), {}, pages, 0, set())
+        all_text = []
+        images = {}
+        page_out = []
+        for i, pg in enumerate(pages):
+            p = pg["dict"]
+            mb = [_num(doc.r(x)) for x in pg["inh"].get("MediaBox", [])] if isinstance(pg["inh"].get("MediaBox"), list) else None
+            cb = doc.r(p.get("CropBox", pg["inh"].get("CropBox")))
+            cb = [_num(doc.r(x)) for x in cb] if isinstance(cb, list) else None
+            rot = _int(doc.r(pg["inh"].get("Rotate")), 0) % 360
+            res = doc.r(pg["inh"].get("Resources"))
+            res = res if isinstance(res, dict) else {}
+            ent = {"index": i + 1, "object": repr(pg["ref"]) if pg["ref"] else None}
+            if mb and len(mb) == 4:
+                w, h = abs(mb[2] - mb[0]), abs(mb[3] - mb[1])
+                ent["media_box"] = mb
+                ent["size_pt"] = [round(w, 2), round(h, 2)]
+                ent["size_mm"] = [round(w * 25.4 / 72, 1), round(h * 25.4 / 72, 1)]
+                ent["paper"] = _paper(w, h)
+            if cb:
+                ent["crop_box"] = cb
+            ent["rotate"] = rot
+            # content
+            cont = doc.r(p.get("Contents"))
+            parts = cont if isinstance(cont, list) else [cont] if cont is not None else []
+            buf = bytearray()
+            for c in parts:
+                st = doc.r(c)
+                if isinstance(st, Stream):
+                    d = doc.decode_stream(st)
+                    if d is not None:
+                        buf += d + b"\n"
+                        if st.ref:
+                            doc.streams_used.add(st.ref.num)
+                    else:
+                        rep.warn(f"page {i + 1}: content stream {st.ref} not decodable")
+            run = TextRun(doc, fonts_ctx)
+            try:
+                run.run(bytes(buf), res, [1, 0, 0, 1, 0, 0], 0, f"page {i + 1}")
+            except RecursionError:
+                rep.warn(f"page {i + 1}: content recursion too deep")
+            lines = layout(run.spans, rot)
+            ent["text_direction"] = _dominant_dir(run.spans)
+            ent["content_length"] = len(buf)
+            ent["operators"] = run.ops
+            if run.unknown_ops:
+                ent["unknown_operators"] = run.unknown_ops
+            ent["text"] = "\n".join(lines)
+            all_text.append(ent["text"])
+            ent["images_drawn"] = run.images
+            # XObject images in resources
+            xo = doc.r(res.get("XObject"))
+            if isinstance(xo, dict):
+                for nm, ref in xo.items():
+                    st = doc.r(ref)
+                    if isinstance(st, Stream) and doc.r(st.dict.get("Subtype")) == "Image":
+                        key = st.ref.num if st.ref else id(st)
+                        images.setdefault(key, {"st": st, "names": set(), "pages": set()})
+                        images[key]["names"].add(nm)
+                        images[key]["pages"].add(i + 1)
+            # annotations
+            ent["annotations"] = self._annots(doc, p, i + 1, rep)
+            page_out.append(ent)
+        rep.data["pages"] = page_out
+        # outlines
+        outl = []
+        o = doc.r(root.get("Outlines"))
+        if isinstance(o, dict):
+            self._outlines(doc, doc.r(o.get("First")), 0, outl, set(), pages)
+        rep.data["outlines"] = outl
+        # forms
+        fields = []
+        af = doc.r(root.get("AcroForm"))
+        if isinstance(af, dict):
+            fl = doc.r(af.get("Fields"))
+            for f in fl if isinstance(fl, list) else []:
+                self._field(doc, f, "", fields, set(), 0)
+        rep.data["acroform"] = {"fields": fields, "xfa": af.get("XFA") is not None} if isinstance(af, dict) else None
+        # embedded files
+        emb = []
+        names = doc.r(root.get("Names"))
+        if isinstance(names, dict):
+            ef = doc.r(names.get("EmbeddedFiles"))
+            for nm, spec in self._name_tree(doc, ef, set(), 0):
+                emb.append(("EmbeddedFiles", text_string(nm), spec))
+        for ent in page_out:
+            for a in ent["annotations"]:
+                if a.get("_filespec") is not None:
+                    emb.append((f"page {ent['index']} FileAttachment", None, a.pop("_filespec")))
+        children = []
+        from .containers import convert_child
+        emb_out = []
+        for where, nm, spec in emb:
+            spec = doc.r(spec)
+            if not isinstance(spec, dict):
+                continue
+            fname = text_string(doc.r(spec.get("UF"))) or text_string(doc.r(spec.get("F"))) or nm or "embedded.bin"
+            efd = doc.r(spec.get("EF"))
+            st = doc.r(efd.get("F")) if isinstance(efd, dict) else None
+            e = {"where": where, "name": nm, "filename": fname, "description": text_string(doc.r(spec.get("Desc")))}
+            if isinstance(st, Stream):
+                e["subtype"] = doc.r(st.dict.get("Subtype"))
+                prm = doc.r(st.dict.get("Params"))
+                if isinstance(prm, dict):
+                    e["declared_size"] = doc.r(prm.get("Size"))
+                d = doc.decode_stream(st)
+                if d is not None:
+                    e["size"] = len(d)
+                    e["child"] = len(children)
+                    children.append(convert_child(d, fname, opts))
+                    if st.ref:
+                        doc.streams_used.add(st.ref.num)
+            emb_out.append(e)
+        rep.data["embedded_files"] = emb_out
+        # images
+        img_out = []
+        for key, im in images.items():
+            st = im["st"]
+            dd = st.dict
+            fl, _ = doc.filters(st)
+            cs = doc.r(dd.get("ColorSpace"))
+            e = {"object": repr(st.ref) if st.ref else None, "names": sorted(im["names"]), "pages": sorted(im["pages"]),
+                 "width": doc.r(dd.get("Width")), "height": doc.r(dd.get("Height")),
+                 "bits_per_component": doc.r(dd.get("BitsPerComponent")), "color_space": _plain(doc, cs, 2),
+                 "filters": fl, "stream_offset": st.offset, "stream_length": len(st.raw),
+                 "image_mask": bool(doc.r(dd.get("ImageMask"))), "soft_mask": dd.get("SMask") is not None}
+            if fl and fl[-1] == "DCTDecode":
+                data_j = st.raw
+                if len(fl) > 1 or doc.crypt is not None:
+                    doc.decode_stream(st)
+                    data_j = doc.stream_info.get(st.ref.num if st.ref else None, {}).get("partially_decoded", st.raw)
+                e["child"] = len(children)
+                children.append(convert_child(bytes(data_j), f"image_{st.ref.num if st.ref else key}.jpg", opts))
+                if st.ref:
+                    doc.streams_used.add(st.ref.num)
+            img_out.append(e)
+        rep.data["images"] = img_out
+        # fonts
+        rep.data["fonts"] = [dict(f.describe(), object=k if k.endswith(" R") else None) for k, f in fonts_ctx["font_refs"].items()]
+        # every object + raw streams
+        objs = []
+        for num in sorted(doc.xref):
+            e = doc.xref[num]
+            if e[0] == "f":
+                continue
+            obj = doc.get(num)
+            entry = {"num": num, "where": f"offset {e[1]}" if e[0] == "n" else f"object stream {e[1]} #{e[2]}"}
+            if isinstance(obj, Stream):
+                fl, _ = doc.filters(obj)
+                entry.update({"type": "stream", "dict_type": doc.r(obj.dict.get("Type")), "subtype": doc.r(obj.dict.get("Subtype")),
+                              "filters": fl, "offset": obj.offset, "length": len(obj.raw)})
+                si = doc.stream_info.get(num, {})
+                if si.get("problem"):
+                    entry["problem"] = si["problem"]
+                if num not in doc.streams_used:
+                    entry["raw"] = Blob(obj.raw, obj.offset, f"stream {num} ({'/'.join(fl) or 'unfiltered'})")
+            else:
+                entry["type"] = type(obj).__name__ if not isinstance(obj, dict) else "dict"
+                if isinstance(obj, dict):
+                    entry["dict_type"] = doc.r(obj.get("Type"))
+                entry["value"] = _plain(doc, obj, 3)
+            objs.append(entry)
+            if len(objs) > MAX_OBJECTS:
+                break
+        rep.data["objects"] = objs
+        for a, b in cov.gaps():
+            seg = data[a:b]
+            if seg.strip(WS):
+                rep.unparsed.append(Blob(seg, a, "not covered by any PDF object/xref/trailer"))
+        rep.children.extend(children)
+        # summary
+        text_chars = sum(len(t) for t in all_text)
+        rep.summary.update({"version": version + (f" (catalog /Version {cat_ver})" if cat_ver else "") if version else None,
+                            "pages": len(pages), "title": info_out.get("Title") or (xmp or {}).get("fields", {}).get("title"),
+                            "author": info_out.get("Author"), "producer": info_out.get("Producer"),
+                            "encrypted": (doc.crypt.info.get("method") + (" (decrypted, empty user password)" if doc.crypt.key else " (not decrypted)")) if doc.crypt else False,
+                            "xref": "+".join(s["kind"] for s in doc.sections) or "scanned",
+                            "incremental_updates": rep.data["incremental_updates"],
+                            "text_chars": text_chars, "fonts": len(rep.data["fonts"]), "images": len(img_out),
+                            "outline_items": _count_outline(outl), "form_fields": len(fields), "embedded_files": len(emb_out),
+                            "annotations": sum(len(p["annotations"]) for p in page_out)})
+        rep.stats["objects"] = len(objs)
+        rep.stats["covered_bytes"] = cov.covered_bytes()
+        rep.markdown_sections.append(("PDF", self._md(rep, opts)))
+        return rep
+
+    # ---- helpers
+    def _walk_pages(self, doc, node, inh, out, depth, seen):
+        if depth > MAX_DEPTH or len(out) >= MAX_PAGES:
+            if len(out) >= MAX_PAGES:
+                budget.note(doc.rep, "PDF pages", MAX_PAGES)
+            return
+        ref = None
+        if isinstance(node, Ref):
+            ref = node
+            if node in seen:
+                doc.rep.warn(f"page tree cycle at {node}")
+                return
+            seen.add(node)
+            node = doc.get(node.num)
+        if not isinstance(node, dict):
+            return
+        inh = dict(inh)
+        for k in ("MediaBox", "CropBox", "Rotate", "Resources"):
+            if k in node:
+                inh[k] = doc.r(node[k])
+        kids = doc.r(node.get("Kids"))
+        t = doc.r(node.get("Type"))
+        if t == "Pages" or (t != "Page" and isinstance(kids, list)):
+            for k in kids if isinstance(kids, list) else []:
+                self._walk_pages(doc, k, inh, out, depth + 1, seen)
+        else:
+            out.append({"dict": node, "inh": inh, "ref": ref})
+
+    def _annots(self, doc, p, pageno, rep):
+        out = []
+        an = doc.r(p.get("Annots"))
+        for a in an if isinstance(an, list) else []:
+            ref = a if isinstance(a, Ref) else None
+            a = doc.r(a)
+            if not isinstance(a, dict):
+                continue
+            e = {"subtype": doc.r(a.get("Subtype")), "object": repr(ref) if ref else None,
+                 "rect": [round(_num(doc.r(x)), 2) for x in doc.r(a.get("Rect"))] if isinstance(doc.r(a.get("Rect")), list) else None}
+            for k in ("Contents", "T", "NM", "M"):
+                v = doc.r(a.get(k))
+                if isinstance(v, bytes):
+                    e[{"T": "author", "Contents": "contents", "NM": "name", "M": "modified"}[k]] = text_string(v)
+            act = doc.r(a.get("A"))
+            if isinstance(act, dict):
+                s = doc.r(act.get("S"))
+                e["action"] = s
+                if s == "URI":
+                    u = doc.r(act.get("URI"))
+                    e["uri"] = bytes(u).decode("latin-1") if isinstance(u, bytes) else u
+                elif s in ("GoTo", "GoToR", "Launch"):
+                    e["dest"] = _plain(doc, doc.r(act.get("D")), 2)
+                    if act.get("F") is not None:
+                        e["file"] = _plain(doc, doc.r(act.get("F")), 2)
+                elif s == "JavaScript":
+                    js = doc.r(act.get("JS"))
+                    e["javascript"] = text_string(js) if isinstance(js, bytes) else (doc.decode_stream(js) or b"").decode("latin-1") if isinstance(js, Stream) else None
+                elif s == "Named":
+                    e["named"] = doc.r(act.get("N"))
+            if a.get("Dest") is not None:
+                e["dest"] = _plain(doc, doc.r(a.get("Dest")), 2)
+            if e["subtype"] == "FileAttachment" and a.get("FS") is not None:
+                e["_filespec"] = a.get("FS")
+            if e["subtype"] == "Widget":
+                nm = doc.r(a.get("T"))
+                e["field"] = text_string(nm) if isinstance(nm, bytes) else None
+            out.append(e)
+        return out
+
+    def _dest_page(self, doc, dest, pages):
+        dest = doc.r(dest)
+        if isinstance(dest, dict):
+            dest = doc.r(dest.get("D"))
+        if isinstance(dest, list) and dest:
+            for i, pg in enumerate(pages):
+                if pg["ref"] is not None and dest[0] == pg["ref"]:
+                    return i + 1
+            if isinstance(dest[0], int):
+                return dest[0] + 1
+        return None
+
+    def _outlines(self, doc, node, depth, out, seen, pages):
+        n = 0
+        while isinstance(node, dict) and n < MAX_OUTLINE_ITEMS and depth < MAX_DEPTH:
+            key = id(node)
+            if key in seen:
+                doc.rep.warn("outline cycle")
+                return
+            seen.add(key)
+            n += 1
+            title = text_string(doc.r(node.get("Title")))
+            e = {"title": title, "level": depth}
+            dest = node.get("Dest")
+            act = doc.r(node.get("A"))
+            if dest is None and isinstance(act, dict):
+                if doc.r(act.get("S")) == "URI":
+                    u = doc.r(act.get("URI"))
+                    e["uri"] = bytes(u).decode("latin-1") if isinstance(u, bytes) else u
+                dest = act.get("D")
+            if isinstance(doc.r(dest), (bytes, str)):
+                e["named_dest"] = text_string(doc.r(dest)) if isinstance(doc.r(dest), bytes) else doc.r(dest)
+                dest = self._named_dest(doc, doc.r(dest))
+            pg = self._dest_page(doc, dest, pages)
+            if pg:
+                e["page"] = pg
+            kids = []
+            self._outlines(doc, doc.r(node.get("First")), depth + 1, kids, seen, pages)
+            if kids:
+                e["children"] = kids
+            out.append(e)
+            node = doc.r(node.get("Next"))
+
+    def _named_dest(self, doc, name):
+        root = doc.r(doc.trailer.get("Root"))
+        if not isinstance(root, dict):
+            return None
+        names = doc.r(root.get("Names"))
+        if isinstance(names, dict):
+            for k, v in self._name_tree(doc, doc.r(names.get("Dests")), set(), 0):
+                if k == name or text_string(k) == name:
+                    return v
+        dd = doc.r(root.get("Dests"))
+        if isinstance(dd, dict):
+            return dd.get(name if isinstance(name, str) else text_string(name))
+        return None
+
+    def _name_tree(self, doc, node, seen, depth):
+        if not isinstance(node, dict) or depth > MAX_DEPTH or id(node) in seen:
+            return
+        seen.add(id(node))
+        nm = doc.r(node.get("Names"))
+        if isinstance(nm, list):
+            for i in range(0, len(nm) - 1, 2):
+                yield doc.r(nm[i]), nm[i + 1]
+        kids = doc.r(node.get("Kids"))
+        for k in kids if isinstance(kids, list) else []:
+            yield from self._name_tree(doc, doc.r(k), seen, depth + 1)
+
+    def _field(self, doc, f, prefix, out, seen, depth):
+        if depth > MAX_DEPTH or len(out) >= MAX_FIELDS:
+            return
+        if isinstance(f, Ref):
+            if f in seen:
+                return
+            seen.add(f)
+        fd = doc.r(f)
+        if not isinstance(fd, dict):
+            return
+        t = doc.r(fd.get("T"))
+        name = text_string(t) if isinstance(t, bytes) else None
+        full = ".".join(x for x in (prefix, name) if x)
+        kids = doc.r(fd.get("Kids"))
+        kid_fields = [k for k in kids if isinstance(doc.r(k), dict) and doc.r(k).get("T") is not None] if isinstance(kids, list) else []
+        if fd.get("FT") is not None or not kid_fields:
+            v = doc.r(fd.get("V"))
+            e = {"name": full, "type": {"Tx": "text", "Btn": "button", "Ch": "choice", "Sig": "signature"}.get(doc.r(fd.get("FT")), doc.r(fd.get("FT"))),
+                 "value": text_string(v) if isinstance(v, bytes) else _plain(doc, v, 2), "flags": _int(doc.r(fd.get("Ff")))}
+            tu = doc.r(fd.get("TU"))
+            if isinstance(tu, bytes):
+                e["tooltip"] = text_string(tu)
+            opt = doc.r(fd.get("Opt"))
+            if isinstance(opt, list):
+                e["options"] = [text_string(doc.r(x)) if isinstance(doc.r(x), bytes) else _plain(doc, doc.r(x), 2) for x in opt[:1000]]
+            if name is not None or fd.get("FT") is not None:
+                out.append(e)
+        for k in kid_fields:
+            self._field(doc, k, full, out, seen, depth + 1)
+
+    def _md(self, rep, opts) -> str:
+        d = rep.data
+        out = []
+        s = rep.summary
+        out.append(f"**PDF {s.get('version')}**, {s['pages']} page(s), xref: {s['xref']}, incremental updates: {s['incremental_updates']}")
+        if d.get("encryption"):
+            e = d["encryption"]
+            out.append(f"\n**Encryption:** {e.get('method')} V{e.get('V')} R{e.get('R')} — "
+                       + ("decrypted (empty user password)" if e.get("decrypted") else f"not decrypted: {e.get('why_not')}"))
+        if d.get("info"):
+            out.append("\n### Document info\n")
+            out.append(table([{"key": k, "value": v} for k, v in d["info"].items()], opts))
+        if d.get("xmp"):
+            out.append("\n### XMP\n")
+            out.append(table([{"field": k, "value": v} for k, v in d["xmp"]["fields"].items()], opts))
+        if d["outlines"]:
+            out.append("\n### Outline\n")
+
+            def walk(items):
+                for it in items:
+                    out.append("  " * it["level"] + f"- {esc(it['title'])}" + (f" (p. {it['page']})" if it.get("page") else "")
+                               + (f" <{it['uri']}>" if it.get("uri") else ""))
+                    walk(it.get("children", []))
+            walk(d["outlines"])
+        for p in d["pages"]:
+            out.append(f"\n### Page {p['index']}" + (f" — {p.get('paper') or ''} {p.get('size_pt')} pt" if p.get("size_pt") else "")
+                       + (f", rotated {p['rotate']}°" if p.get("rotate") else ""))
+            if p["text"]:
+                out.append("\n```text\n" + p["text"].replace("```", "`\u200b``") + "\n```")
+            else:
+                out.append("\n_(no text)_")
+            if p["annotations"]:
+                out.append("\nAnnotations:\n")
+                out.append(table([{k: v for k, v in a.items() if k in ("subtype", "rect", "uri", "dest", "contents", "field", "action")}
+                                  for a in p["annotations"]], opts))
+        if d["acroform"] and d["acroform"]["fields"]:
+            out.append("\n### Form fields\n")
+            out.append(table(d["acroform"]["fields"], opts))
+        if d["fonts"]:
+            out.append("\n### Fonts\n")
+            out.append(table(d["fonts"], opts))
+        if d["images"]:
+            out.append("\n### Images\n")
+            out.append(table([{k: v for k, v in i.items() if k != "color_space" or True} for i in d["images"]], opts))
+        if d["embedded_files"]:
+            out.append("\n### Embedded files\n")
+            out.append(table(d["embedded_files"], opts))
+        return "\n".join(out)
+
+
+def _dominant_dir(spans):
+    c = {}
+    for s in spans:
+        c[s[6]] = c.get(s[6], 0) + 1
+    return max(c, key=c.get) if c else None
+
+
+def _count_outline(items):
+    return sum(1 + _count_outline(i.get("children", [])) for i in items)
+
+
+def _plain(doc, v, depth=4):
+    """JSON-friendly copy of a PDF value (refs shown as 'n g R', not followed)."""
+    if depth < 0:
+        return "…"
+    if isinstance(v, Ref):
+        return repr(v)
+    if isinstance(v, Name):
+        return "/" + v
+    if isinstance(v, PStr) or isinstance(v, bytes):
+        t = text_string(bytes(v))
+        if v.startswith((b"\xfe\xff", b"\xef\xbb\xbf")) or all(32 <= c < 127 or c in b"\r\n\t" for c in v):
+            return t
+        return "<" + bytes(v[:256]).hex() + (">" if len(v) <= 256 else "…>")
+    if isinstance(v, list):
+        return [_plain(doc, x, depth - 1) for x in v[:200]] + (["…"] if len(v) > 200 else [])
+    if isinstance(v, dict):
+        return {k: _plain(doc, x, depth - 1) for k, x in list(v.items())[:200]}
+    if isinstance(v, Stream):
+        return {"stream": _plain(doc, v.dict, depth - 1)}
+    return v
+
+
+def _xmp_fields(txt: str) -> dict:
+    out = {}
+    for tag in ("dc:title", "dc:creator", "dc:description", "dc:subject", "xmp:CreatorTool", "xmp:CreateDate", "xmp:ModifyDate",
+                "pdf:Producer", "pdf:Keywords", "pdfaid:part", "pdfaid:conformance", "xmpMM:DocumentID"):
+        m = re.search(rf"<{tag}\b[^>]*>(.*?)</{tag}>", txt, re.S)
+        val = None
+        if m:
+            lis = re.findall(r"<rdf:li\b[^>]*>(.*?)</rdf:li>", m.group(1), re.S)
+            val = "; ".join(x.strip() for x in lis) if lis else m.group(1).strip()
+        else:
+            m = re.search(rf"\b{tag}=\"([^\"]*)\"", txt)
+            val = m.group(1) if m else None
+        if val:
+            out[tag.split(":")[1].lower() if tag.startswith("dc:") else tag] = _xml_unescape(val)
+    return out
+
+
+def _xml_unescape(s):
+    return s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", '"').replace("&apos;", "'").replace("&amp;", "&")
+
+
+PAPERS = {"A4": (595, 842), "Letter": (612, 792), "Legal": (612, 1008), "A3": (842, 1191), "A5": (420, 595), "Tabloid": (792, 1224)}
+
+
+def _paper(w, h):
+    for nm, (a, b) in PAPERS.items():
+        if abs(min(w, h) - a) < 3 and abs(max(w, h) - b) < 3:
+            return nm + (" landscape" if w > h else "")
+    return None
