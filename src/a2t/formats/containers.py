@@ -127,8 +127,8 @@ GZ_OS = {0: "FAT", 1: "Amiga", 2: "VMS", 3: "Unix", 4: "VM/CMS", 5: "Atari TOS",
 @register
 class CompressedConverter:
     id = "compressed"
-    name = "Compressed stream (gzip / bzip2 / xz / lzma / zstd / brotli / zlib)"
-    extensions = (".gz", ".tgz", ".bz2", ".xz", ".lzma", ".z", ".zst", ".tzst", ".zstd", ".br")
+    name = "Compressed stream (gzip / bzip2 / xz / lzma / zstd / brotli / lz4 frame / zlib)"
+    extensions = (".gz", ".tgz", ".bz2", ".xz", ".lzma", ".z", ".zst", ".tzst", ".zstd", ".br", ".tlz4")
     description = "Header fields (gzip: name, mtime, OS, comment, extra), every member, decompressed child report."
 
     def sniff(self, head, path):
@@ -136,6 +136,8 @@ class CompressedConverter:
             return 0.9
         if head[:4] == b"\x28\xb5\x2f\xfd" and not path.lower().endswith((".blend", ".blend1")):
             return 0.85
+        if head[:4] == b"\x04\x22\x4d\x18":
+            return 0.9
         if head[:1] == b"\x5d" and path.lower().endswith(".lzma"):
             return 0.7
         if path.lower().endswith(".br"):  # Brotli has no magic: try the first bytes
@@ -181,6 +183,30 @@ class CompressedConverter:
                 rep.warn(f"{len(payload.unused_data)} byte(s) after the end of the Brotli stream")
                 rep.unparsed.append(Blob(payload.unused_data, len(data) - len(payload.unused_data), "bytes after the Brotli stream"))
             payload = bytes(payload)
+        elif data[:4] == b"\x04\x22\x4d\x18":
+            from .. import lz4frame
+            if base.lower().endswith(".tlz4"):
+                inner = base[:-5] + ".tar"
+            cap = budget.inflate_cap()
+            try:
+                payload, frames, used, trunc = lz4frame.decompress(data, max_out=cap)
+            except (lz4frame.Lz4FrameError, struct.error, IndexError) as ex:
+                rep.errors.append({"error": f"lz4 frame decompression failed: {ex}"})
+                rep.data = {"container": "lz4", "raw": Blob(data, 0, "undecodable LZ4 frame")}
+                return rep
+            budget.charge(len(payload))
+            rep.data = {"container": "lz4", "frames": frames}
+            if trunc:
+                budget.note(rep, "decompressed bytes per stream / per conversion", cap, inflated=len(payload),
+                            kept="partial payload converted; whole compressed stream kept raw")
+                rep.data["truncated"] = True
+                rep.data["raw"] = Blob(data, 0, "lz4 stream (not fully decompressed: budget)")
+            elif used < len(data):
+                rep.warn(f"{len(data) - used} byte(s) after the last LZ4 frame")
+                rep.unparsed.append(Blob(data[used:], used, "bytes after the LZ4 frames"))
+            for f in frames:
+                if f.get("content_checksum_ok") is False:
+                    rep.warn(f"LZ4 frame at {f['offset']}: content checksum mismatch")
         elif data[:2] == b"\x1f\x8b":
             members, out, pos = [], bytearray(), 0
             while pos < len(data) and data[pos:pos + 2] == b"\x1f\x8b":

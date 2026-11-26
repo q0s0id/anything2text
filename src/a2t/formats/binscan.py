@@ -4,7 +4,8 @@
   validated by parsing its header and, where the format allows, its exact length is determined
   (ZIP via EOCD, PNG chunk walk, JPEG segment walk to EOI, gzip/zlib/bzip2/xz by decompressing,
   zstd frame/block walk, 7z start header, ELF/PE headers, RIFF size, Ogg page walk, ID3+MPEG frame
-  walk, SQLite page count, CSO index, ISO 9660 volume size, SWF header length, ...). Formats whose
+  walk, SQLite page count, CSO index, ISO 9660 volume size, SWF header length, SquashFS bytes_used, cpio walk to
+  TRAILER!!!, CAB cbCabinet, lzma-alone by decompressing, LZ4 frame block walk, FDT totalsize, ...). Formats whose
   end cannot be computed run to the next accepted hit / end of file (``length_source: "to-next"``).
   Budgets: candidates per signature, accepted hits, decompressed bytes per probe. Scans are
   ``bytes.find`` loops (linear, C speed).
@@ -525,6 +526,77 @@ def _v_unityfs(d, o, p):
     return {"length": size if size > pos - o else None, "info": {"format": struct.unpack(">I", m.group(1))[0]}}
 
 
+def _v_squashfs(d, o, p):
+    from .firmware import squashfs_super, FwError
+    try:
+        sb = squashfs_super(d, o)
+    except FwError:
+        return None
+    return {"length": sb["bytes_used"], "info": {"version": sb["version"], "compression": sb["compression"],
+                                                 "inodes": sb["inodes"], "block_size": sb["block_size"]}}
+
+
+def _v_cpio(d, o, p):
+    from .firmware import cpio_walk, FwError
+    try:
+        members, end, variant, trailer = cpio_walk(d, o)
+    except FwError:
+        return None
+    if len(members) < 2:
+        return None
+    return {"length": end - o, "info": {"variant": variant, "members": len(members) - trailer, "trailer": trailer}}
+
+
+def _v_cab(d, o, p):
+    from .firmware import cab_header, cab_parse, FwError
+    try:
+        h = cab_header(d, o)
+        if o + h["cbCabinet"] > len(d):
+            return {"length": None, "info": {"folders": h["folders"], "files": h["files"], "truncated": True}}
+        h, folders, files, _ = cab_parse(d[o:o + h["cbCabinet"]])
+    except (FwError, ValueError, struct.error):
+        return None
+    if not files or any(not h["coffFiles"] < f["data_offset"] < h["cbCabinet"] for f in folders):
+        return None
+    return {"length": h["cbCabinet"], "info": {"folders": h["folders"], "files": h["files"], "version": h["version"],
+                                               "first_file": files[0]["name"]}}
+
+
+def _v_lzma(d, o, p):
+    if len(d) < o + 14 or d[o + 13] != 0:
+        return None
+    props, dic, usize = struct.unpack_from("<BIQ", d, o)
+    if props >= 225 or dic & (dic - 1) or not 1 << 16 <= dic <= 1 << 26:
+        return None
+    if usize != 0xFFFFFFFFFFFFFFFF and usize > 1 << 40:
+        return None
+    r = _decomp_len(lzma.LZMADecompressor(lzma.FORMAT_ALONE), d, o, p)
+    if not r or not r[2] or (r[1] < MIN_ZLIB_OUT and r[1] != usize):
+        return None
+    return {"length": r[0], "info": {"decompressed_size": r[1], "dictionary_size": dic,
+                                     "size_in_header": None if usize == 0xFFFFFFFFFFFFFFFF else usize}}
+
+
+def _v_lz4(d, o, p):
+    from .. import lz4frame
+    try:
+        ln, info = lz4frame.walk(d, o)
+    except (lz4frame.Lz4FrameError, struct.error):
+        return None
+    return {"length": ln, "info": {k: info[k] for k in ("blocks", "block_max_size", "content_size") if k in info}}
+
+
+def _v_dtb(d, o, p):
+    from .firmware import dtb_header, FwError
+    try:
+        h = dtb_header(d, o)
+    except FwError:
+        return None
+    if d[o + h["off_dt_struct"]:o + h["off_dt_struct"] + 4] != b"\0\0\0\x01":
+        return None
+    return {"length": h["totalsize"], "info": {"version": h["version"]}}
+
+
 # (magic, extension, description, validator, magic offset inside the payload [only for documentation])
 SIGNATURES = [
     (b"PK\x03\x04", "zip", "ZIP archive", _v_zip),
@@ -558,6 +630,14 @@ SIGNATURES = [
     (b"QVM\0", "qvm", "q0vm bytecode", _v_q0),
     (b"regf", "hive", "Windows registry hive", _v_regf),
     (b"UnityFS\0", "unity3d", "Unity asset bundle", _v_unityfs),
+    (b"hsqs", "squashfs", "SquashFS image", _v_squashfs), (b"sqsh", "squashfs", "SquashFS image (big-endian)", _v_squashfs),
+    (b"070701", "cpio", "cpio archive (newc)", _v_cpio), (b"070702", "cpio", "cpio archive (newc crc)", _v_cpio),
+    (b"070707", "cpio", "cpio archive (odc)", _v_cpio),
+    (b"MSCF\0\0\0\0", "cab", "Microsoft Cabinet", _v_cab),
+    # lzma-alone: default properties (lc=3 lp=0 pb=2) + power-of-two dictionary 64 KB..64 MB (all xz/lzma presets)
+    *[(b"\x5d" + struct.pack("<I", 1 << k), "lzma", "LZMA (lzma-alone) stream", _v_lzma) for k in range(16, 27)],
+    (b"\x04\x22\x4d\x18", "lz4", "LZ4 frame", _v_lz4),
+    (b"\xd0\x0d\xfe\xed", "dtb", "Flattened device tree", _v_dtb),
 ]
 
 
