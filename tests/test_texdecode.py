@@ -139,3 +139,57 @@ print(w, h, U.TEXTURE_FORMATS[int(tex.m_TextureFormat)], sum(a != b for a, b in 
     p = subprocess.run([DEVPY, "-c", code, os.path.join(ROOT, "src"), REAL], capture_output=True, text=True, timeout=600)
     assert p.returncode == 0, p.stderr[-3000:]
     assert p.stdout.split() == ["2048", "976", "ETC2_RGBA8", "0"]
+
+
+# ---------------------------------------------------------------- ASTC
+ASTC_SHA = {   # sha256 prefixes of the RGBA decode; equal to ARM astcenc's decoder output (tools/crosscheck_astc.py)
+    "astc_4x4": "93ad7b124a09a9f98753d280", "astc_5x5": "ac2d7f344c27238134ec32c4", "astc_6x6": "41eb9730aaca39321d11b035",
+    "astc_8x8": "4bfacde5c20108fcef57db38", "astc_10x10": "231f71470cf7580e63c10cbd", "astc_12x12": "c94bde2b2488e5fa9f3efc8e",
+    "astc_features_6x6": "7cfef19406969fb56ab02eff",
+}
+
+
+def test_astc_all_block_sizes_match_reference_hashes():
+    import hashlib
+    from a2t.formats.unity import TEXTURE_FORMATS
+    for name, sha in ASTC_SHA.items():
+        w, h, fid, d = SAMPLES[name]
+        fmt = TEXTURE_FORMATS[fid]
+        n = X.block_dims(fmt)[0]
+        assert fmt == f"ASTC_RGBA_{n}x{n}" and X.data_size(fmt, w, h) == len(d)
+        img = X.decode(fmt, w, h, d)
+        assert len(img) == w * h * 4 and hashlib.sha256(img).hexdigest()[:24] == sha, name
+
+
+def test_astc_void_extent_error_and_block_modes():
+    w, h, fid, d = SAMPLES["astc_void_4x4"]
+    img = X.decode("ASTC_RGB_4x4", w, h, d)
+    assert px(img, 8, 0, 0) == (255, 0, 128, 128) and px(img, 8, 3, 3) == (255, 0, 128, 128)   # UNORM16 >> 8
+    assert px(img, 8, 4, 0) == (255, 0, 255, 255)                                             # reserved mode: magenta
+    hdr = bytearray(d[:16])
+    hdr[1] |= 2                                                                                # HDR void extent
+    assert X.decode("ASTC_RGBA_4x4", 4, 4, bytes(hdr))[:4] == bytes((255, 0, 255, 255))
+    assert X._astc_mode(0b00000000000) is None                                                 # reserved
+    assert X._astc_mode(0b00001000010) == (4, 4, 0, 2)                                         # 4x4 grid, 4 levels
+    assert X._astc_mode(0b10000010001) == (4, 2, 1, 1)                                         # dual plane 4x2, 3 lv
+    assert X.data_size("ASTC_RGBA_12x12", 13, 25) == 2 * 3 * 16 and X.block_dims("DXT1") == (4, 4)
+    assert "ASTC_HDR_4x4" not in X.FORMATS        # HDR textures stay raw (float output not supported)
+
+
+def test_astc_ise_tables():
+    # trit/quint packing round trip via spec examples: all-zero block and the 'all twos' pattern
+    assert X._TRITS[0] == (0, 0, 0, 0, 0) and X._QUINTS[0] == (0, 0, 0)
+    assert sorted(set(X._TRITS)) == sorted({(a, b, c, d, e) for a in range(3) for b in range(3) for c in range(3)
+                                            for d in range(3) for e in range(3)})
+    assert len(set(X._QUINTS)) == 125
+    assert X._UNQ_W[1] == [0, 32, 64] and X._UNQ_W[3] == [0, 16, 32, 48, 64] and X._UNQ_W[11][-1] == 64
+    assert X._UNQ_C[20] == list(range(256)) and X._UNQ_C[4][0] == 0 and max(X._UNQ_C[4]) == 255
+
+
+def test_astc_crosscheck_astcenc_and_texture2ddecoder():
+    if not os.path.exists(DEVPY) or subprocess.run([DEVPY, "-c", "import texture2ddecoder, astc_encoder"], capture_output=True).returncode:
+        pytest.skip("dev venv with texture2ddecoder + astc_encoder not available")
+    p = subprocess.run([DEVPY, os.path.join(ROOT, "tools", "crosscheck_astc.py"), "4", "600"], capture_output=True, text=True, timeout=600)
+    assert p.returncode == 0, p.stdout[-3000:] + p.stderr[-3000:]
+    assert p.stdout.strip().endswith("OK 0") and p.stdout.count("identical to astcenc;") == 6
+    assert "by more than 1" in p.stdout and all("(0 by more than 1)" in ln for ln in p.stdout.splitlines() if "ASTC_" in ln)

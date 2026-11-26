@@ -9,6 +9,7 @@
   object bytes stay raw.  Every object's bytes are kept raw when not fully consumed.
 * extraction: TextAsset -> child (text/bytes), Texture2D -> header fields + first mip as PNG child for
   Alpha8/R8/RGB24/RGBA32/ARGB32/BGRA32/RGB565/ARGB4444/RGBA4444/R16 + block-compressed DXT1/DXT3/DXT5/BC4/BC5/BC7/ETC/ETC2/EAC
+  and ASTC LDR (4x4..12x12)
   via ``a2t.texdecode`` (else raw data child), resolving ``m_StreamData``
   against .resS siblings (bundle nodes or files next to the .assets); AudioClip -> resource (FSB5 etc.) child from
   ``m_Resource`` (.resource) or inline ``m_AudioData``.

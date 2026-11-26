@@ -349,6 +349,44 @@ def compressed_tex_blocks():
     for name, fid, bs in (("DXT1", 10, 8), ("DXT5", 12, 16), ("BC4", 26, 8), ("BC5", 27, 16), ("ETC_RGB4", 34, 8),
                           ("ETC2_RGB", 45, 8), ("ETC2_RGBA1", 46, 8), ("ETC2_RGBA8", 47, 16), ("EAC_R", 41, 8), ("EAC_RG", 43, 16), ("BC7", 25, 16)):
         out.append((f"random_{name}", 8, 8, fid, bytes(rnd.getrandbits(8) for _ in range(4 * bs))))
+    out += astc_tex_blocks()
+    return out
+
+
+# ASTC blocks made with ARM astcenc (astc_encoder package, quality 60) from a small test pattern, one 2-block texture
+# per Unity block size; decoded pixels re-checked against astcenc's own decoder (tools/crosscheck_astc.py).
+ASTC_ENCODED = {
+    4: (7, 4, "3384b1d80918c8df50187d60089e4000528803b460f0495218fca3c45f4e2610"),
+    5: (8, 5, "92e8831188811f709418f80f89f92e143384159f0940d9dfbb175d9b0b9aab03"),
+    6: (9, 6, "028907188b9d0020019d5ba432bf5201028987918a81dfe1a8f8f9a18effa70a"),
+    8: (11, 8, "158887075b470064e0ab3088432fb005158887c75f45006be63b38cb437fae2d"),
+    10: (13, 10, "df85b1d9094c3cbf877c0e7c9bc065002e846d9f09c436fddc4f7f1c03331003"),
+    12: (15, 12, "0d86e193509a24866dad5da9000ec0019b819be65ec07bcaffc7899d90000000"),
+}
+# 6x6 blocks covering 1-4 partitions x single/dual plane x bits/trits/quints weight ranges (random blocks that astcenc
+# decodes without error), laid out 7 x 3 blocks
+ASTC_FEATURES = (
+    "7f01a91575a74768ff8dfeeed715b541", "1e223fb419020f77cc7c2dae8f307282", "4fa08cf1d18c7ada427ce367eaf457a9",
+    "33842bc0e757a8ee717fe43d5367aa40", "0d261001e4c24fab14012e567b23ffc9", "4fc568332512a1446c5fd19c68477422",
+    "4ea865f03ce111ffe9bbf7dfaa5edd8b", "01ca7b4c83d42575bb9540e167043f51", "bdcb15002af5a6b29fc9bde740a9cff8",
+    "028d53ea590ffe9165504610b0e01893", "9e0dd2f6323d305037518845e4e7594e", "2f4f3b104d8254bdb934ac08ca3f8a17",
+    "dff12e854abf8d1099def45ead7e0bfe", "3eb3000c1eda152b814413e8796cc13c", "0f5069775db237b4f8f50a207dc1c299",
+    "61f4106cea2824113428e07ef539ee51", "5e156dca7a625ba66e55731d0c4fd587", "fdd59caab4a873aa3b5edee667d56588",
+    "3f5b052c89e340aa4b49408f21437c13", "6d3b86d60eb43ebdb79f2af979f8fec4", "f198a458a1db57e317f554103b99a1f0",
+)
+
+
+def astc_void_extent(r, g, b, a):
+    """LDR void-extent block (constant colour, UNORM16 channels, coordinates all ones)."""
+    return (0x1FC | (3 << 10) | (((1 << 52) - 1) << 12) | (r << 64) | (g << 80) | (b << 96) | (a << 112)).to_bytes(16, "little")
+
+
+def astc_tex_blocks():
+    ids = {4: 54, 5: 55, 6: 56, 8: 57, 10: 58, 12: 59}
+    out = [(f"astc_{n}x{n}", w, h, ids[n], bytes.fromhex(d)) for n, (w, h, d) in ASTC_ENCODED.items()]
+    out.append(("astc_features_6x6", 42, 18, 56, b"".join(bytes.fromhex(x) for x in ASTC_FEATURES)))
+    # void extent (red, half-transparent) + reserved block mode (error colour) as ASTC_RGB_4x4
+    out.append(("astc_void_4x4", 8, 4, 48, astc_void_extent(0xFFFF, 0x0000, 0x8000, 0x8080) + bytes(16)))
     return out
 
 

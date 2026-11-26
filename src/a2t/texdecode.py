@@ -2,7 +2,9 @@
 
 Formats: BC1/DXT1, BC2/DXT3, BC3/DXT5, BC4, BC5 (S3TC / RGTC), BC7 (BPTC, all 8 modes, partitions, rotation,
 index selection), ETC1, ETC2 RGB (individual / differential / T / H /
-planar modes), ETC2 RGBA1 (punch-through alpha), ETC2 RGBA8 (EAC alpha), EAC R11 / RG11 (unsigned + signed).
+planar modes), ETC2 RGBA1 (punch-through alpha), ETC2 RGBA8 (EAC alpha), EAC R11 / RG11 (unsigned + signed),
+ASTC 2D LDR (any square block size Unity uses: 4x4 .. 12x12; all block modes, 1-4 partitions, dual plane,
+trit/quint integer sequences, all LDR endpoint modes, void-extent blocks; HDR content -> magenta error colour).
 Checked block-for-block against the ``texture2ddecoder`` package (Perfare's Texture2DDecoder, what UnityPy /
 AssetStudio export) on random blocks; identical except where the specs are followed on purpose:
 * DXT3/DXT5 colour blocks always use 4-colour interpolation (D3D/Khronos spec; Texture2DDecoder switches to the
@@ -22,14 +24,24 @@ FORMATS = {   # name -> (bytes per 4x4 block, decoder name)
     "ETC2_RGBA1": (8, "etc2a1"), "ETC2_RGBA8": (16, "etc2a8"), "EAC_R": (8, "eacr"), "EAC_R_SIGNED": (8, "eacrs"),
     "EAC_RG": (16, "eacrg"), "EAC_RG_SIGNED": (16, "eacrgs"),
 }
+BLOCK_DIMS = {}  # name -> (block width, block height) when not 4x4 (ASTC)
+for _n in (4, 5, 6, 8, 10, 12):
+    for _k in ("ASTC_RGB_", "ASTC_RGBA_", "ASTC_"):
+        FORMATS[f"{_k}{_n}x{_n}"] = (16, f"astc{_n}")
+        BLOCK_DIMS[f"{_k}{_n}x{_n}"] = (_n, _n)
 
 
 def block_bytes(fmt):
     return FORMATS[fmt][0] if fmt in FORMATS else None
 
 
+def block_dims(fmt):
+    return BLOCK_DIMS.get(fmt, (4, 4))
+
+
 def data_size(fmt, w, h):
-    return ((w + 3) // 4) * ((h + 3) // 4) * FORMATS[fmt][0]
+    bw, bh = block_dims(fmt)
+    return ((w + bw - 1) // bw) * ((h + bh - 1) // bh) * FORMATS[fmt][0]
 
 
 # ---------------------------------------------------------------- BCn
@@ -386,12 +398,417 @@ def _bc7(blk):
     return out
 
 
+# ---------------------------------------------------------------- ASTC (LDR profile, 2D)
+# Khronos Data Format spec ch. 23 / ARM astcenc: block modes, integer sequence encoding (trits/quints), colour endpoint
+# modes, weight infill, partition hash, void-extent blocks. HDR endpoint modes (per partition) / HDR void extents and
+# illegal encodings decode to the LDR error colour (opaque magenta, spec; astcenc 4+ returns NaN -> white for whole-block
+# errors). Output = top 8 bits of the UNORM16 interpolation (identical to astcenc's U8 decode).
+_ASTC_ERR = (255, 0, 255, 255)
+# range index -> (trits, quints, bits); levels 2,3,4,5,6,8,10,12,16,20,24,32,40,48,64,80,96,128,160,192,256
+_ISE = ((0, 0, 1), (1, 0, 0), (0, 0, 2), (0, 1, 0), (1, 0, 1), (0, 0, 3), (0, 1, 1), (1, 0, 2), (0, 0, 4), (0, 1, 2),
+        (1, 0, 3), (0, 0, 5), (0, 1, 3), (1, 0, 4), (0, 0, 6), (0, 1, 4), (1, 0, 5), (0, 0, 7), (0, 1, 5), (1, 0, 6), (0, 0, 8))
+
+
+def _ise_bits(n, q):
+    t, qu, b = _ISE[q]
+    return n * b + ((n * 8 + 4) // 5 if t else (n * 7 + 2) // 3 if qu else 0)
+
+
+def _trit_table():
+    out = []
+    for T in range(256):
+        bit = lambda i: (T >> i) & 1  # noqa: E731
+        if (T >> 2) & 7 == 7:
+            C = ((T >> 5) & 7) << 2 | (T & 3)
+            t4 = t3 = 2
+        else:
+            C = T & 31
+            if (T >> 5) & 3 == 3:
+                t4, t3 = 2, bit(7)
+            else:
+                t4, t3 = bit(7), (T >> 5) & 3
+        if C & 3 == 3:
+            t2, t1, t0 = 2, (C >> 4) & 1, ((C >> 3) & 1) << 1 | ((C >> 2) & 1 & ~(C >> 3) & 1)
+        elif (C >> 2) & 3 == 3:
+            t2, t1, t0 = 2, 2, C & 3
+        else:
+            t2, t1, t0 = (C >> 4) & 1, (C >> 2) & 3, ((C >> 1) & 1) << 1 | (C & 1 & ~(C >> 1) & 1)
+        out.append((t0, t1, t2, t3, t4))
+    return out
+
+
+def _quint_table():
+    out = []
+    for Q in range(128):
+        if (Q >> 1) & 3 == 3 and (Q >> 5) & 3 == 0:
+            q0 = q1 = 4
+            q2 = (Q & 1) << 2 | (((Q >> 4) & 1) & ~Q & 1) << 1 | (((Q >> 3) & 1) & ~Q & 1)
+        else:
+            if (Q >> 1) & 3 == 3:
+                q2 = 4
+                C = ((Q >> 3) & 3) << 3 | ((~Q >> 5) & 3) << 1 | (Q & 1)
+            else:
+                q2 = (Q >> 5) & 3
+                C = Q & 31
+            if C & 7 == 5:
+                q1, q0 = 4, (C >> 3) & 3
+            else:
+                q1, q0 = (C >> 3) & 3, C & 7
+        out.append((q0, q1, q2))
+    return out
+
+
+_TRITS, _QUINTS = _trit_table(), _quint_table()
+
+
+def _ise_decode(v, n, q):
+    """n values of range q from the low bits of int v -> list of (packed = tq << bits | bits) values."""
+    t, qu, b = _ISE[q]
+    mask = (1 << b) - 1
+    out = []
+    if t:
+        for _ in range(0, n, 5):
+            m0 = v & mask; v >>= b; T = v & 3; v >>= 2
+            m1 = v & mask; v >>= b; T |= (v & 3) << 2; v >>= 2
+            m2 = v & mask; v >>= b; T |= (v & 1) << 4; v >>= 1
+            m3 = v & mask; v >>= b; T |= (v & 3) << 5; v >>= 2
+            m4 = v & mask; v >>= b; T |= (v & 1) << 7; v >>= 1
+            tr = _TRITS[T]
+            out += [tr[0] << b | m0, tr[1] << b | m1, tr[2] << b | m2, tr[3] << b | m3, tr[4] << b | m4]
+    elif qu:
+        for _ in range(0, n, 3):
+            m0 = v & mask; v >>= b; Q = v & 7; v >>= 3
+            m1 = v & mask; v >>= b; Q |= (v & 3) << 3; v >>= 2
+            m2 = v & mask; v >>= b; Q |= (v & 3) << 5; v >>= 2
+            qq = _QUINTS[Q]
+            out += [qq[0] << b | m0, qq[1] << b | m1, qq[2] << b | m2]
+    else:
+        for _ in range(n):
+            out.append(v & mask)
+            v >>= b
+    return out[:n]
+
+
+def _rep(m, b, to):
+    r, s = 0, to
+    while s > 0:
+        s -= b
+        r |= (m << s) if s >= 0 else (m >> -s)
+    return r & ((1 << to) - 1)
+
+
+def _unq_tables():
+    """range index -> list (packed ISE value -> unquantized) for colour endpoints (0..255) and weights (0..64)."""
+    cbc = {(1, 1): lambda m: 0, (1, 2): lambda m: ((m >> 1) & 1) * 0x116, (1, 3): lambda m: ((m >> 1) & 3) * 0x84 | ((m >> 1) & 3),
+           (1, 4): lambda m: ((m >> 1) & 7) << 6 | ((m >> 1) & 7), (1, 5): lambda m: ((m >> 1) & 15) << 5 | ((m >> 1) & 15) >> 2,
+           (1, 6): lambda m: ((m >> 1) & 31) << 4 | ((m >> 1) & 31) >> 4,
+           (2, 1): lambda m: 0, (2, 2): lambda m: ((m >> 1) & 1) * 0x10C,
+           (2, 3): lambda m: ((m >> 1) & 3) << 7 | ((m >> 1) & 3) << 1 | ((m >> 1) & 3) >> 1,
+           (2, 4): lambda m: ((m >> 1) & 7) << 6 | ((m >> 1) & 7) >> 1, (2, 5): lambda m: ((m >> 1) & 15) << 5 | ((m >> 1) & 15) >> 3}
+    cC = {(1, 1): 204, (1, 2): 93, (1, 3): 44, (1, 4): 22, (1, 5): 11, (1, 6): 5, (2, 1): 113, (2, 2): 54, (2, 3): 26, (2, 4): 13, (2, 5): 6}
+    wb = {(1, 1): lambda m: 0, (1, 2): lambda m: ((m >> 1) & 1) * 0x45, (1, 3): lambda m: ((m >> 1) & 3) << 5 | ((m >> 1) & 3),
+          (2, 1): lambda m: 0, (2, 2): lambda m: ((m >> 1) & 1) * 0x42}
+    wC = {(1, 1): 50, (1, 2): 23, (1, 3): 11, (2, 1): 28, (2, 2): 13}
+    col, wt = [], []
+    for q, (t, qu, b) in enumerate(_ISE):
+        kind = 1 if t else 2 if qu else 0
+        levels = (3 if t else 5 if qu else 1) << b
+        cl, wl = [], []
+        for p in range(levels):
+            D, m = p >> b, p & ((1 << b) - 1)
+            if kind == 0:
+                cl.append(_rep(m, b, 8))
+                w = _rep(m, b, 6)
+            elif b == 0:
+                cl.append(0)
+                w = (0, 32, 63)[D] if t else (0, 16, 32, 47, 63)[D]
+            else:
+                if (kind, b) in cC:
+                    A = 0x1FF if m & 1 else 0
+                    T = (D * cC[kind, b] + cbc[kind, b](m)) ^ A
+                    cl.append((A & 0x80) | (T >> 2))
+                else:
+                    cl.append(0)
+                if (kind, b) in wC:
+                    A = 0x7F if m & 1 else 0
+                    T = (D * wC[kind, b] + wb[kind, b](m)) ^ A
+                    w = (A & 0x20) | (T >> 2)
+                else:
+                    w = 0
+            wl.append(w + 1 if w > 32 else w)
+        col.append(cl)
+        wt.append(wl)
+    return col, wt
+
+
+_UNQ_C, _UNQ_W = _unq_tables()
+
+
+def _astc_mode(bits):
+    """block mode (11 bits) -> (grid w, grid h, dual plane, weight range index) | None (reserved)."""
+    R = (bits >> 4) & 1
+    H, D = (bits >> 9) & 1, (bits >> 10) & 1
+    A = (bits >> 5) & 3
+    if bits & 3:
+        R |= (bits & 3) << 1
+        B = (bits >> 7) & 3
+        k = (bits >> 2) & 3
+        if k == 0:
+            x, y = B + 4, A + 2
+        elif k == 1:
+            x, y = B + 8, A + 2
+        elif k == 2:
+            x, y = A + 2, B + 8
+        else:
+            B &= 1
+            x, y = (B + 2, A + 2) if bits & 0x100 else (A + 2, B + 6)
+    else:
+        R |= ((bits >> 2) & 3) << 1
+        if (bits >> 2) & 3 == 0:
+            return None
+        B = (bits >> 9) & 3
+        k = (bits >> 7) & 3
+        if k == 0:
+            x, y = 12, A + 2
+        elif k == 1:
+            x, y = A + 2, 12
+        elif k == 2:
+            x, y, D, H = A + 6, B + 6, 0, 0
+        else:
+            k2 = (bits >> 5) & 3
+            if k2 == 0:
+                x, y = 6, 10
+            elif k2 == 1:
+                x, y = 10, 6
+            else:
+                return None
+    return x, y, D, R - 2 + 6 * H
+
+
+def _hash52(p):
+    M = 0xFFFFFFFF
+    p ^= p >> 15
+    p = (p - (p << 17)) & M
+    p = (p + (p << 7)) & M
+    p = (p + (p << 4)) & M
+    p ^= p >> 5
+    p = (p + (p << 16)) & M
+    p ^= p >> 7
+    p ^= p >> 3
+    p = (p ^ (p << 6)) & M
+    p ^= p >> 17
+    return p
+
+
+def _astc_partition(seed, x, y, count, small):
+    if small:
+        x, y = x << 1, y << 1
+    seed += (count - 1) * 1024
+    r = _hash52(seed)
+    s = [(r >> k) & 15 for k in (0, 4, 8, 12, 16, 20, 24, 28, 18, 22, 26)] + [((r >> 30) | (r << 2)) & 15]
+    s = [v * v for v in s]
+    if seed & 1:
+        sh1, sh2 = (4 if seed & 2 else 5), (6 if count == 3 else 5)
+    else:
+        sh1, sh2 = (6 if count == 3 else 5), (4 if seed & 2 else 5)
+    sh3 = sh1 if seed & 0x10 else sh2
+    s = [v >> sh for v, sh in zip(s, (sh1, sh2, sh1, sh2, sh1, sh2, sh1, sh2, sh3, sh3, sh3, sh3))]
+    a = (s[0] * x + s[1] * y + (r >> 14)) & 0x3F
+    b = (s[2] * x + s[3] * y + (r >> 10)) & 0x3F
+    c = (s[4] * x + s[5] * y + (r >> 6)) & 0x3F if count >= 3 else 0
+    d = (s[6] * x + s[7] * y + (r >> 2)) & 0x3F if count >= 4 else 0
+    if a >= b and a >= c and a >= d:
+        return 0
+    if b >= c and b >= d:
+        return 1
+    return 2 if c >= d else 3
+
+
+_ASTC_PCACHE = {}
+_ASTC_ICACHE = {}
+
+
+def _astc_ptable(seed, count, bw, bh):
+    k = (seed, count, bw, bh)
+    t = _ASTC_PCACHE.get(k)
+    if t is None:
+        small = bw * bh < 31
+        t = [_astc_partition(seed, x, y, count, small) for y in range(bh) for x in range(bw)]
+        if len(_ASTC_PCACHE) < 8192:
+            _ASTC_PCACHE[k] = t
+    return t
+
+
+def _astc_infill(bw, bh, gw, gh):
+    """per texel: ((index, factor) x up to 4) for the bilinear weight-grid infill (spec 'Weight Infill')."""
+    k = (bw, bh, gw, gh)
+    t = _ASTC_ICACHE.get(k)
+    if t is None:
+        ds, dt = (1024 + bw // 2) // (bw - 1), (1024 + bh // 2) // (bh - 1)
+        t = []
+        for y in range(bh):
+            for x in range(bw):
+                gs, gt = (ds * x * (gw - 1) + 32) >> 6, (dt * y * (gh - 1) + 32) >> 6
+                js, fs, jt, ft = gs >> 4, gs & 15, gt >> 4, gt & 15
+                v0 = js + jt * gw
+                w11 = (fs * ft + 8) >> 4
+                w10, w01 = ft - w11, fs - w11
+                w00 = 16 - fs - ft + w11
+                t.append(tuple((i, f) for i, f in ((v0, w00), (v0 + 1, w01), (v0 + gw, w10), (v0 + gw + 1, w11)) if f))
+        _ASTC_ICACHE[k] = t
+    return t
+
+
+def _bts(a, b):
+    """bit_transfer_signed: returns (a signed offset, b base)."""
+    b = (b >> 1) | (a & 0x80)
+    a = (a >> 1) & 0x3F
+    return (a - 0x40 if a & 0x20 else a), b
+
+
+def _bc(r, g, b, a):
+    return (r + b) >> 1, (g + b) >> 1, b, a
+
+
+def _c8(v):
+    return 0 if v < 0 else 255 if v > 255 else v
+
+
+def _astc_endpoints(mode, v):
+    """LDR colour endpoint mode -> (e0, e1) RGBA 0..255 or None (HDR mode)."""
+    if mode == 0:
+        return (v[0], v[0], v[0], 255), (v[1], v[1], v[1], 255)
+    if mode == 1:
+        l0 = (v[0] >> 2) | (v[1] & 0xC0)
+        l1 = min(l0 + (v[1] & 0x3F), 255)
+        return (l0, l0, l0, 255), (l1, l1, l1, 255)
+    if mode == 4:
+        return (v[0], v[0], v[0], v[2]), (v[1], v[1], v[1], v[3])
+    if mode == 5:
+        o, l = _bts(v[1], v[0])
+        oa, a = _bts(v[3], v[2])
+        l1 = _c8(l + o)
+        return (l, l, l, a), (l1, l1, l1, _c8(a + oa))
+    if mode == 6:
+        s = v[3]
+        return ((v[0] * s) >> 8, (v[1] * s) >> 8, (v[2] * s) >> 8, 255), (v[0], v[1], v[2], 255)
+    if mode in (8, 12):
+        a0, a1 = (v[6], v[7]) if mode == 12 else (255, 255)
+        if v[1] + v[3] + v[5] >= v[0] + v[2] + v[4]:
+            return (v[0], v[2], v[4], a0), (v[1], v[3], v[5], a1)
+        return _bc(v[1], v[3], v[5], a1), _bc(v[0], v[2], v[4], a0)
+    if mode in (9, 13):
+        r1, r0 = _bts(v[1], v[0])
+        g1, g0 = _bts(v[3], v[2])
+        b1, b0 = _bts(v[5], v[4])
+        a1, a0 = _bts(v[7], v[6]) if mode == 13 else (0, 255)
+        if r1 + g1 + b1 >= 0:
+            return (r0, g0, b0, a0), (_c8(r0 + r1), _c8(g0 + g1), _c8(b0 + b1), _c8(a0 + a1))
+        return (tuple(_c8(c) for c in _bc(r0 + r1, g0 + g1, b0 + b1, a0 + a1)), tuple(_c8(c) for c in _bc(r0, g0, b0, a0)))
+    if mode == 10:
+        s = v[3]
+        return ((v[0] * s) >> 8, (v[1] * s) >> 8, (v[2] * s) >> 8, v[4]), (v[0], v[1], v[2], v[5])
+    return None
+
+
+def _astc_void(v, n):
+    if v & 0x200 or (v >> 10) & 3 != 3:   # HDR void extent (not representable in LDR) / reserved bits not 11
+        return [_ASTC_ERR] * n
+    s0, s1, t0, t1 = (v >> 12) & 0x1FFF, (v >> 25) & 0x1FFF, (v >> 38) & 0x1FFF, (v >> 51) & 0x1FFF
+    if not (s0 == s1 == t0 == t1 == 0x1FFF) and (s0 >= s1 or t0 >= t1):
+        return [_ASTC_ERR] * n
+    return [tuple((v >> (64 + 16 * i)) >> 8 & 0xFF for i in range(4))] * n
+
+
+def _astc(blk, bw, bh):
+    """One ASTC block -> bw*bh (r, g, b, a) tuples, row-major (LDR, decode to UNORM8 = top 8 bits of UNORM16)."""
+    v = int.from_bytes(blk, "little")
+    n = bw * bh
+    if v & 0x1FF == 0x1FC:
+        return _astc_void(v, n)
+    md = _astc_mode(v & 0x7FF)
+    if md is None:
+        return [_ASTC_ERR] * n
+    gw, gh, dual, wq = md
+    parts = ((v >> 11) & 3) + 1
+    nw = gw * gh * (dual + 1)
+    wbits = _ise_bits(nw, wq)
+    if gw > bw or gh > bh or nw > 64 or not 24 <= wbits <= 96 or (dual and parts == 4):
+        return [_ASTC_ERR] * n
+    below = 128 - wbits
+    if parts == 1:
+        cems = [(v >> 13) & 15]
+        cbits_start = 17
+    else:
+        seed = (v >> 13) & 0x3FF
+        lo = (v >> 23) & 0x3F
+        cbits_start = 29
+        if lo & 3 == 0:
+            cems = [lo >> 2] * parts
+        else:
+            hs = 3 * parts - 4
+            below -= hs
+            et = (lo | (((v >> below) & ((1 << hs) - 1)) << 6)) >> 2
+            base = (lo & 3) - 1
+            cems = [((base + ((et >> i) & 1)) << 2) | ((et >> (parts + 2 * i)) & 3) for i in range(parts)]
+    if dual:
+        below -= 2
+        ccs = (v >> below) & 3
+    nvals = sum(((c >> 2) + 1) * 2 for c in cems)
+    cbits = below - cbits_start
+    if nvals > 18 or cbits < (13 * nvals + 4) // 5:
+        return [_ASTC_ERR] * n
+    cq = 20
+    while cq > 4 and _ise_bits(nvals, cq) > cbits:
+        cq -= 1
+    # the sequence is read with exactly its own length: unstored trailing trit/quint bits are zero
+    cvals = [_UNQ_C[cq][p] for p in _ise_decode((v >> cbits_start) & ((1 << _ise_bits(nvals, cq)) - 1), nvals, cq)]
+    eps = []
+    k = 0
+    for c in cems:
+        cnt = ((c >> 2) + 1) * 2
+        e = _astc_endpoints(c, cvals[k:k + cnt])
+        k += cnt
+        eps.append(e)          # None: HDR mode -> its texels get the error colour (as astcenc in the LDR profile)
+    rv = int(bin(v | (1 << 128))[:2:-1], 2) & ((1 << wbits) - 1)    # weights are stored bit-reversed from the top
+    w = [_UNQ_W[wq][p] for p in _ise_decode(rv, nw, wq)]
+    if dual:
+        planes = (w[0::2], w[1::2])
+    else:
+        planes = (w,)
+    if gw == bw and gh == bh:
+        tw = planes
+    else:
+        inf = _astc_infill(bw, bh, gw, gh)
+        tw = [[(sum(pl[i] * f for i, f in t) + 8) >> 4 for t in inf] for pl in planes]
+    pt = _astc_ptable(seed, parts, bw, bh) if parts > 1 else None
+    w1 = tw[0]
+    w2 = tw[1] if dual else None
+    out = []
+    for i in range(n):
+        e = eps[pt[i]] if pt else eps[0]
+        if e is None:
+            out.append(_ASTC_ERR)
+            continue
+        e0, e1 = e
+        a = w1[i]
+        px = []
+        for c in range(4):
+            ww = w2[i] if dual and c == ccs else a
+            c0, c1 = e0[c] * 257, e1[c] * 257
+            px.append(((c0 * (64 - ww) + c1 * ww + 32) >> 6) >> 8)
+        out.append(tuple(px))
+    return out
+
+
 _DEC = {"bc7": _bc7, "bc1": _bc1, "bc2": _bc2, "bc3": _bc3, "bc4": _bc4, "bc5": _bc5, "etc1": _etc1, "etc2": _etc2, "etc2a1": _etc2a1,
         "etc2a8": _etc2a8, "eacr": _eacr, "eacrs": _eacrs, "eacrg": _eacrg, "eacrgs": _eacrgs}
+for _n in (4, 5, 6, 8, 10, 12):
+    _DEC[f"astc{_n}"] = (lambda n: lambda blk: _astc(blk, n, n))(_n)
 
 
 def decode_block(fmt, blk):
-    """16 (r, g, b, a) tuples, row-major."""
+    """16 (bw*bh for ASTC) (r, g, b, a) tuples, row-major."""
     return _DEC[FORMATS[fmt][1]](bytes(blk))
 
 
@@ -402,11 +819,13 @@ def decode(fmt, w, h, data):
         return None
     bs, name = FORMATS[fmt]
     dec = _DEC[name]
-    bw, bh = (w + 3) // 4, (h + 3) // 4
+    kw, kh = block_dims(fmt)
+    bw, bh = (w + kw - 1) // kw, (h + kh - 1) // kh
     if len(data) < bw * bh * bs:
         raise ValueError(f"{fmt}: {len(data)} bytes < {bw * bh * bs} needed for {w}x{h}")
-    W = bw * 4
-    out = bytearray(W * bh * 4 * 4)
+    W = bw * kw
+    rb = kw * 4                      # bytes per block row
+    out = bytearray(W * bh * kh * 4)
     cache = {}
     row = W * 4
     p = 0
@@ -419,10 +838,10 @@ def decode(fmt, w, h, data):
                 px = bytes(v for c in dec(blk) for v in c)
                 if len(cache) < 65536:
                     cache[blk] = px
-            base = by * 4 * row + bx * 16
-            for y in range(4):
+            base = by * kh * row + bx * rb
+            for y in range(kh):
                 o = base + y * row
-                out[o:o + 16] = px[y * 16:y * 16 + 16]
-    if W == w and bh * 4 == h:
+                out[o:o + rb] = px[y * rb:y * rb + rb]
+    if W == w and bh * kh == h:
         return bytes(out)
     return b"".join(bytes(out[y * row:y * row + w * 4]) for y in range(h))
