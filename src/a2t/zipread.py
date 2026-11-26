@@ -47,6 +47,7 @@ class ZipEntry:
     from_central: bool = True
     data_offset: int | None = None
     warnings: list = field(default_factory=list)
+    budget_hit: dict | None = None  # set by read() when the decompression budget stopped inflation
 
     @property
     def is_dir(self):
@@ -188,7 +189,9 @@ class ZipArchive:
         return d[e.data_offset:e.data_offset + e.csize]
 
     def read(self, e: ZipEntry) -> bytes | None:
-        """Decompressed bytes, or None when the method is unsupported / data is encrypted."""
+        """Decompressed bytes, or None when the method is unsupported / data is encrypted / the
+        decompression budget (a2t.budget) stopped inflation (then ``e.budget_hit`` says so)."""
+        from . import budget
         raw = self.raw(e)
         if e.encrypted:
             e.warnings.append("encrypted entry; raw bytes kept")
@@ -197,17 +200,16 @@ class ZipArchive:
             if e.method == 0:
                 out = raw
             elif e.method == 8:
-                out = zlib.decompressobj(-15).decompress(raw)
+                out = budget.inflate(raw, -15)
             elif e.method == 12:
-                import bz2
-                out = bz2.decompress(raw)
+                out = budget.decompress_bz2(raw)
             elif e.method == 14:
                 import lzma
                 # zip LZMA: u16 version, u16 props size, props, stream
                 ps = struct.unpack_from("<H", raw, 2)[0]
                 props = raw[4:4 + ps]
                 filt = lzma._decode_filter_properties(lzma.FILTER_LZMA1, props)
-                out = lzma.LZMADecompressor(lzma.FORMAT_RAW, filters=[filt]).decompress(raw[4 + ps:])
+                out = budget.decompress_lzma(raw[4 + ps:], fmt=lzma.FORMAT_RAW, filters=[filt])
             elif e.method == 93:
                 return None
             else:
@@ -216,6 +218,12 @@ class ZipArchive:
         except Exception as ex:
             e.warnings.append(f"decompression failed: {ex}")
             return None
+        if getattr(out, "budget_hit", False):
+            e.budget_hit = {"what": "decompressed bytes per stream / per conversion", "limit": out.cap,
+                            "entry": e.name, "declared_size": e.usize, "kept": "compressed bytes (raw)"}
+            e.warnings.append(f"budget exceeded: stopped inflating after {len(out)} bytes (declared {e.usize}); compressed bytes kept raw")
+            return None
+        out = bytes(out)
         if len(out) != e.usize:
             e.warnings.append(f"size mismatch: header {e.usize}, got {len(out)}")
         if (zlib.crc32(out) & 0xFFFFFFFF) != e.crc:

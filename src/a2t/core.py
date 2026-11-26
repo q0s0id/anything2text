@@ -313,26 +313,10 @@ def decode_text(data: bytes) -> tuple[str, str] | None:
 
 
 def iter_strings(data: bytes, min_len: int = 4) -> Iterable[tuple[int, str, str]]:
-    """Yield (offset, encoding, text) for ASCII and UTF-16LE runs."""
-    start = None
-    for i, b in enumerate(data):
-        if 32 <= b < 127:
-            if start is None:
-                start = i
-        else:
-            if start is not None and i - start >= min_len:
-                yield start, "ascii", data[start:i].decode("ascii")
-            start = None
-    if start is not None and len(data) - start >= min_len:
-        yield start, "ascii", data[start:].decode("ascii")
-    # UTF-16LE
-    i, n = 0, len(data) - 1
-    while i < n:
-        j = i
-        while j < n and 32 <= data[j] < 127 and data[j + 1] == 0:
-            j += 2
-        if (j - i) // 2 >= min_len:
-            yield i, "utf-16le", data[i:j].decode("utf-16-le")
-            i = j
-        else:
-            i += 1 if j == i else (j - i)
+    """Yield (offset, encoding, text) for ASCII and UTF-16LE runs (maximal runs of >= min_len
+    printable characters; all ASCII runs first, then UTF-16LE). Regex-based: linear at C speed."""
+    import re
+    for m in re.finditer(rb"[\x20-\x7e]{%d,}" % min_len, data):
+        yield m.start(), "ascii", m.group().decode("ascii")
+    for m in re.finditer(rb"(?:[\x20-\x7e]\x00){%d,}" % min_len, data):
+        yield m.start(), "utf-16le", m.group().decode("utf-16-le")

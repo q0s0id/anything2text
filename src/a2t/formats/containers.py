@@ -15,6 +15,7 @@ import os
 import struct
 import zlib
 
+from .. import budget
 from ..core import Blob, Report
 from ..imaging import stats_and_preview
 from ..markdown import esc, table
@@ -32,6 +33,12 @@ def convert_child(data: bytes, name: str, opts) -> Report:
         r.data = {"raw": Blob(data, 0, name)}
         r.source = {"path": name, "size": len(data)}
         r.warn(f"nesting depth {MAX_DEPTH} reached; member kept raw")
+        return r
+    if not budget.take_child():
+        r = Report("generic", "Generic file (child budget spent)")
+        r.data = {"raw": Blob(data, 0, name)}
+        r.source = {"path": name, "size": len(data)}
+        budget.note(r, "nested child reports per conversion", budget.MAX_CHILD_REPORTS, kept="raw bytes")
         return r
     tok = _DEPTH.set(d + 1)
     try:
@@ -59,12 +66,26 @@ class ZipConverter:
         for w in z.warnings:
             rep.warn(w)
         entries = []
+        by_local: dict = {}  # local header offset -> first entry using it (overlapping entries = zip-bomb pattern)
+        overlaps = 0
         for i, e in enumerate(z.entries[:MAX_MEMBERS]):
             info = e.info()
+            first = by_local.setdefault(e.local_offset, i) if not e.is_dir else i
+            if not e.is_dir and first != i:
+                overlaps += 1
+                info["same_data_as_entry"] = first
+                if "child" in entries[first]:
+                    info["child"] = entries[first]["child"]
+                    info["detected"] = entries[first].get("detected")
+                entries.append(info)
+                continue
             if not e.is_dir:
                 b = z.read(e)
                 if b is None:
-                    info["raw"] = Blob(z.raw(e), e.data_offset, e.name, "could not decompress")
+                    info["raw"] = Blob(z.raw(e), e.data_offset, e.name, "could not decompress" if not e.budget_hit else "decompression budget exceeded")
+                    if e.budget_hit:
+                        bh = dict(e.budget_hit)
+                        budget.note(rep, bh.pop("what"), bh.pop("limit"), **bh)
                 else:
                     child = convert_child(b, f"{path}!/{e.name}", opts)
                     info["child"] = len(rep.children)
@@ -75,6 +96,9 @@ class ZipConverter:
                 for w in e.warnings:
                     rep.warn(f"{e.name}: {w}")
             entries.append(info)
+        if overlaps:
+            rep.warn(f"{overlaps} central-directory entries point at the local data of an earlier entry (overlapping entries, "
+                     "a zip-bomb pattern); their data is shown once, at the first entry")
         if len(z.entries) > MAX_MEMBERS:
             rep.warn(f"only the first {MAX_MEMBERS} of {len(z.entries)} entries were expanded")
         kind = "ZIP"
@@ -149,46 +173,58 @@ class CompressedConverter:
                     rep.errors.append({"converter": "compressed", "error": f"gzip header at {pos} damaged: {type(ex).__name__}: {ex}"})
                     rep.unparsed.append(Blob(data[pos:], pos, "undecodable gzip member header"))
                     break
-                d = zlib.decompressobj(-15)
                 try:
-                    chunk = d.decompress(data[p:])
+                    chunk, q = budget.inflate_at(data, p, -15, max_out=budget.inflate_cap() - len(out))
                 except zlib.error as ex:
                     rep.errors.append({"error": f"deflate error in member at {pos}: {ex}"})
                     rep.unparsed.append(Blob(data[pos:], pos, "undecodable gzip member"))
                     break
-                tail = d.unused_data
-                if len(tail) >= 8:
-                    crc, isize = struct.unpack_from("<II", tail, 0)
+                if chunk.truncated:
+                    h["size"] = len(chunk)
+                    h["truncated"] = True
+                    members.append(h)
+                    out += chunk
+                    budget.note(rep, "decompressed bytes per stream / per conversion", budget.MAX_INFLATE_STREAM, member_offset=pos,
+                                inflated=len(out), kept="partial payload converted; whole compressed member kept raw")
+                    rep.unparsed.append(Blob(data[pos:], pos, "gzip member(s) not fully inflated (budget)"))
+                    break
+                if len(data) - q >= 8:
+                    crc, isize = struct.unpack_from("<II", data, q)
                     h["crc32"] = f"{crc:08x}"
                     h["isize"] = isize
                     h["crc_ok"] = (zlib.crc32(chunk) & 0xFFFFFFFF) == crc
                     if not h["crc_ok"]:
                         rep.warn(f"gzip member at {pos}: CRC mismatch")
-                    tail = tail[8:]
+                    q += 8
                 else:
                     rep.warn("gzip trailer missing (truncated)")
                 h["size"] = len(chunk)
                 members.append(h)
                 out += chunk
-                consumed = len(data) - pos - len(tail)
-                pos += consumed
+                pos = q
                 if h.get("original_name"):
                     inner = h["original_name"]
-                if not tail.startswith(b"\x1f\x8b"):
-                    if tail.strip(b"\0"):
-                        rep.unparsed.append(Blob(tail, pos, "bytes after the last gzip member"))
+                if data[pos:pos + 2] != b"\x1f\x8b":
+                    if data[pos:].strip(b"\0"):
+                        rep.unparsed.append(Blob(data[pos:], pos, "bytes after the last gzip member"))
                     break
             rep.data = {"container": "gzip", "members": members}
             payload = bytes(out)
         else:
             kind = "bzip2" if data[:3] == b"BZh" else "xz" if data[:6] == b"\xfd7zXZ\x00" else "lzma"
             try:
-                payload = bz2.decompress(data) if kind == "bzip2" else lzma.decompress(data)
+                payload = budget.decompress_bz2(data) if kind == "bzip2" else budget.decompress_lzma(data)
             except Exception as ex:
                 rep.errors.append({"error": f"{kind} decompression failed: {ex}"})
                 rep.data = {"container": kind, "raw": Blob(data, 0)}
                 return rep
             rep.data = {"container": kind}
+            if payload.truncated:
+                budget.note(rep, "decompressed bytes per stream / per conversion", payload.cap, inflated=len(payload),
+                            kept="partial payload converted; whole compressed stream kept raw")
+                rep.data["truncated"] = True
+                rep.data["raw"] = Blob(data, 0, f"{kind} stream (not fully decompressed: budget)")
+            payload = bytes(payload)
             if kind == "bzip2":
                 rep.data["block_size_100k"] = int(chr(data[3])) if data[3:4].isdigit() else None
         rep.summary = {"container": rep.data["container"], "compressed_bytes": len(data), "decompressed_bytes": len(payload),
@@ -389,6 +425,27 @@ def png_pixels(ihdr: dict, raw: bytes, palette, trns) -> bytes:
     return bytes(out)
 
 
+PNG_MAX_TEXT_CHUNK = 8 << 20  # inflated zTXt/iTXt/iCCP chunk (real ones are KiB)
+
+
+def _png_inflate(z: bytes, rep, what: str, max_out: int | None = PNG_MAX_TEXT_CHUNK, floor: int | None = None) -> "budget.Inflated":
+    """zlib.decompress semantics (raises on damage) under the decompression budget."""
+    out = budget.inflate(z, 15, max_out=max_out, strict=True, floor=floor)
+    if out.truncated:
+        budget.note(rep, "inflated PNG chunk bytes" if max_out else "decompressed bytes per stream / per conversion", out.cap,
+                    stream=what, inflated=len(out), kept="compressed chunk bytes raw")
+    return out
+
+
+def _png_expected(ihdr) -> int | None:
+    """Exact inflated IDAT size of a non-interlaced image (filter byte + packed row, per row)."""
+    try:
+        ch = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[ihdr["color_type"]]
+        return ihdr["height"] * (1 + (ihdr["width"] * ch * ihdr["bit_depth"] + 7) // 8)
+    except (KeyError, TypeError):
+        return None
+
+
 @register
 class PngConverter:
     id = "png"
@@ -430,18 +487,25 @@ class PngConverter:
                     c["decoded"] = texts[-1]
                 elif t == "zTXt":
                     k, _, v = body.partition(b"\0")
-                    texts.append({"keyword": k.decode("latin-1"), "text": zlib.decompress(v[1:]).decode("latin-1"), "compressed": True})
+                    zt = _png_inflate(v[1:], rep, f"zTXt chunk at {pos}")
+                    texts.append({"keyword": k.decode("latin-1"), "text": zt.decode("latin-1"), "compressed": True, **({"truncated": True} if zt.truncated else {})})
                     c["decoded"] = texts[-1]
+                    if zt.truncated:
+                        c["raw"] = Blob(body, pos + 8, t)
                 elif t == "iTXt":
                     k, _, rest = body.partition(b"\0")
                     cf, cmth = rest[0], rest[1]
                     lang, _, rest = rest[2:].partition(b"\0")
                     tk, _, txt = rest.partition(b"\0")
+                    trunc = False
                     if cf:
-                        txt = zlib.decompress(txt)
+                        txt = _png_inflate(txt, rep, f"iTXt chunk at {pos}")
+                        trunc = txt.truncated
                     texts.append({"keyword": k.decode("latin-1"), "language": lang.decode("latin-1"), "translated_keyword": tk.decode("utf-8", "replace"),
-                                  "text": txt.decode("utf-8", "replace"), "compressed": bool(cf)})
+                                  "text": txt.decode("utf-8", "replace"), "compressed": bool(cf), **({"truncated": True} if trunc else {})})
                     c["decoded"] = texts[-1]
+                    if trunc:
+                        c["raw"] = Blob(body, pos + 8, t)
                 elif t == "tIME":
                     y, mo, d, hh, mi, ss = struct.unpack(">HBBBBB", body)
                     c["decoded"] = {"modified": f"{y:04d}-{mo:02d}-{d:02d}T{hh:02d}:{mi:02d}:{ss:02d}Z"}
@@ -457,8 +521,11 @@ class PngConverter:
                     c["decoded"] = {"white": v[0:2], "red": v[2:4], "green": v[4:6], "blue": v[6:8]}
                 elif t == "iCCP":
                     k, _, v = body.partition(b"\0")
-                    prof = zlib.decompress(v[1:])
+                    prof = _png_inflate(v[1:], rep, f"iCCP chunk at {pos}")
                     c["decoded"] = {"profile_name": k.decode("latin-1"), "profile_size": len(prof), "profile": Blob(prof, None, "ICC profile")}
+                    if prof.truncated:
+                        c["decoded"]["profile_truncated"] = True
+                        c["raw"] = Blob(body, pos + 8, t)
                 elif t == "bKGD":
                     c["decoded"] = {"raw_hex": body.hex()}
                 elif t == "acTL":
@@ -487,10 +554,15 @@ class PngConverter:
         image: dict = {}
         if ihdr:
             try:
-                raw = zlib.decompress(bytes(idat))
+                exp = _png_expected(ihdr) if ihdr["width"] * ihdr["height"] <= budget.MAX_DECODE_PIXELS else None
+                raw = _png_inflate(bytes(idat), rep, "IDAT stream", max_out=None, floor=exp)
                 image["decompressed_bytes"] = len(raw)
+                if raw.truncated:
+                    image["decompressed_truncated"] = True
                 image["idat_compressed_bytes"] = len(idat)
-                if ihdr["interlace"] == "none" and ihdr["width"] * ihdr["height"] <= 16_000_000:
+                if raw.truncated:
+                    image["note"] = "IDAT inflation stopped by the decompression budget: pixel preview skipped (IDAT kept raw)"
+                elif ihdr["interlace"] == "none" and ihdr["width"] * ihdr["height"] <= budget.MAX_DECODE_PIXELS:
                     image.update(stats_and_preview(ihdr["width"], ihdr["height"], png_pixels(ihdr, raw, palette, trns)))
                 elif ihdr["interlace"] != "none":
                     image["note"] = "Adam7 interlaced: pixel preview not implemented"
@@ -1002,7 +1074,11 @@ class RiffConverter:
                 c = {"offset": p, "id": cid, "length": ln}
                 if p + 8 + ln > end:
                     rep.warn(f"chunk {cid!r} at {p} overruns its parent ({ln} bytes declared)")
-                if cid in ("LIST", "RIFF") and len(body) >= 4:
+                if cid in ("LIST", "RIFF") and len(body) >= 4 and depth >= budget.MAX_TREE_DEPTH:
+                    c["list_type"] = body[:4].decode("latin-1")
+                    c["data"] = Blob(body[4:], p + 12, "list body not walked (nesting budget)")
+                    budget.note(rep, "RIFF list nesting depth", budget.MAX_TREE_DEPTH, offset=p, kept="list body raw")
+                elif cid in ("LIST", "RIFF") and len(body) >= 4:
                     c["list_type"] = body[:4].decode("latin-1")
                     c["children"] = walk(p + 12, min(end, p + 8 + ln), depth + 1)
                     if c["list_type"] == "INFO":

@@ -117,6 +117,12 @@ def source_info(data: bytes, path: str) -> dict:
 
 def convert_bytes(data: bytes, path: str = "<bytes>", opts: Options | None = None, forced: str | None = None) -> Report:
     opts = opts or Options()
+    from . import budget
+    with budget.scope():
+        return _convert_bytes(data, path, opts, forced)
+
+
+def _convert_bytes(data: bytes, path: str, opts: Options, forced: str | None) -> Report:
     conv = pick(data, path, forced)
     t0 = time.perf_counter()
     try:
