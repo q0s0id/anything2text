@@ -32,7 +32,7 @@ class Options:
     use_bridge: bool = True  # allow native helper programs (e.g. q0dump)
     extract_dir: str | None = None  # write embedded blobs as files here
     max_table_rows: int | None = 100000  # SQLite: rows dumped per table (None = all)
-    passwords: tuple = ()  # extra passwords to try on encrypted documents (legacy Office); defaults are always tried
+    passwords: tuple = ()  # extra passwords to try on encrypted documents (Office 97-2003 + 2007+); defaults are always tried
 
 
 class Blob:

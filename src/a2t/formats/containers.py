@@ -349,6 +349,9 @@ class CfbConverter:
             from .legacy_common import generic_fallback
             return generic_fallback(data, path, opts, f"damaged compound file: {ex}")
         root_names = {e.name for e in cf.walk() if len(e.path) == 1}
+        from .office_crypto import convert_encrypted, is_encrypted_ooxml
+        if is_encrypted_ooxml(root_names) and not getattr(opts, "_cfb_plain", False):
+            return convert_encrypted(data, path, opts, cf)  # password-protected .docx/.xlsx/.pptx (directory beyond the sniff window)
         if "__properties_version1.0" in root_names and any(n.startswith("__substg1.0_") for n in root_names) and not getattr(opts, "_cfb_plain", False):
             from ..registry import get
             return get("msg").convert(data, path, opts)  # an Outlook message whose directory was beyond the sniff window

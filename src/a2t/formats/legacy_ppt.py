@@ -639,6 +639,9 @@ class PptConverter:
             st = Streams(data, rep)
         except CFBError as ex:
             return generic_fallback(data, path, opts, f"damaged compound file, presentation structure unavailable: {ex}")
+        if "encryptioninfo" in st.root and "encryptedpackage" in st.root:  # password-protected OOXML (stub stream only)
+            from .office_crypto import convert_encrypted
+            return convert_encrypted(data, path, opts, st.cf)
         if "powerpoint document" not in st.root:
             return cfb_fallback(data, path, opts, "no 'PowerPoint Document' stream; shown as a generic compound file")
         return self.convert_streams(st, path, opts, rep)

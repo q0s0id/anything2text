@@ -41,6 +41,7 @@ FORMAT_MODULES = [
     "a2t.formats.blend",
     "a2t.formats.pdf",
     "a2t.formats.office",
+    "a2t.formats.office_crypto",
     "a2t.formats.legacy_doc",
     "a2t.formats.legacy_xls",
     "a2t.formats.legacy_ppt",
