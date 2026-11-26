@@ -265,3 +265,14 @@ def test_avm1_wait_for_frame_and_bare_goto():
     assert r["pseudocode"].startswith('gotoLabel("end");') and r["complete"]
     r = pc(b"\x81\x02\x00" + struct.pack("<H", 2) + act(0x06))               # with Play: unchanged behaviour
     assert r["pseudocode"] == "gotoAndPlay(3);"
+
+
+def test_avm1_else_if_chain_folded():
+    # if (v) trace(1); else if (w) trace(2); else trace(3);
+    t1, t2, t3 = (push(k) + act(0x26) for k in (1, 2, 3))
+    inner = push("w") + act(0x1C) + act(0x12) + jmp(0x9D, len(t2) + 5) + t2 + jmp(0x99, len(t3)) + t3
+    code = push("v") + act(0x1C) + act(0x12) + jmp(0x9D, len(t1) + 5) + t1 + jmp(0x99, len(inner)) + inner
+    r = pc(code)
+    assert r["unhandled"] == []
+    assert r["pseudocode"].splitlines() == [
+        "if (v) {", "    trace(1);", "} else if (w) {", "    trace(2);", "} else {", "    trace(3);", "}"]

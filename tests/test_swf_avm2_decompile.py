@@ -99,3 +99,50 @@ def test_real_movies_json_and_markdown():
     assert sum(d["bodies"] for d in dc) >= 30
     allpc = "\n".join(m.get("pseudocode") or "" for a in rep.data["abc"] for m in a["methods"])
     assert "while (" in allpc and "break;" in allpc and " ? " in allpc
+
+
+def test_for_each_and_for_in():
+    for op, kw in ((0x23, "for each (_loc4 in n) {"), (0x1E, "for (_loc4 in n) {")):
+        code, _ = _asm([
+            b"\x24\x00\xd6\xd1\xd7",                       # _loc2 = 0; _loc3 = n
+            ("jmp", 0x10, "cond"), ("L", "body"), b"\x09",
+            b"\xd3\xd2" + bytes([op]) + b"\x63\x04",         # _loc4 = nextvalue/nextname(_loc3, _loc2)
+            b"\x5d\x01\x62\x04\x4f\x01\x01",                # trace(_loc4)
+            ("L", "cond"), b"\x32\x03\x02", ("jmp", 0x11, "body"),  # hasnext2 3,2; iftrue
+            b"\x47"])
+        r = decompile_method(_abc(), 0, _body(code))
+        assert r["unhandled"] == []
+        assert r["pseudocode"].splitlines() == [kw, "  trace(_loc4);", "}"]
+
+
+def test_else_if_chain_folded():
+    code, _ = _asm([
+        b"\xd1\x24\x05", ("jmp", 0x0C, "e1"), TRACE(3), ("jmp", 0x10, "end"),
+        ("L", "e1"), b"\xd1\x24\x06", ("jmp", 0x0C, "e2"), TRACE(4), ("jmp", 0x10, "end"),
+        ("L", "e2"), TRACE(5),
+        ("L", "end"), b"\x47"])
+    r = decompile_method(_abc(), 0, _body(code))
+    assert r["unhandled"] == []
+    assert r["pseudocode"].splitlines() == [
+        "if (n < 5) {", '  trace("a");', "} else if (n < 6) {", '  trace("b");', "} else {", '  trace("e");', "}"]
+
+
+def test_precedence_parentheses():
+    code = (b"\x5d\x01\xd1\x24\x01\xa0\xd1\xa2\x4f\x01\x01"      # trace((n + 1) * n)
+            b"\x5d\x01\xd1\x24\x02\xa2\x24\x01\xa0\x4f\x01\x01"  # trace(n * 2 + 1)
+            b"\x5d\x01\xd1\xd1\x24\x01\xa1\xa1\x4f\x01\x01\x47")  # trace(n - (n - 1))
+    r = decompile_method(_abc(), 0, _body(code))
+    assert r["pseudocode"].splitlines() == ["trace((n + 1) * n);", "trace(n * 2 + 1);", "trace(n - (n - 1));"]
+
+
+def test_try_finally_return_switch():
+    items = [("L", "from"), TRACE(3), ("L", "to"), ("jmp", 0x10, "lend"),
+             ("L", "tgt"), b"\xd6\x24\x00", ("jmp", 0x10, "lend"),
+             ("L", "rethrow"), b"\x09\x29\x09\xd2\x03",      # label pop label getlocal_2 throw
+             ("L", "lend"), TRACE(4)]
+    code, lb = _asm(items)
+    sw = len(code)                                         # lookupswitch default -> next; cases 0 -> rethrow
+    code += b"\x1b" + (8).to_bytes(3, "little", signed=True) + b"\x00" + (lb["rethrow"] - sw).to_bytes(3, "little", signed=True) + b"\x47"
+    r = decompile_method(_abc(), 0, _body(code, [{"from": lb["from"], "to": lb["to"], "target": lb["tgt"], "exc_type": 0, "var_name": 0}]))
+    assert r["unhandled"] == []
+    assert r["pseudocode"].splitlines() == ["try {", '  trace("a");', "} finally {", '  trace("b");', "}"]

@@ -172,6 +172,14 @@ def _render(cx: Ctx, out: list) -> str:
     return "\n".join(res)
 
 
+def _else_if(eb, ind1):
+    """else body that is exactly one if-statement (with its else / else-if arms)."""
+    if not eb or eb[0][1] != ind1 or not eb[0][2].startswith("if (") or not eb[0][2].endswith("{") or eb[-1][1:] != (ind1, "}"):
+        return False
+    tops = [t for _, d, t in eb[1:] if d == ind1]
+    return all(t in ("}", "} else {") or t.startswith("} else if (") for t in tops) and tops.count("}") == 1
+
+
 def _emit(out, a, ind, text):
     out.append((a["offset"] if a else None, ind, text))
 
@@ -545,9 +553,13 @@ def _if(cx, i, j, st, ind, regs, out, loops) -> int:
             return U
         _emit(out, a, ind, f"if ({cond_txt}) {{")
         out.extend(tb)
-        _emit(out, None, ind, "} else {")
-        out.extend(eb)
-        _emit(out, None, ind, "}")
+        if _else_if(eb, ind + 1):  # else { if .. } -> else if
+            out.append((eb[0][0], ind, "} else " + eb[0][2]))
+            out.extend((o, d - 1, t) for o, d, t in eb[1:])
+        else:
+            _emit(out, None, ind, "} else {")
+            out.extend(eb)
+            _emit(out, None, ind, "}")
         if len(s1) != pre_depth or len(s2) != pre_depth:
             cx.mark(f"branch changes stack depth @{a['offset']} (conditional expression not reconstructed)")
             out.append((None, ind, "/* unhandled: stack depth differs across branches */"))

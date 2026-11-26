@@ -34,10 +34,18 @@ class V(str):
     'act' (activation / catch scope: slots print by trait name)."""
     kind = ""
     call = False
+    prec = None  # operator precedence of the outermost operator (None: unknown, judged by _p's text heuristic)
 
 
-def v(t, kind="", call=False):
-    x = V(t); x.kind = kind; x.call = call; return x
+# JS/AS3 binary operator precedence (higher binds tighter)
+_PREC = {"||": 4, "&&": 5, "|": 6, "^": 7, "&": 8, "==": 9, "!=": 9, "===": 9, "!==": 9, "<": 10, ">": 10, "<=": 10,
+         ">=": 10, "instanceof": 10, "in": 10, "is": 10, "as": 10, "<<": 11, ">>": 11, ">>>": 11, "+": 12, "-": 12,
+         "*": 13, "/": 13, "%": 13}
+_ATOM, _UNARY = 20, 14
+
+
+def v(t, kind="", call=False, prec=None):
+    x = V(t); x.kind = kind; x.call = call; x.prec = _ATOM if call and prec is None else prec; return x
 
 
 class _Unh(Exception):
@@ -183,28 +191,61 @@ class _M:
                 ctx2 = dict(ctx); ctx2["tries"] = ctx.get("tries", set()) | {(off, to)}
                 return self._linear(i, end, st, ctx2, out, ind)
             lend = self.ins[j][2][0]
+            fin = self.finally_switch(grp, lend, end)
             ctx2 = dict(ctx); ctx2["tries"] = ctx.get("tries", set()) | {(off, to)}
             ctx2["quiet"] = set(ctx.get("quiet", ())) | {lend}
-            emit("try {")
-            self.block(off, to, [], ctx2, out, ind + 1)
+            tb = []
+            self.block(off, to, [], ctx2, tb, ind + 1)
+            p1 = pad + "  "
+            tops = [x for x in tb if x.startswith(p1) and not x.startswith(p1 + " ")]
+            if (fin is not None and tb and tb[0] == p1 + "try {" and tb[-1] == p1 + "}" and tops.count(p1 + "}") == 1
+                    and all(x.startswith(p1 + "} catch (") for x in tops[1:-1])):  # try {try {} catch {}} finally {}
+                out.extend(x[2:] for x in tb[:-1])
+            else:
+                emit("try {"); out.extend(tb)
             targets = [e["target"] for e in grp]
             for k, e in enumerate(grp):
                 hend = targets[k + 1] if k + 1 < len(targets) else lend
                 vn = self.abc.mn(e["var_name"]).split("::")[-1]
                 ty = self.abc.mn(e["exc_type"]).split("::")[-1]
                 if vn == "*" and ty == "*":
+                    if fin is not None:
+                        continue
                     emit("} catch (*) {  // finally / rethrow handler")
                 else:
                     emit(f"}} catch ({vn}:{ty}) {{")
                 self.scopes = []
                 self.catchname = vn if vn != "*" else "exception"
                 self.block(e["target"], min(hend, end), [v(self.catchname)], ctx2, out, ind + 1)
+            if fin is not None:
+                emit("} finally {")
+                self.block(lend, self.ins[fin][0], [], ctx, out, ind + 1)
+                emit("}")
+                return self.idx.get(self.ins[fin][3], len(self.ins))
             emit("}")
             if lend > end:
                 emit(self.mark(f"try end {lend} beyond the enclosing block"))
                 return len(self.ins)
             return self.idx.get(lend, len(self.ins))
         return self._linear(i, end, st, ctx, out, ind)
+
+    def finally_switch(self, grp, lend, end):
+        """ASC try/finally: a catch(*) rethrow handler, the finally body after the try at lend, then
+        ``lookupswitch default -> next; cases 0 -> (rethrow inside the handler)`` dispatching on the return
+        address.  -> index of that lookupswitch, or None."""
+        h = [e for e in grp if self.abc.mn(e["var_name"]).split("::")[-1] == "*" and self.abc.mn(e["exc_type"]).split("::")[-1] == "*"]
+        if len(h) != 1 or lend not in self.idx:
+            return None
+        for k in range(self.idx[lend], len(self.ins)):
+            o, n, a, nx = self.ins[k]
+            if o >= end or n in ("jump", "returnvalue", "returnvoid", "throw") or n in _COND:
+                return None
+            if n == "lookupswitch":
+                dflt, cases = a[0]
+                if dflt == nx and len(cases) == 1 and h[0]["target"] <= cases[0] < lend:
+                    return k
+                return None
+        return None
 
     def _linear(self, i, end, st, ctx, out, ind):
         off, nm, a, nxt = self.ins[i]
@@ -234,6 +275,8 @@ class _M:
         if negate:
             op = _NEG[op]
         a, b = c
+        pr = _PREC[op.lstrip("!") if op.startswith("!") and len(op) > 1 and op[1] in "<>" else op]
+        a, b = _p(a, pr), _p(b, pr, True)
         if op in ("!<", "!<=", "!>", "!>="):
             return f"!({a} {op[1:]} {b})"
         return f"{a} {op} {b}"
@@ -290,9 +333,11 @@ class _M:
                     c, op = self.cond_of(self.ins[k][1], cst)
                     if pre:
                         out.extend(pre); emit(self.mark(f"statements in loop condition at {t}"))
-                    emit(f"while ({self.render(c, op)}) {{")
                     ctx2 = dict(ctx); ctx2["loops"] = ctx.get("loops", []) + [(t, after)]; ctx2["loop_head"] = nxt
-                    self.block(nxt, t, list(st), ctx2, out, ind + 1)
+                    body = []
+                    self.block(nxt, t, list(st), ctx2, body, ind + 1)
+                    emit(_for_in(out, "  " * ind, c, op, body) or f"while ({self.render(c, op)}) {{")
+                    out.extend(body)
                     emit("}")
                     return self.idx.get(after, len(self.ins))
             jt = self.jump_text(t, ctx)
@@ -318,7 +363,8 @@ class _M:
                 self.block(self.ins[i + 1][3], t, rst, ctx, body, ind)
                 if body or len(rst) != len(st) + 1:
                     raise _Unh("short-circuit operand with statements")
-                push(v(f"{_p(lhs)} {'||' if nm == 'iftrue' else '&&'} {_p(rst[-1])}"))
+                o = '||' if nm == 'iftrue' else '&&'
+                push(v(f"{_p(lhs, _PREC[o])} {o} {_p(rst[-1], _PREC[o], True)}", prec=_PREC[o]))
                 return self.idx.get(t, len(self.ins))
             jt = self.jump_text(t, ctx)
             if t > off and t <= end and jt is None:
@@ -338,11 +384,15 @@ class _M:
                     eb, est = [], list(st)
                     self.block(t, els, est, ctx2, eb, ind + 1)
                     if not tb and not eb and len(tst) == len(st) + 1 and len(est) == len(st) + 1:
-                        push(v(f"({cond} ? {tst[-1]} : {est[-1]})"))
+                        push(v(f"({cond} ? {tst[-1]} : {est[-1]})", prec=_ATOM))
                         return self.idx.get(els, len(self.ins))
                     if len(tst) != len(st) or len(est) != len(st):
                         emit(self.mark(f"branch at {off} changes stack depth"))
-                    emit(f"if ({cond}) {{"); out.extend(tb); emit("} else {"); out.extend(eb); emit("}")
+                    emit(f"if ({cond}) {{"); out.extend(tb)
+                    if _else_if(eb, "  " * ind + "  "):
+                        out.append("  " * ind + "} else " + eb[0].lstrip()); out.extend(x[2:] for x in eb[1:])
+                    else:
+                        emit("} else {"); out.extend(eb); emit("}")
                     return self.idx.get(els, len(self.ins))
                 if len(tst) != len(st):
                     emit(self.mark(f"branch at {off} changes stack depth"))
@@ -364,7 +414,7 @@ class _M:
             d = A.doubles[a[0]] if a[0] < len(A.doubles) else float("nan")
             push(v(repr(int(d)) if d == d and d not in (float("inf"), float("-inf")) and d == int(d) else repr(d))); return i + 1
         if nm == "pushstring":
-            push(v(_q(self.s(a[0])))); return i + 1
+            push(v(_q(self.s(a[0])), prec=_ATOM)); return i + 1
         lits = {"pushtrue": "true", "pushfalse": "false", "pushnull": "null", "pushundefined": "undefined", "pushnan": "NaN"}
         if nm in lits:
             push(v(lits[nm])); return i + 1
@@ -372,7 +422,7 @@ class _M:
             push(v(f"namespace({A.ns(a[0])!r})")); return i + 1
         if nm.startswith("getlocal"):
             n = int(nm[-1]) if nm[-1].isdigit() else a[0]
-            push(self.alias.get(n) or v(self.lname(n))); return i + 1
+            push(self.alias.get(n) or v(self.lname(n), prec=_ATOM)); return i + 1
         if nm.startswith("setlocal"):
             n = int(nm[-1]) if nm[-1].isdigit() else a[0]
             x = pop()
@@ -384,7 +434,7 @@ class _M:
         if nm in ("findpropstrict", "findproperty", "finddef"):
             push(v("", "scope")); return i + 1
         if nm == "getlex":
-            push(v(A.mn(a[0]).split("::")[-1])); return i + 1
+            push(v(A.mn(a[0]).split("::")[-1], prec=_ATOM)); return i + 1
         if nm in ("getglobalscope", "getouterscope"):
             push(v("", "scope")); return i + 1
         if nm == "getscopeobject":
@@ -394,7 +444,7 @@ class _M:
         if nm == "newcatch":
             push(v("", "catch")); return i + 1
         if nm == "getproperty":
-            push(v(self.prop(st, a[0]))); return i + 1
+            push(v(self.prop(st, a[0]), prec=_ATOM)); return i + 1
         if nm in ("setproperty", "initproperty"):
             val = pop(); emit(f"{self.prop(st, a[0])} = {val};"); return i + 1
         if nm == "deleteproperty":
@@ -436,7 +486,7 @@ class _M:
             kv = [pop() for _ in range(2 * a[0])][::-1]
             push(v("{" + ", ".join(f"{kv[j]}: {kv[j + 1]}" for j in range(0, len(kv), 2)) + "}")); return i + 1
         if nm == "newarray":
-            push(v("[" + self.args(st, a[0]) + "]")); return i + 1
+            push(v("[" + self.args(st, a[0]) + "]", prec=_ATOM)); return i + 1
         if nm == "newfunction":
             push(v(f"function method#{a[0]}")); return i + 1
         if nm == "newclass":
@@ -445,7 +495,7 @@ class _M:
         if nm in ("getslot", "getglobalslot"):
             o = pop() if nm == "getslot" else v("", "scope")
             sn = self.slots.get(a[0]) if o.kind == "act" else (self.catchname if o.kind == "catch" else None)
-            push(v(sn or f"{o or 'global'}.slot{a[0]}")); return i + 1
+            push(v(sn or f"{o or 'global'}.slot{a[0]}", prec=_ATOM)); return i + 1
         if nm in ("setslot", "setglobalslot"):
             val = pop(); o = pop() if nm == "setslot" else v("", "scope")
             if o.kind == "catch" or (o.kind == "act" and a[0] not in self.slots):
@@ -453,13 +503,15 @@ class _M:
             sn = self.slots.get(a[0]) if o.kind == "act" else None
             emit(f"{sn or (o or 'global') + '.slot' + str(a[0])} = {val};"); return i + 1
         if nm in _BIN:
-            b = pop(); x = pop(); push(v(f"{_p(x)} {_BIN[nm]} {_p(b)}")); return i + 1
+            b = pop(); x = pop(); o = _BIN[nm]; pr = _PREC[o]
+            push(v(f"{_p(x, pr)} {o} {_p(b, pr, True)}", prec=pr)); return i + 1
         un = {"not": "!{}", "negate": "-{}", "negate_i": "-{}", "bitnot": "~{}", "increment": "{} + 1", "increment_i": "{} + 1",
               "decrement": "{} - 1", "decrement_i": "{} - 1", "typeof": "typeof {}"}
         if nm in un:
-            push(v(un[nm].format(_p(pop())))); return i + 1
+            pr = 12 if "{} " in un[nm] else _UNARY
+            push(v(un[nm].format(_p(pop(), pr)), prec=pr)); return i + 1
         if nm in ("astype", "istype"):
-            push(v(f"{_p(pop())} {'as' if nm == 'astype' else 'is'} {A.mn(a[0]).split('::')[-1]}")); return i + 1
+            push(v(f"{_p(pop(), 10)} {'as' if nm == 'astype' else 'is'} {A.mn(a[0]).split('::')[-1]}", prec=10)); return i + 1
         if nm == "dup":
             x = pop(); push(x); push(x); return i + 1
         if nm == "swap":
@@ -494,11 +546,47 @@ def _simple(x):
     return all(ch.isalnum() or ch in "_.$" for ch in x)
 
 
-def _p(x):
+def _p(x, p=17, right=False):
+    """parenthesise x as an operand of an operator of precedence p (right operand: equal precedence wraps too)."""
+    xp = getattr(x, "prec", None)
+    if xp is not None:
+        return str(x) if (xp > p or (xp == p and not right)) else f"({x})"
     s = str(x)
     if _simple(s) or (s[:1] in "\"'[{" and s[-1:] in "\"']}") or (s.endswith(")") and s.count("(") == 1 and not s.startswith("(") and _simple(s.split("(")[0])):
         return s
     return f"({s})"
+
+
+def _for_in(out, pad, c, op, body):
+    """while (hasnext2(O, I)) { X = nextname/nextvalue(O, I); ... } -> for (X in obj) / for each (X in obj);
+    drops the ``I = 0; O = obj;`` set-up just before the loop.  Edits out/body in place; -> header or None."""
+    import re
+    m = re.fullmatch(r"hasnext2\((\S+), (\S+)\)", str(c)) if op is None else None
+    if not m or not body:
+        return None
+    o, ix = m.groups()
+    b = re.fullmatch(r"(\s*)(.+?) = next(name|value)\(" + re.escape(o) + ", " + re.escape(ix) + r"\);", body[0])
+    if not b:
+        return None
+    obj = o
+    tail = out[-2:]
+    if len(tail) == 2 and {tail[0], tail[1]} & {f"{pad}{ix} = 0;"} and any(x.startswith(f"{pad}{o} = ") for x in tail):
+        obj = next(x for x in tail if x.startswith(f"{pad}{o} = "))[len(pad) + len(o) + 3:-1]
+        del out[-2:]
+    del body[0]
+    return f"for{' each' if b.group(3) == 'value' else ''} ({b.group(2)} in {obj}) {{"
+
+
+def _else_if(eb, pad1):
+    """else body that is exactly one if-statement (with its else / else-if arms) -> foldable to ``else if``."""
+    if not eb or not eb[0].startswith(pad1 + "if (") or not eb[0].endswith("{") or eb[-1] != pad1 + "}":
+        return False
+    for x in eb[1:]:
+        if x.startswith(pad1) and not x.startswith(pad1 + " ") and not (x == pad1 + "}" or x == pad1 + "} else {" or x.startswith(pad1 + "} else if (")):
+            return False
+    # the first closing brace at pad1 level must be followed only by else arms
+    tops = [k for k, x in enumerate(eb) if x.startswith(pad1) and not x.startswith(pad1 + " ")]
+    return all(eb[k] != pad1 + "}" for k in tops[1:-1])
 
 
 def _q(s):
