@@ -5,7 +5,8 @@
   common + local strings: TextAsset, Texture2D RGBA32 2x2 inline, Texture2D RGB24 3x2 streamed from .resS, AudioClip
   with m_Resource -> FSB5 bytes in .resource, GameObject (vector<pair<int,PPtr>> component list), one ref type
 * tt_bundle.unity3d    UnityFS v7 (LZ4 blocks) with the v22 file as CAB node + its .resS + .resource nodes
-* notree_v17.assets    v17, type trees disabled: TextAsset (hand-decoded) + Texture2D (raw)
+* notree_v17.assets    v17, type trees disabled: TextAsset (hand-decoded), Texture2D + AudioClip (layout heuristics)
+* pcm16.fsb            FSB5 PCM16 bank (2 samples, loop chunk, names) - also the AudioClip payload above
 * tt_v15_be.assets     v15 big-endian, type tree, TextAsset (class id per object, script index, stripped byte)
 """
 import os
@@ -163,7 +164,24 @@ def go_obj(e):
 
 RGBA = bytes([255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 128, 255, 255, 255, 0])
 RGB = bytes(range(10, 28))
-FSB = b"FSB5" + struct.pack("<IIIII", 1, 1, 0, 0, 0) + b"synthetic fsb5 payload " * 4
+def fsb5_pcm16():
+    """FSB5 v1, PCM16: two samples (mono 44100 Hz with a loop chunk, stereo 22050 Hz via frequency index), name table."""
+    s0 = struct.pack("<20h", *[(i * 1500) % 30000 - 15000 for i in range(20)])
+    s1 = struct.pack("<16h", *[(-i * 900) for i in range(16)])
+    d1 = (len(s0) + 31) // 32 * 32
+    data = s0.ljust(d1, b"\0") + s1
+    def mode(extra, rate_idx, ch, off, ns):
+        return extra | (rate_idx << 1) | ((ch - 1) << 5) | ((off // 32) << 7) | (ns << 34)
+    loop = struct.pack("<I", 0 | (8 << 1) | (3 << 25)) + struct.pack("<II", 2, 19)
+    sh = struct.pack("<Q", mode(1, 8, 1, 0, 20)) + loop + struct.pack("<Q", mode(0, 5, 2, d1, 8))
+    names = [b"jump\0", b"land\0"]
+    nt = struct.pack("<II", 8, 8 + len(names[0])) + b"".join(names)
+    nt = nt.ljust((len(nt) + 31) // 32 * 32, b"\0")
+    hdr = b"FSB5" + struct.pack("<6I", 1, 2, len(sh), len(nt), len(data), 2) + bytes(0x3C - 28)
+    return hdr + sh + nt + data
+
+
+FSB = fsb5_pcm16()
 
 
 def serialized(ver, e, types, objs, tt=True, uver="2021.3.16f1", externals=(), ref_types=()):
@@ -297,8 +315,9 @@ def bundle():
 
 def notree():
     e = "<"
-    return serialized(17, e, [(49, None), (28, None)], [(1, 0, text_obj(e, "config", '{"lives": 3}')),
-                                                          (2, 1, tex_obj(e, "raw_tex", 2, 2, 4, RGBA))], tt=False)
+    return serialized(17, e, [(49, None), (28, None), (83, None)], [(1, 0, text_obj(e, "config", '{"lives": 3}')),
+                                                                     (2, 1, tex_obj(e, "raw_tex", 2, 2, 4, RGBA)),
+                                                                     (3, 2, audio_obj(e, "coin", "notree.resource", 0, 64))], tt=False)
 
 
 def v15_be():
@@ -306,7 +325,7 @@ def v15_be():
     return serialized(15, e, [(49, TEXT_TREE)], [(7, 0, text_obj(e, "be_text", "big endian text asset"))], uver="5.3.4f1")
 
 
-FILES = {"tt_v22.assets": v22, "tt_v22.assets.resS": resS, "tt_v22.resource": resource, "tt_bundle.unity3d": bundle,
+FILES = {"pcm16.fsb": fsb5_pcm16, "tt_v22.assets": v22, "tt_v22.assets.resS": resS, "tt_v22.resource": resource, "tt_bundle.unity3d": bundle,
          "notree_v17.assets": notree, "tt_v15_be.assets": v15_be}
 
 

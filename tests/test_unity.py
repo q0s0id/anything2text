@@ -108,9 +108,12 @@ def test_bundle_resolves_sibling_nodes():
 def test_no_type_tree_and_big_endian_v15():
     r = conv("notree_v17.assets")
     assert not r.errors and r.data["header"]["type_tree_enabled"] is False
-    ta, tex = r.data["objects"]
+    ta, tex, au = r.data["objects"]
     assert ta["fields"] == {"m_Name": "config", "m_Script": '{"lives": 3}'} and r.children[0].format_id == "json"
-    assert tex["name"] == "raw_tex" and tex["raw"].data and tex["undecoded_bytes"] > 0
+    assert tex["name"] == "raw_tex" and tex["raw"].data and tex["undecoded_bytes"] > 0  # object bytes still kept raw
+    assert tex["fields"]["$heuristic"] and tex["extracted"]["format"] == "RGBA32" and r.children[1].format_id == "png"
+    assert au["fields"]["m_Frequency"] == 44100 and au["fields"]["m_Resource"]["m_Source"] == "notree.resource"
+    assert "not found" in au["extracted"]["resource"]["resolved"]
     assert any("no embedded type trees" in w for w in r.warnings)
     b = conv("tt_v15_be.assets")
     assert not b.errors and b.data["header"]["big_endian"] and b.data["objects"][0]["fields"]["m_Script"] == "big endian text asset"
@@ -143,3 +146,67 @@ def test_unitypy_crosscheck():
     res = json.loads(out.stdout)
     assert all(not v["mismatches"] for v in res.values()), {k: v["mismatches"][:2] for k, v in res.items() if v["mismatches"]}
     assert sum(v["objects"] for v in res.values()) >= 13
+
+
+def test_layout_heuristics_match_type_tree_decoding():
+    from a2t.formats import unity as U
+    from a2t.core import Blob
+    files = [os.path.join(S, "tt_v22.assets"), os.path.join(S, "tt_bundle.unity3d")]
+    real = "/workspace/a2t-realcorpus/unity"
+    if os.path.isdir(real):
+        files += [os.path.join(real, n) for n in ("banner_1", "atlas_test", "char_118_yuki.ab") if os.path.exists(os.path.join(real, n))]
+
+    def objs(p):
+        out = {}
+
+        def walk(r):
+            if r.format_id == "unity_serialized":
+                for o in r.data["objects"]:
+                    if o["class"] in ("Texture2D", "AudioClip"):
+                        out[(r.source.get("path"), o["path_id"])] = o
+            for c in r.children:
+                walk(c)
+        walk(convert_file(p))
+        return out
+    n = 0
+    try:
+        for p in files:
+            U.IGNORE_TYPE_TREES = False
+            a = objs(p)
+            U.IGNORE_TYPE_TREES = True
+            b = objs(p)
+            for k, o in a.items():
+                fb = b[k]["fields"]
+                assert "$heuristic" in fb, k
+                for f, v in fb.items():
+                    if not f.startswith("$"):
+                        va = o["fields"][f]
+                        assert (va.data if isinstance(va, Blob) else va) == (v.data if isinstance(v, Blob) else v), (k, f)
+                n += 1
+    finally:
+        U.IGNORE_TYPE_TREES = False
+    assert n >= 4
+
+
+def test_fsb5_pcm16_and_real_vorbis_banks():
+    r = conv("pcm16.fsb")
+    assert r.format_id == "fsb5" and not r.errors
+    s0, s1 = r.data["samples"]
+    assert (s0["name"], s0["frequency"], s0["channels"], s0["num_samples"]) == ("jump", 44100, 1, 20)
+    assert s0["chunks"][0]["type"] == "loop" and (s0["chunks"][0]["loop_start"], s0["chunks"][0]["loop_end"]) == (2, 19)
+    assert (s1["name"], s1["frequency"], s1["channels"], s1["num_samples"]) == ("land", 22050, 2, 8)
+    assert [c.format_id for c in r.children] == ["riff", "riff"] and "22050 Hz" in r.children[1].summary["audio"]
+    real = "/workspace/a2t-realcorpus/unity/char_118_yuki.ab"
+    if not os.path.exists(real):
+        return
+    cab = convert_file(real).children[0]
+    n = 0
+    for o in cab.data["objects"]:
+        if o["class"] == "AudioClip":
+            f, ch = o["fields"], cab.children[o["extracted"]["child"]]
+            smp = ch.data["samples"][0]
+            assert ch.format_id == "fsb5" and ch.data["header"]["codec"] == "VORBIS"
+            assert smp["frequency"] == f["m_Frequency"] and smp["channels"] == f["m_Channels"]
+            assert abs(smp["num_samples"] - f["m_Length"] * f["m_Frequency"]) <= 2
+            n += 1
+    assert n == 35

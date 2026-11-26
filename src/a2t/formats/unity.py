@@ -48,6 +48,7 @@ AUDIO_FORMATS = {0: "PCM", 1: "Vorbis", 2: "ADPCM", 3: "MP3", 4: "VAG", 5: "HEVA
                  9: "ATRAC9"}
 
 MAX_OBJECTS = 200_000
+IGNORE_TYPE_TREES = False  # testing aid: decode as if the file had no type trees (exercises the layout heuristics)
 MAX_NODES = 100_000
 MAX_DECODED_VALUES = 4_000_000
 INLINE_ARRAY = 4096  # primitive arrays longer than this are kept as raw bytes (+count)
@@ -476,7 +477,8 @@ def _extract(rep, o, v, data_path, big, opts):
     from ..imaging import encode_png_rgba
     cls = o["class"]
     name = v.get("m_Name") if isinstance(v, dict) else None
-    label = name if isinstance(name, str) and name else f"{cls}_{o['path_id']}"
+    label = name if isinstance(name, str) and name else \
+        (os.path.splitext(os.path.basename(o["container_path"]))[0] if o.get("container_path") else f"{cls}_{o['path_id']}")
     info = {}
     if cls == "TextAsset" and isinstance(v, dict) and "m_Script" in v:
         s = v["m_Script"]
@@ -531,7 +533,87 @@ def _extract(rep, o, v, data_path, big, opts):
     return info
 
 
-def _hand_decode(o, body, e):
+def _al4(x):
+    return (x + 3) & ~3
+
+
+def _heur_texture(body, e, name_end):
+    """Texture2D without a type tree (5.3+ layouts): m_StreamData + image data located from the end of the object,
+    width/height/format found among the header ints by their relation to the image size."""
+    n = len(body)
+    sp = None
+    for p in range(n - 4, max(name_end, n - 2048) - 1, -4):
+        L, = struct.unpack_from(e + "i", body, p)
+        if 0 <= L <= 1024 and _al4(p + 4 + L) == n and p - 12 >= name_end:
+            path = body[p + 4:p + 4 + L]
+            if all(32 <= c < 127 for c in path):
+                sp = p
+                break
+    if sp is None:
+        return None
+    for back, fmt in ((12, "QI"), (8, "II")):  # StreamingInfo.offset is UInt64 since 2020.1, UInt32 before
+        if sp - back >= name_end:
+            r = _heur_texture_at(body, e, name_end, sp, back, fmt)
+            if r:
+                return r
+    return None
+
+
+def _heur_texture_at(body, e, name_end, sp, back, fmt):
+    s_off, s_size = struct.unpack_from(e + fmt, body, sp - back)
+    img_end = sp - back
+    q = None
+    if s_size:  # streamed: Unity leaves "image data" empty
+        if img_end - 4 >= name_end and struct.unpack_from(e + "i", body, img_end - 4)[0] == 0:
+            q = img_end - 4
+    else:
+        for c in range(name_end, img_end - 3, 4):
+            cnt, = struct.unpack_from(e + "i", body, c)
+            if 0 < cnt and _al4(c + 4 + cnt) == img_end:
+                q = c
+                break
+    if q is None:
+        return None
+    cnt, = struct.unpack_from(e + "i", body, q)
+    ints = list(struct.unpack_from(e + f"{(q - name_end) // 4}i", body, name_end))
+    want = cnt or s_size
+    for i in range(len(ints) - 4):
+        w, h, cs = ints[i], ints[i + 1], ints[i + 2]
+        if 1 <= w <= 16384 and 1 <= h <= 16384 and cs > 0 and (cs == want or want % cs == 0):
+            for j in (i + 3, i + 4):
+                if j + 1 < len(ints) and ints[j] in TEXTURE_FORMATS and 1 <= ints[j + 1] <= 16 \
+                        and (ints[j] not in _BPP or cs >= w * h * _BPP[ints[j]]):
+                    return {"m_Width": w, "m_Height": h, "m_CompleteImageSize": cs, "m_TextureFormat": ints[j], "m_MipCount": ints[j + 1],
+                            "image data": Blob(body[q + 4:q + 4 + cnt], None, "image data"),
+                            "m_StreamData": {"offset": s_off, "size": s_size, "path": body[sp + 4:sp + 4 + struct.unpack_from(e + "i", body, sp)[0]].decode("latin-1")},
+                            "$heuristic": "no type tree: fields located by layout (StreamData/image data from the end)"}
+    return None
+
+
+def _heur_audio(body, e, name_end):
+    """AudioClip without a type tree (Unity 5+): format fields after m_Name, m_Resource + compression at the end."""
+    n = len(body)
+    if n - name_end < 44:
+        return None
+    lt, ch, fr, bits = struct.unpack_from(e + "4i", body, name_end)
+    ln, = struct.unpack_from(e + "f", body, name_end + 16)
+    if not (1 <= ch <= 16 and 1000 <= fr <= 384000 and 0 <= lt <= 2):
+        return None
+    comp, = struct.unpack_from(e + "i", body, n - 4)
+    off, size = struct.unpack_from(e + "QQ", body, n - 20)
+    for p in range(n - 24, name_end + 20 - 1, -4):
+        L, = struct.unpack_from(e + "i", body, p)
+        if 0 <= L <= 1024 and _al4(p + 4 + L) == n - 20:
+            src = body[p + 4:p + 4 + L]
+            if all(32 <= c < 127 for c in src):
+                return {"m_LoadType": lt, "m_Channels": ch, "m_Frequency": fr, "m_BitsPerSample": bits, "m_Length": ln,
+                        "m_Resource": {"m_Source": src.decode("latin-1"), "m_Offset": off, "m_Size": size},
+                        "m_CompressionFormat": comp,
+                        "$heuristic": "no type tree: Unity 5+ AudioClip layout (format fields after m_Name, m_Resource at the end)"}
+    return None
+
+
+def _hand_decode(o, body, e, uver=""):
     """No type tree: read what is version-stable (leading m_Name of named objects; TextAsset m_Script)."""
     r = _R(body, 0, e)
     v = {}
@@ -544,6 +626,14 @@ def _hand_decode(o, body, e):
                 v["m_Name"] = nm.decode("utf-8", "replace")
                 if o["class"] == "TextAsset":
                     v["m_Script"] = _string(r)
+                elif o["class"] == "Texture2D":
+                    h = _heur_texture(body, e, r.p)
+                    if h:
+                        v.update(h)
+                elif o["class"] == "AudioClip" and re.match(r"([5-9]|\d{2,})\.", uver or ""):
+                    h = _heur_audio(body, e, r.p)
+                    if h:
+                        v.update(h)
                 return v, r.p
     except (ValueError, struct.error):
         pass
@@ -574,13 +664,14 @@ class UnitySerializedConverter:
         trees = {}
         for i, t in enumerate(sf["types"]):
             tt = t.get("type_tree")
-            if tt and tt.get("nodes"):
+            if tt and tt.get("nodes") and not IGNORE_TYPE_TREES:
                 trees[i] = build_tree(tt["nodes"])
         objs = sf["objects"]
         covered = [(0, sf["metadata_range"][1])]
         counts = {}
         extracted = []
         decoded_n = 0
+        decoded = []
         for o in objs:
             counts[o["class"]] = counts.get(o["class"], 0) + 1
             a, n = o["byte_start"], o["byte_size"]
@@ -603,7 +694,7 @@ class UnitySerializedConverter:
                     used = 0
                     v = None
             else:
-                v, used = _hand_decode(o, body, e)
+                v, used = _hand_decode(o, body, e, h.get("unity_version") or "")
             o["fields"] = v
             if isinstance(v, dict) and isinstance(v.get("m_Name"), str):
                 o["name"] = v["m_Name"]
@@ -611,12 +702,27 @@ class UnitySerializedConverter:
                 o["undecoded_bytes"] = n - used
                 o["raw"] = Blob(body if used == 0 else body[used:], a + used,
                                 "object bytes (no type tree)" if not tree and used == 0 else "object bytes not consumed")
+            decoded.append((o, v))
+        container = {}
+        for o, v in decoded:  # AssetBundle m_Container: asset path -> PPtr (labels the objects)
+            if o["class"] == "AssetBundle" and isinstance(v, dict) and isinstance(v.get("m_Container"), dict):
+                for kv in v["m_Container"].get("$map", []):
+                    try:
+                        if isinstance(kv[0], str) and kv[1]["asset"]["m_FileID"] == 0:
+                            container.setdefault(kv[1]["asset"]["m_PathID"], kv[0])
+                    except (KeyError, TypeError, IndexError):
+                        pass
+        for o, v in decoded:
+            if o["path_id"] in container:
+                o["container_path"] = container[o["path_id"]]
             try:
                 info = _extract(rep, o, v, path, big, opts) if isinstance(v, dict) else {}
             except Exception as ex:  # noqa: BLE001
                 info = {"error": f"{type(ex).__name__}: {ex}"}
             if info:
                 info.update(path_id=o["path_id"], name=o.get("name"))
+                if o.get("container_path"):
+                    info["container_path"] = o["container_path"]
                 o["extracted"] = info
                 extracted.append(info)
         covered.sort()
@@ -634,13 +740,14 @@ class UnitySerializedConverter:
                        "target_platform": h.get("target_platform"), "type_tree_enabled": h.get("type_tree_enabled"),
                        "type_count": len(sf["types"]), "objects": sf["object_count"], "objects_by_class": counts,
                        "objects_decoded_via_type_tree": decoded_n, "extracted": len(extracted),
-                       "externals": [x["path"] for x in sf["externals"]]}
+                       "externals": [x["path"] for x in sf["externals"]], "container_paths": len(container)}
         if not trees and objs:
-            rep.warn("no embedded type trees (release build): objects kept raw except m_Name / TextAsset")
+            rep.warn("no embedded type trees (release build): object bytes kept raw; m_Name, TextAsset and Texture2D/AudioClip "
+                     "key fields (layout heuristics, marked $heuristic) decoded")
         rows = [{"path_id": o["path_id"], "class": o["class"], "class_id": o["class_id"], "offset": o["byte_start"],
-                 "size": o["byte_size"], "name": o.get("name", ""), "extracted": (o.get("extracted") or {}).get("detected", "")}
-                for o in objs]
-        cols = ["path_id", "class", "class_id", "offset", "size", "name", "extracted"]
+                 "size": o["byte_size"], "name": o.get("name", ""), "container_path": o.get("container_path", ""),
+                 "extracted": (o.get("extracted") or {}).get("detected", "")} for o in objs]
+        cols = ["path_id", "class", "class_id", "offset", "size", "name", "container_path", "extracted"]
         rep.markdown_sections.append(("Objects", "| " + " | ".join(cols) + " |\n|" + "---|" * len(cols) + "\n" + "\n".join(
             "| " + " | ".join(esc(str(r_[c])) for c in cols) + " |" for r_ in rows[:2000])))
         for i, t in enumerate(sf["types"]):
