@@ -343,6 +343,10 @@ class CfbConverter:
         from ..core import iter_strings
         rep = Report(self.id, self.name)
         cf = open_cfb(data)
+        root_names = {e.name for e in cf.walk() if len(e.path) == 1}
+        if "__properties_version1.0" in root_names and any(n.startswith("__substg1.0_") for n in root_names) and not getattr(opts, "_cfb_plain", False):
+            from ..registry import get
+            return get("msg").convert(data, path, opts)  # an Outlook message whose directory was beyond the sniff window
         for w in cf.warnings:
             rep.warn(w)
         streams, props = [], {}

@@ -21,6 +21,7 @@ import binascii
 import codecs
 import hashlib
 import re
+import struct
 from email.utils import parsedate_to_datetime
 
 from .. import budget
@@ -716,7 +717,8 @@ def pick_body(bodies: list[dict], message: str = "") -> dict | None:
     bodies = [b for b in bodies if b.get("message", "") == message]
     plain = next((b for b in bodies if b["type"] == "plain" and b["text"].strip()), None)
     html = next((b for b in bodies if b["type"] == "html" and b["text"].strip()), None)
-    return plain or html
+    rtf = next((b for b in bodies if b["type"] == "rtf" and b["text"].strip()), None)
+    return plain or html or rtf
 
 
 def message_markdown(msg: dict, bodies: list[dict], attachments: list[dict], heading: str = "") -> str:
@@ -987,5 +989,559 @@ class MboxConverter:
         rep.markdown_sections.append(("Messages", table([{k: v for k, v in i.items() if k not in ("raw", "length", "from_line")} for i in index], opts)))
         if md_parts:
             rep.markdown_sections.append(("Message bodies", "\n\n---\n\n".join(md_parts)))
+        rep._md_skip_full = True
+        return rep
+
+
+# ================================================================== Outlook .msg ([MS-OXMSG] on [MS-CFB])
+
+LZFU_INIT = (b"{\\rtf1\\ansi\\mac\\deff0\\deftab720{\\fonttbl;}{\\f0\\fnil \\froman \\fswiss \\fmodern \\fscript \\fdecor MS Sans Serif"
+             b"SymbolArialTimes New RomanCourier{\\colortbl\\red0\\green0\\blue0\r\n\\par \\pard\\plain\\f0\\fs20\\b\\i\\u\\tab\\tx")
+MAX_MSG_DEPTH = 8
+MAX_PROPS = 20000
+
+PROP_TYPES = {0x0001: "null", 0x0002: "int16", 0x0003: "int32", 0x0004: "float", 0x0005: "double", 0x0006: "currency",
+              0x0007: "apptime", 0x000A: "error", 0x000B: "bool", 0x000D: "object", 0x0014: "int64", 0x001E: "string8",
+              0x001F: "unicode", 0x0040: "filetime", 0x0048: "clsid", 0x00FB: "svreid", 0x00FD: "restriction",
+              0x00FE: "rule_action", 0x0102: "binary"}
+PROP_NAMES = {
+    0x0002: "alternate_recipient_allowed", 0x0017: "importance", 0x001A: "message_class", 0x0023: "originator_delivery_report_requested",
+    0x0026: "priority", 0x0029: "read_receipt_requested", 0x0036: "sensitivity", 0x0037: "subject", 0x0039: "client_submit_time",
+    0x003B: "sent_representing_search_key", 0x003D: "subject_prefix", 0x003F: "received_by_entryid", 0x0040: "received_by_name",
+    0x0041: "sent_representing_entryid", 0x0042: "sent_representing_name", 0x0043: "rcvd_representing_entryid",
+    0x0044: "rcvd_representing_name", 0x004F: "reply_recipient_entries", 0x0050: "reply_recipient_names", 0x0051: "received_by_search_key",
+    0x0052: "rcvd_representing_search_key", 0x0057: "message_to_me", 0x0058: "message_cc_me", 0x0064: "sent_representing_addrtype",
+    0x0065: "sent_representing_email_address", 0x0070: "conversation_topic", 0x0071: "conversation_index", 0x0075: "received_by_addrtype",
+    0x0076: "received_by_email_address", 0x007D: "transport_message_headers", 0x0C15: "recipient_type", 0x0C17: "reply_requested",
+    0x0C19: "sender_entryid", 0x0C1A: "sender_name", 0x0C1D: "sender_search_key", 0x0C1E: "sender_addrtype",
+    0x0C1F: "sender_email_address", 0x0E01: "delete_after_submit", 0x0E02: "display_bcc", 0x0E03: "display_cc", 0x0E04: "display_to",
+    0x0E06: "message_delivery_time", 0x0E07: "message_flags", 0x0E08: "message_size", 0x0E17: "message_status",
+    0x0E1B: "has_attachments", 0x0E1D: "normalized_subject", 0x0E1F: "rtf_in_sync", 0x0E20: "attach_size", 0x0E21: "attach_num",
+    0x0E28: "primary_send_account", 0x0E29: "next_send_account", 0x0FF4: "access", 0x0FF7: "access_level", 0x0FF9: "record_key",
+    0x0FFE: "object_type", 0x0FFF: "entryid", 0x1000: "body", 0x1009: "rtf_compressed", 0x1013: "html", 0x1035: "internet_message_id",
+    0x1039: "internet_references", 0x1042: "in_reply_to_id", 0x1043: "list_help", 0x1044: "list_subscribe", 0x1045: "list_unsubscribe",
+    0x1080: "icon_index", 0x1081: "last_verb_executed", 0x1082: "last_verb_execution_time", 0x1090: "flag_status",
+    0x10F4: "attr_hidden", 0x10F6: "attr_readonly", 0x3001: "display_name", 0x3002: "addrtype", 0x3003: "email_address",
+    0x3007: "creation_time", 0x3008: "last_modification_time", 0x300B: "search_key", 0x3701: "attach_data", 0x3702: "attach_encoding",
+    0x3703: "attach_extension", 0x3704: "attach_filename", 0x3705: "attach_method", 0x3707: "attach_long_filename",
+    0x3708: "attach_pathname", 0x3709: "attach_rendering", 0x370A: "attach_tag", 0x370B: "rendering_position",
+    0x370E: "attach_mime_tag", 0x3712: "attach_content_id", 0x3713: "attach_content_location", 0x3714: "attach_flags",
+    0x3716: "attach_content_disposition", 0x3900: "display_type", 0x39FE: "smtp_address", 0x39FF: "display_name_printable",
+    0x3A00: "account", 0x3A20: "transmittable_display_name", 0x3FDE: "internet_cpid", 0x3FF1: "message_locale_id",
+    0x3FF8: "creator_name", 0x3FFA: "last_modifier_name", 0x3FFD: "message_codepage", 0x4022: "creator_entryid",
+    0x5D01: "sender_smtp_address", 0x5D02: "sent_representing_smtp_address", 0x5FF6: "recipient_display_name",
+    0x5FF7: "recipient_entryid", 0x5FFD: "recipient_flags", 0x5FDF: "recipient_order", 0x7FFA: "attachment_link_id",
+    0x7FFD: "attachment_flags", 0x7FFE: "attachment_hidden", 0x7FFF: "attachment_contact_photo", 0x8000: "named_0x8000"}
+PS = {"00020329-0000-0000-C000-000000000046": "PS_PUBLIC_STRINGS", "00062008-0000-0000-C000-000000000046": "PSETID_Common",
+      "00062004-0000-0000-C000-000000000046": "PSETID_Address", "00062002-0000-0000-C000-000000000046": "PSETID_Appointment",
+      "00062003-0000-0000-C000-000000000046": "PSETID_Task", "0006200A-0000-0000-C000-000000000046": "PSETID_Log",
+      "0006200B-0000-0000-C000-000000000046": "PSETID_Note", "00020386-0000-0000-C000-000000000046": "PS_INTERNET_HEADERS",
+      "6ED8DA90-450B-101B-98DA-00AA003F1305": "PSETID_Meeting", "00062040-0000-0000-C000-000000000046": "PSETID_Sharing",
+      "00020328-0000-0000-C000-000000000046": "PS_MAPI", "41F28F13-83F4-4114-A584-EEDB5A6B0BFF": "PSETID_Messaging",
+      "71035549-0739-4DCB-9163-00F0580DBBDF": "PSETID_UnifiedMessaging", "23239608-685D-4732-9C55-4C95CB4E8E33": "PSETID_XmlExtractedEntities"}
+RECIPIENT_TYPE = {0: "originator", 1: "to", 2: "cc", 3: "bcc"}
+ATTACH_METHOD = {0: "none", 1: "by_value", 2: "by_reference", 3: "by_ref_resolve", 4: "by_ref_only", 5: "embedded_message", 6: "ole", 7: "by_webreference"}
+
+
+class RtfCompressedError(ValueError):
+    pass
+
+
+def lzfu_crc(data: bytes) -> int:
+    import zlib
+    return zlib.crc32(data, 0xFFFFFFFF) ^ 0xFFFFFFFF
+
+
+def decompress_rtf(data: bytes, max_out: int | None = None) -> tuple[bytes, dict]:
+    """[MS-OXRTFCP] compressed RTF (LZFu, or MELA = stored). -> (rtf bytes, header info)."""
+    if len(data) < 16:
+        raise RtfCompressedError("compressed RTF shorter than its 16-byte header")
+    comp, raw, magic, crc = struct.unpack_from("<IIII", data, 0)
+    info = {"comp_size": comp, "raw_size": raw, "type": {0x75465A4C: "LZFu", 0x414C454D: "MELA"}.get(magic, f"{magic:#010x}"), "crc": f"{crc:08x}"}
+    body = data[16:4 + comp] if comp + 4 <= len(data) else data[16:]
+    if comp + 4 > len(data):
+        info["truncated"] = True
+    if magic == 0x414C454D:
+        return body[:raw], info
+    if magic != 0x75465A4C:
+        raise RtfCompressedError(f"unknown compressed RTF type {magic:#010x}")
+    info["crc_ok"] = lzfu_crc(body) == crc
+    cap = budget.inflate_cap(max_out, floor=raw)
+    d = bytearray(4096)
+    d[:len(LZFU_INIT)] = LZFU_INIT
+    w = len(LZFU_INIT)
+    out = bytearray()
+    p, n = 0, len(body)
+    done = False
+    while p < n and not done:
+        ctrl = body[p]
+        p += 1
+        for bit in range(8):
+            if p >= n:
+                break
+            if ctrl & (1 << bit):
+                if p + 1 >= n:
+                    p = n
+                    break
+                ref = (body[p] << 8) | body[p + 1]
+                p += 2
+                off, ln_ = ref >> 4, (ref & 15) + 2
+                if off == w:
+                    done = True
+                    break
+                for i in range(ln_):
+                    c = d[(off + i) & 0xFFF]
+                    out.append(c)
+                    d[w] = c
+                    w = (w + 1) & 0xFFF
+            else:
+                c = body[p]
+                p += 1
+                out.append(c)
+                d[w] = c
+                w = (w + 1) & 0xFFF
+            if len(out) >= cap:
+                info["budget_hit"] = True
+                done = True
+                break
+    budget.charge(len(out))
+    info["end_marker"] = done and not info.get("budget_hit")
+    if len(out) != raw:
+        info["size_mismatch"] = len(out)
+    return bytes(out[:max(raw, 0)] if raw and len(out) > raw else out), info
+
+
+
+
+def _guid(b: bytes) -> str:
+    from ..cfb import clsid_str
+    return clsid_str(b) if len(b) == 16 else b.hex()
+
+
+def _filetime(v: int):
+    from ..cfb import filetime
+    return filetime(v)
+
+
+def _typed(by: dict):
+    """Property getter that only returns values of the expected Python types (type bits may be corrupted)."""
+    def val(pid, *types):
+        v = (by.get(pid) or {}).get("value")
+        if types and not isinstance(v, types):
+            return None
+        if types and isinstance(v, bool) and bool not in types:
+            return None
+        return v
+    return val
+
+
+class MsgReader:
+    def __init__(self, data: bytes, rep: Report, opts, path: str):
+        from ..cfb import open_cfb
+        self.cf = open_cfb(data)
+        self.rep, self.opts, self.path = rep, opts, path
+        for w in self.cf.warnings:
+            rep.warn(w)
+        self.by_parent: dict = {}
+        for e in self.cf.walk():
+            parent = "/".join(e.path[:-1])
+            self.by_parent.setdefault(parent, []).append(e)
+        self.used_streams: set = set()
+        self.children_n = 0
+        self.named = self.nameid()
+
+    def streams(self, storage: str) -> dict:
+        return {e.name: e for e in self.by_parent.get(storage, [])}
+
+    def read(self, e) -> bytes:
+        self.used_streams.add("/".join(e.path))
+        return self.cf.read(e)
+
+    # ---------------------------------------------------------------- named properties
+    def nameid(self) -> dict:
+        st = self.streams("__nameid_version1.0")
+        if not st:
+            return {}
+        g = self.read(st["__substg1.0_00020102"]) if "__substg1.0_00020102" in st else b""
+        ent = self.read(st["__substg1.0_00030102"]) if "__substg1.0_00030102" in st else b""
+        strs = self.read(st["__substg1.0_00040102"]) if "__substg1.0_00040102" in st else b""
+        for e in self.by_parent.get("__nameid_version1.0", []):
+            self.used_streams.add("/".join(e.path))
+        out = {}
+        for i in range(0, len(ent) - 7, 8):
+            nid, meta = struct.unpack_from("<II", ent, i)
+            kind = meta & 1
+            gi = (meta >> 1) & 0x7FFF
+            idx = meta >> 16
+            guid = {1: "PS_MAPI", 2: "PS_PUBLIC_STRINGS"}.get(gi)
+            if guid is None and gi >= 3:
+                gb = g[(gi - 3) * 16:(gi - 2) * 16]
+                gs = _guid(gb)
+                guid = PS.get(gs, gs)
+            rec = {"guid": guid}
+            if kind == 0:
+                rec["lid"] = f"0x{nid:04X}"
+            else:
+                if nid + 4 <= len(strs):
+                    ln_ = struct.unpack_from("<I", strs, nid)[0]
+                    rec["name"] = strs[nid + 4:nid + 4 + ln_].decode("utf-16-le", "replace")
+            out[0x8000 + idx] = rec
+        return out
+
+    # ---------------------------------------------------------------- properties
+    def props(self, storage: str, header: int) -> dict:
+        st = self.streams(storage)
+        pe = st.get("__properties_version1.0")
+        out: dict = {}
+        cp = None
+        raw = self.read(pe) if pe is not None else b""
+        fixed = {}
+        hdr = {}
+        if raw:
+            if header == 32 and len(raw) >= 32:
+                hdr = dict(zip(("next_recipient_id", "next_attachment_id", "recipient_count", "attachment_count"), struct.unpack_from("<IIII", raw, 8)))
+            elif header == 24 and len(raw) >= 24:
+                hdr = dict(zip(("next_recipient_id", "next_attachment_id", "recipient_count", "attachment_count"), struct.unpack_from("<IIII", raw, 8)))
+            for i in range(header, len(raw) - 15, 16):
+                if len(fixed) >= MAX_PROPS:
+                    budget.note(self.rep, "MAPI properties per object", MAX_PROPS)
+                    break
+                tag, flags = struct.unpack_from("<II", raw, i)
+                fixed[tag] = (flags, raw[i + 8:i + 16])
+        for tag, (flags, v) in fixed.items():
+            pid, pt = tag >> 16, tag & 0xFFFF
+            if pt in (0x001E, 0x001F, 0x0102, 0x000D, 0x0048) or pt & 0x1000:
+                continue  # value lives in a stream
+            out[tag] = {"value": self._fixed(pt, v), "flags": flags}
+        if 0x3FFD0003 in out:
+            cp = out[0x3FFD0003]["value"]
+        elif 0x3FDE0003 in out:
+            cp = out[0x3FDE0003]["value"]
+        enc = norm_charset(f"cp{cp}" if cp and cp not in (65001, 1200) else ("utf-8" if cp == 65001 else None)) or "cp1252"
+        self.codepage = enc
+        for name, e in st.items():
+            m = re.match(r"^__substg1\.0_([0-9A-Fa-f]{4})([0-9A-Fa-f]{4})(?:-([0-9A-Fa-f]{8}))?$", name)
+            if not m:
+                continue
+            pid, pt = int(m.group(1), 16), int(m.group(2), 16)
+            tag = (pid << 16) | pt
+            if e.type != 2:  # storage: embedded object (0x000D)
+                out.setdefault(tag, {"value": {"storage": "/".join(e.path)}, "flags": fixed.get(tag, (0, b""))[0]})
+                continue
+            b = self.read(e)
+            if m.group(3):
+                lst = out.setdefault(tag, {"value": [], "flags": fixed.get(tag, (0, b""))[0], "multi": True})
+                if isinstance(lst["value"], list):
+                    lst["value"].append(self._var(pt & 0x0FFF, b, enc))
+                continue
+            if pt & 0x1000:
+                if pt in (0x101E, 0x101F, 0x1102, 0x1048):
+                    # the length stream of a multi-valued variable property: values are the -NNNNNNNN streams
+                    out.setdefault(tag, {"value": [], "flags": fixed.get(tag, (0, b""))[0], "multi": True})
+                else:
+                    sz = {0x1002: 2, 0x1003: 4, 0x1004: 4, 0x1005: 8, 0x1006: 8, 0x1007: 8, 0x1014: 8, 0x1040: 8, 0x1048: 16}.get(pt, 0)
+                    vals = [self._fixed(pt & 0x0FFF, b[i:i + sz].ljust(8, b"\0")) if sz <= 8 else _guid(b[i:i + 16])
+                            for i in range(0, len(b) - sz + 1, sz)] if sz else []
+                    out[tag] = {"value": vals, "flags": fixed.get(tag, (0, b""))[0], "multi": True}
+                continue
+            out[tag] = {"value": self._var(pt, b, enc), "flags": fixed.get(tag, (0, b""))[0]}
+        named = {}
+        res = {}
+        for tag, rec in out.items():
+            pid, pt = tag >> 16, tag & 0xFFFF
+            key = PROP_NAMES.get(pid)
+            if pid >= 0x8000:
+                nm = self.named.get(pid)
+                if nm:
+                    rec["named"] = nm
+                    named[f"{nm['guid']}:{nm.get('name') or nm.get('lid')}"] = rec["value"]
+                key = f"{nm['guid']}:{nm.get('name') or nm.get('lid')}" if nm else f"named_{pid:04X}"
+            res[f"{tag:08X}"] = {"name": key or f"0x{pid:04X}", "type": PROP_TYPES.get(pt & 0x0FFF, f"0x{pt:04X}") + ("[]" if pt & 0x1000 else ""), **rec}
+        return {"header": hdr, "properties": res, "named": named, "_by_id": {int(k, 16) >> 16: v for k, v in res.items()}}
+
+    def _fixed(self, pt, v: bytes):
+        try:
+            if pt == 0x0002:
+                return struct.unpack_from("<h", v)[0]
+            if pt == 0x0003:
+                return struct.unpack_from("<i", v)[0]
+            if pt == 0x0004:
+                return struct.unpack_from("<f", v)[0]
+            if pt == 0x0005:
+                return struct.unpack_from("<d", v)[0]
+            if pt == 0x0006:
+                return struct.unpack_from("<q", v)[0] / 10000
+            if pt == 0x0007:
+                import datetime as _dt
+                d = struct.unpack_from("<d", v)[0]
+                try:
+                    return (_dt.datetime(1899, 12, 30) + _dt.timedelta(days=d)).isoformat()
+                except (OverflowError, ValueError):
+                    return d
+            if pt == 0x000A:
+                return f"0x{struct.unpack_from('<I', v)[0]:08X}"
+            if pt == 0x000B:
+                return bool(struct.unpack_from("<H", v)[0])
+            if pt == 0x0014:
+                return struct.unpack_from("<q", v)[0]
+            if pt == 0x0040:
+                return _filetime(struct.unpack_from("<Q", v)[0])
+            if pt == 0x0001:
+                return None
+        except struct.error:
+            pass
+        return {"raw_hex": v.hex()}
+
+    def _var(self, pt, b: bytes, enc: str):
+        if pt == 0x001F:
+            return b.decode("utf-16-le", "replace").rstrip("\0")
+        if pt == 0x001E:
+            return b.split(b"\0")[0].decode(enc, "replace")
+        if pt == 0x0048:
+            return _guid(b[:16])
+        return b  # binary -> Blob via jsonable
+
+    # ---------------------------------------------------------------- objects
+    def message(self, storage: str, depth: int = 0) -> dict:
+        p = self.props(storage, 32 if depth == 0 else 24)
+        by = p.pop("_by_id")
+        val = _typed(by)
+        msg = {"storage": storage or "/", "properties": p["properties"], "property_header": p["header"]}
+        if p["named"]:
+            msg["named_properties"] = p["named"]
+        recips, atts = [], []
+        for e in sorted(self.by_parent.get(storage, []), key=lambda x: x.name):
+            sub = "/".join(e.path)
+            if e.type == 1 and e.name.startswith("__recip_version1.0_"):
+                rp = self.props(sub, 8)
+                rb = rp.pop("_by_id")
+                rv = _typed(rb)
+                rt = rv(0x0C15, int)
+                recips.append({"storage": sub, "type": RECIPIENT_TYPE.get(rt, rt), "name": rv(0x3001, str) or rv(0x5FF6, str),
+                               "email": rv(0x39FE, str) or rv(0x3003, str), "addrtype": rv(0x3002, str), "properties": rp["properties"]})
+            elif e.type == 1 and e.name.startswith("__attach_version1.0_"):
+                atts.append(self.attachment(sub, depth))
+        msg["recipients"] = recips
+        msg["attachments"] = atts
+        env = {"message_class": val(0x001A, str), "subject": val(0x0037, str), "from": [], "to": [], "cc": [], "bcc": []}
+        sname, semail = val(0x0C1A, str) or val(0x0042, str), val(0x5D01, str) or val(0x0C1F, str) or val(0x0065, str)
+        if sname or semail:
+            env["from"] = [fmt_addr({"name": sname or "", "address": semail if isinstance(semail, str) else ""})]
+        for r in recips:
+            if r["type"] in ("to", "cc", "bcc"):
+                env[r["type"]].append(fmt_addr({"name": r["name"] or "", "address": r["email"] or ""}))
+        for k, pid in (("display_to", 0x0E04), ("display_cc", 0x0E03), ("display_bcc", 0x0E02)):
+            if val(pid, str) and not env[k.split("_")[1]]:
+                env[k.split("_")[1]] = [x.strip() for x in val(pid, str).split(";") if x.strip()]
+        d = val(0x0039, str) or val(0x0E06, str) or val(0x3007, str)
+        if d:
+            env["date"] = d
+            env["date_utc"] = d
+        for k, pid in (("message_id", 0x1035), ("in_reply_to", 0x1042), ("references", 0x1039), ("conversation_topic", 0x0070),
+                       ("importance", 0x0017), ("sensitivity", 0x0036)):
+            if val(pid, str, int) not in (None, ""):
+                env[k] = val(pid, str, int)
+        kw = p["named"].get("PS_PUBLIC_STRINGS:Keywords")
+        if kw:
+            env["categories"] = [str(x) for x in kw] if isinstance(kw, list) else [str(kw)]
+        msg["envelope"] = {k: v for k, v in env.items() if v not in (None, [], "")}
+        hdrs = val(0x007D, str)
+        if isinstance(hdrs, str) and hdrs.strip():
+            hb = hdrs.encode("utf-8")
+            h, _, _ = parse_header_block(hb, 0, len(hb))
+            msg["transport_headers"] = finish_headers(h)
+        # bodies
+        bodies = []
+        body = val(0x1000, str, bytes)
+        if isinstance(body, bytes):
+            body = body.decode(self.codepage, "replace")
+        if isinstance(body, str) and body.strip():
+            bodies.append({"path": "PR_BODY", "type": "plain", "text": body.replace("\r\n", "\n").rstrip("\0"), "message": storage})
+        html = val(0x1013, str, bytes)
+        if html:
+            cp = val(0x3FDE, int)
+            hb = html if isinstance(html, bytes) else html.encode("utf-8")
+            doc = html_bytes_to_markdown(hb, f"cp{cp}" if isinstance(cp, int) and cp not in (65001, 1200) else ("utf-8" if cp == 65001 else None))
+            md = doc.pop("markdown")
+            doc.pop("truncated", None)
+            msg["html"] = doc
+            bodies.append({"path": "PR_HTML", "type": "html", "text": md, "doc": doc, "message": storage})
+        rtfc = val(0x1009, bytes)
+        if isinstance(rtfc, bytes) and rtfc:
+            try:
+                rtf, info = decompress_rtf(rtfc)
+                msg["rtf_compressed"] = info
+                if info.get("crc_ok") is False:
+                    self.rep.warn(f"{storage or '/'}: compressed RTF CRC mismatch")
+                from .rtf import RtfDoc, doc_markdown
+                rd = RtfDoc(rtf, self.rep).run()
+                if rd.html is not None:
+                    from ..htmlmd import html_to_markdown
+                    hd = html_to_markdown("".join(rd.html))
+                    md = hd.pop("markdown")
+                    hd.pop("truncated", None)
+                    bodies.append({"path": "PR_RTF_COMPRESSED (HTML)", "type": "html", "text": md, "doc": hd, "message": storage})
+                else:
+                    bodies.append({"path": "PR_RTF_COMPRESSED", "type": "rtf", "text": doc_markdown(rd), "message": storage})
+                ch = self.child(rtf, f"{(storage + '/') if storage else ''}body.rtf")
+                if ch:
+                    msg["rtf_compressed"]["child"], msg["rtf_compressed"]["detected"] = ch
+            except RtfCompressedError as ex:
+                msg["rtf_compressed"] = {"error": str(ex)}
+                self.rep.warn(f"{storage or '/'}: {ex}")
+        msg["bodies"] = [{"path": b["path"], "type": b["type"], "chars": len(b["text"])} for b in bodies]
+        msg["_bodies"] = bodies
+        return msg
+
+    def child(self, data: bytes, name: str):
+        from .containers import convert_child
+        ch = convert_child(data, f"{self.path}!/{name}", self.opts)
+        self.rep.children.append(ch)
+        return len(self.rep.children) - 1, ch.format_id
+
+    def attachment(self, storage: str, depth: int) -> dict:
+        p = self.props(storage, 8)
+        by = p.pop("_by_id")
+        val = _typed(by)
+        method = val(0x3705, int)
+        name = val(0x3707, str) or val(0x3704, str) or val(0x3001, str) or storage.rsplit("_", 1)[-1]
+        a = {"storage": storage, "filename": name, "method": ATTACH_METHOD.get(method, method), "mime_type": val(0x370E, str),
+             "content_id": val(0x3712, str), "hidden": val(0x7FFE, bool), "size": val(0x0E20, int), "properties": p["properties"]}
+        data = val(0x3701, bytes, dict)
+        if isinstance(data, bytes):
+            safe = re.sub(r"[\\/\x00-\x1f]", "_", str(name))[:200] or "attachment"
+            r = self.child(data, f"{storage}/{safe}")
+            a["child"], a["detected"] = r
+            a["bytes"] = len(data)
+        elif isinstance(data, dict) and data.get("storage"):
+            sub = data["storage"]
+            if method == 5 or self.streams(sub).get("__properties_version1.0") is not None:
+                if depth + 1 >= MAX_MSG_DEPTH:
+                    budget.note(self.rep, "embedded message depth", MAX_MSG_DEPTH, kept="streams listing")
+                else:
+                    a["embedded_message"] = self.message(sub, depth + 1)
+                    a["detected"] = "message"
+            else:  # OLE storage: convert its streams (Ole10Native package payload unwrapped)
+                a["ole_streams"] = []
+                for e in self.cf.walk():
+                    if e.type == 2 and "/".join(e.path).startswith(sub + "/"):
+                        b = self.read(e)
+                        rec = {"path": "/".join(e.path), "size": len(b)}
+                        if e.name == "\x01Ole10Native" and len(b) > 4:
+                            from .rtf import ole1_package
+                            pk = ole1_package(b[4:])
+                            payload = pk.pop("_data", None)
+                            rec["package"] = pk
+                            if payload:
+                                rec["child"], rec["detected"] = self.child(payload, f"{storage}/{pk.get('label') or 'package.bin'}")
+                        else:
+                            rec["child"], rec["detected"] = self.child(b, f"{storage}/{e.name.strip(chr(1))}")
+                        a["ole_streams"].append(rec)
+                        if "child" in rec and ("package" in rec or "child" not in a):
+                            a["child"], a["detected"] = rec["child"], rec["detected"]
+        return {k: v for k, v in a.items() if v is not None}
+
+
+def looks_like_msg_cfb(head: bytes) -> bool:
+    return head[:8] == bytes.fromhex("d0cf11e0a1b11ae1") and "__substg1.0_".encode("utf-16-le") in head
+
+
+def _msg_flat_attachments(msg, out=None, prefix=""):
+    out = [] if out is None else out
+    for a in msg.get("attachments", []):
+        out.append({"filename": a.get("filename"), "size": a.get("bytes") or a.get("size") or 0, "detected": a.get("detected") or
+                    ("embedded message" if a.get("embedded_message") else a.get("method")), **({"child": a["child"]} if "child" in a else {})})
+    return out
+
+
+def msg_markdown(msg: dict, heading: str = "") -> str:
+    bodies = msg.get("_bodies", [])
+    md = message_markdown({"envelope": msg["envelope"], "body": {}}, [dict(b, message="") for b in bodies], _msg_flat_attachments(msg), heading)
+    if msg["envelope"].get("message_class") and msg["envelope"]["message_class"] != "IPM.Note":
+        md = f"**Class:** {esc(msg['envelope']['message_class'])}  \n" + md
+    for a in msg.get("attachments", []):
+        if a.get("embedded_message"):
+            inner = msg_markdown(a["embedded_message"])
+            md += "\n\n> **Attached message (" + esc(a.get("filename", "")) + ")**\n" + "\n".join("> " + l if l else ">" for l in inner.split("\n"))
+    return md
+
+
+def _strip_private(msg):
+    msg.pop("_bodies", None)
+    for a in msg.get("attachments", []):
+        if a.get("embedded_message"):
+            _strip_private(a["embedded_message"])
+
+
+@register
+class MsgConverter:
+    id = "msg"
+    name = "Outlook message (.msg)"
+    extensions = (".msg", ".oft")
+    description = ("Outlook .msg/.oft (MAPI properties on the own CFB reader): subject/sender/recipients/dates, plain/HTML/compressed-RTF "
+                   "bodies (LZFu + HTML de-encapsulation), named properties, transport headers, attachments + embedded messages as children.")
+
+    def sniff(self, head, path):
+        if looks_like_msg_cfb(head):
+            return 0.9
+        if head[:8] == bytes.fromhex("d0cf11e0a1b11ae1") and path.lower().endswith(self.extensions):
+            return 0.65  # beats the generic CFB view (0.6 + hint); convert() falls back to it if this is not a message
+        return 0.0
+
+    def convert(self, data, path, opts) -> Report:
+        rep = Report(self.id, self.name)
+        from ..cfb import CFBError
+        try:
+            r = MsgReader(data, rep, opts, path)
+        except CFBError as ex:  # header/directory unusable: keep every byte via the generic view (strings incl. UTF-16)
+            from ..registry import get
+            grep_ = get("generic").convert(data, path, opts)
+            grep_.warn(f"damaged compound file, message structure unavailable: {ex}")
+            return grep_
+        names = {e.name for e in r.by_parent.get("", [])}
+        if "__properties_version1.0" not in names and not any(n.startswith("__substg1.0_") for n in names):
+            from ..registry import get
+            crep = get("cfb").convert(data, path, opts)  # no MAPI streams at the root: the CFB view never dispatches back
+            crep.warn("not an Outlook message (no MAPI property streams); shown as a generic compound file")
+            return crep
+        msg = r.message("")
+        env = msg["envelope"]
+        md = msg_markdown(msg)
+        _strip_private(msg)
+        streams = []
+        for e in r.cf.walk():
+            if e.type == 2:
+                p = "/".join(e.path)
+                rec = {"path": p, "size": e.size, "decoded": p in r.used_streams}
+                if p not in r.used_streams:
+                    rec["raw"] = Blob(r.cf.read(e), None, p, "stream not decoded")
+                    rep.unparsed.append(rec["raw"])
+                streams.append(rec)
+        rep.data = {"cfb_header": r.cf.header, "message": msg, "named_property_map": {f"0x{k:04X}": v for k, v in r.named.items()},
+                    "streams": streams}
+        cls = env.get("message_class") or ""
+        kind = {"IPM.Note": "mail", "IPM.Appointment": "appointment", "IPM.Contact": "contact", "IPM.Task": "task",
+                "IPM.StickyNote": "note", "IPM.Activity": "journal"}.get(cls.split(".SMIME")[0], "item")
+        if cls.startswith(("REPORT.", "IPM.Schedule.Meeting")):
+            kind = "report" if cls.startswith("REPORT.") else "meeting"
+        rep.summary = {k: v for k, v in {"kind": kind, "message_class": cls or None, "subject": env.get("subject"), "from": env.get("from") or None,
+                                         "to": env.get("to") or None, "cc": env.get("cc") or None, "date": env.get("date"),
+                                         "attachments": len(msg["attachments"]), "recipients": len(msg["recipients"]),
+                                         "bodies": [b["path"] for b in msg["bodies"]] or None,
+                                         "properties": len(msg["properties"])}.items() if v not in (None, "")}
+        rep.markdown_sections.append(("Message", md))
+        if msg["recipients"]:
+            rep.markdown_sections.append(("Recipients", table([{k: x.get(k) for k in ("type", "name", "email", "addrtype")} for x in msg["recipients"]], opts)))
+        if msg["attachments"]:
+            rep.markdown_sections.append(("Attachments", table([{k: a.get(k) for k in ("filename", "method", "mime_type", "bytes", "detected", "child")}
+                                                                for a in msg["attachments"]], opts)))
+        rows = [{"tag": k, "name": v["name"], "type": v["type"], "value": (v["value"] if not isinstance(v["value"], (bytes, list, dict)) else
+                 (f"{len(v['value'])} bytes" if isinstance(v["value"], bytes) else str(v["value"])[:200]))} for k, v in msg["properties"].items()]
+        for row in rows:
+            if isinstance(row["value"], str) and len(row["value"]) > 300:
+                row["value"] = row["value"][:300] + "…"
+        rep.markdown_sections.append(("MAPI properties", table(rows, opts)))
+        if msg.get("transport_headers"):
+            rep.markdown_sections.append(("Transport headers", table([{"name": h["name"], "value": h.get("decoded", h["value"])[:400]} for h in msg["transport_headers"]], opts)))
         rep._md_skip_full = True
         return rep
