@@ -19,6 +19,7 @@ import statistics
 import xml.etree.ElementTree as ET
 from collections import Counter, OrderedDict
 
+from .. import budget
 from ..core import Report, decode_text
 from ..markdown import esc, table
 from ..registry import register
@@ -182,6 +183,72 @@ def schema(value, root: str = "$") -> list[dict]:
     return out
 
 
+MAX_NESTING = 200  # deeper JSON/XML trees are kept as text only (recursive walkers + renderers stay bounded)
+
+
+def _shape(v, text_len: int = 0, max_depth: int = MAX_NESTING):
+    """(depth, expanded_nodes, problem) of a parsed value / ElementTree element, iterative and memoised by
+    identity so YAML alias bombs (shared sub-trees) and alias cycles are measured without expanding them.
+    problem: None, "cycle", "depth" or "expansion" (more expanded nodes than a plain tree of that text could have)."""
+    max_nodes = max(2_000_000, 2 * text_len)
+
+    def kids(x):
+        if isinstance(x, dict):
+            return list(x.values())
+        if isinstance(x, (list, tuple)):
+            return list(x)
+        if isinstance(x, ET.Element):
+            return list(x)
+        return None
+    memo: dict = {}
+    onpath: set = set()
+    alive = []
+    stack = [(v, False)]
+    while stack:
+        x, done = stack.pop()
+        ks = kids(x)
+        if ks is None:
+            continue
+        i = id(x)
+        if done:
+            d, n = 1, 1
+            for k in ks:
+                kd, kn = memo.get(id(k), (1, 1)) if kids(k) is not None else (1, 1)
+                d = max(d, kd + 1)
+                n += kn
+            memo[i] = (d, n)
+            onpath.discard(i)
+            if d > max_depth:
+                return d, n, "depth"
+            if n > max_nodes:
+                return d, n, "expansion"
+            continue
+        if i in memo:
+            continue
+        if i in onpath:
+            return len(onpath), len(memo), "cycle"
+        onpath.add(i)
+        alive.append(x)
+        stack.append((x, True))
+        if len(onpath) > max_depth:
+            return len(onpath), len(memo), "depth"
+        for k in ks:
+            if kids(k) is not None and id(k) not in memo:
+                stack.append((k, False))
+    d, n = memo.get(id(v), (1, 1))
+    return d, n, None
+
+
+def _too_deep(rep, kind: str, text: str, lang: str, depth=None, problem: str = "depth") -> Report:
+    what = {"depth": f"{kind} nesting depth", "cycle": f"{kind} alias cycle (self-referencing value)",
+            "expansion": f"{kind} expanded size (alias/reference amplification)"}[problem]
+    limit = MAX_NESTING if problem == "depth" else "acyclic" if problem == "cycle" else max(2_000_000, 2 * len(text))
+    budget.note(rep, what, limit, **({"measured": depth} if depth else {}), kept="full text in data.text; tree not built")
+    rep.summary["valid"] = rep.summary.get("valid", None)
+    _content_section(rep, text, lang)
+    return rep
+
+
 def _tagged(v):
     """Make TOML/YAML values JSON-safe while keeping their type (datetimes tagged)."""
     if isinstance(v, dict):
@@ -253,7 +320,7 @@ class JsonConverter(_Base):
             try:
                 json.loads(txt)
                 return 0.75
-            except ValueError:
+            except (ValueError, RecursionError):
                 pass
         return 0.5
 
@@ -264,12 +331,18 @@ class JsonConverter(_Base):
         dups: list = []
         try:
             value = json.loads(text, object_pairs_hook=_json_pairs(dups))
+        except RecursionError:
+            rep.summary["valid"] = None
+            return _too_deep(rep, "JSON", text, "json")
         except json.JSONDecodeError as e:
             rep.summary["valid"] = False
             _err(rep, self.id, f"JSON syntax error: {e.msg}", text, e.lineno, e.colno, e.pos)
             _content_section(rep, text, "json")
             return rep
         rep.summary["valid"] = True
+        dep, _, prob = _shape(value, len(text))
+        if prob:
+            return _too_deep(rep, "JSON", text, "json", dep, prob)
         rep.summary["root_type"] = _tname(value)
         if isinstance(value, dict):
             rep.summary["top_level_keys"] = list(value)[:200]
@@ -306,13 +379,13 @@ class JsonLinesConverter(_Base):
             try:
                 json.loads(l)
                 ok += 1
-            except ValueError:
+            except (ValueError, RecursionError):
                 pass
         if ok == min(len(lines), 50):
             try:  # a single multi-line JSON document is JSON, not JSONL
                 json.loads(txt)
                 return 0.0
-            except ValueError:
+            except (ValueError, RecursionError):
                 return 0.8
         return 0.3 if _ext(path) in self.extensions else 0.0
 
@@ -325,7 +398,14 @@ class JsonLinesConverter(_Base):
             if not line.strip():
                 continue
             try:
-                records.append({"line": n, "value": json.loads(line)})
+                val = json.loads(line)
+                if _shape(val, len(line))[2]:
+                    raise RecursionError
+                records.append({"line": n, "value": val})
+            except RecursionError:
+                bad += 1
+                budget.note(rep, "JSON nesting depth", MAX_NESTING, line=n, kept="line text as raw")
+                records.append({"line": n, "error": "nesting deeper than the budget", "raw": line})
             except json.JSONDecodeError as e:
                 bad += 1
                 _err(rep, self.id, f"JSON syntax error: {e.msg}", text, n, e.colno)
@@ -421,6 +501,9 @@ class XmlConverter(_Base):
             _content_section(rep, text, "xml")
             return rep
         rep.summary["well_formed"] = True
+        dep, _, prob = _shape(root, len(text))
+        if prob:
+            return _too_deep(rep, "XML element", text, "xml", dep, prob)
         doctype = re.search(r"<!DOCTYPE[^>\[]*(\[.*?\])?\s*>", text, re.S)
         if doctype:
             rep.summary["doctype"] = doctype.group(0)[:500]
@@ -683,6 +766,11 @@ class TomlConverter(_Base):
             return rep
         try:
             value = tomllib.loads(text)
+            dep, _, prob = _shape(value, len(text))
+            if prob:
+                return _too_deep(rep, "TOML", text, "toml", dep, prob)
+        except RecursionError:
+            return _too_deep(rep, "TOML", text, "toml")
         except tomllib.TOMLDecodeError as e:
             rep.summary["valid"] = False
             ln, col = getattr(e, "lineno", None), getattr(e, "colno", None)
@@ -745,7 +833,14 @@ class YamlConverter(_Base):
         rep.summary["parser"] = "PyYAML safe_load_all" if _yaml else "outline only (PyYAML not installed)"
         if _yaml is not None:
             try:
-                docs = list(_yaml.safe_load_all(text))
+                try:
+                    docs = list(_yaml.safe_load_all(text))
+                except RecursionError:
+                    return _too_deep(rep, "YAML", text, "yaml")
+                dep, _, prob = _shape(docs, len(text))
+                if prob:
+                    rep.summary.update({"valid": True, "documents": len(docs)})
+                    return _too_deep(rep, "YAML", text, "yaml", dep, prob)
                 rep.summary.update({"valid": True, "documents": len(docs)})
                 rep.data["documents"] = [_tagged(d) for d in docs]
                 sch = schema(docs[0] if len(docs) == 1 else docs, "$" if len(docs) == 1 else "$docs")

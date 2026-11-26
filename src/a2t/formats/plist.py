@@ -32,7 +32,10 @@ from ..core import Blob, Coverage, Report
 from ..registry import register
 
 EPOCH_2001 = _dt.datetime(2001, 1, 1)
-MAX_DEPTH = 512
+MAX_DEPTH = 200  # obj()/decode_at() recurse 2 frames per level: stay far below Python's recursion limit
+# expanded JSON nodes before shared sub-objects (bplist object references used many times = alias bomb) are
+# emitted as references instead of being expanded again
+MAX_EXPANDED = 2_000_000
 
 
 class PlistError(ValueError):
@@ -78,8 +81,23 @@ class _Fill:
 FILL = _Fill()
 
 
-def to_json(v, depth=0):
-    """Typed JSON for a plist value (lossless for every type)."""
+def to_json(v, depth=0, _st=None):
+    """Typed JSON for a plist value (lossless for every type). Shared containers (a bplist object referenced
+    from several places) are expanded at every use until MAX_EXPANDED nodes were written; after that a repeated
+    container becomes {"$shared": n, "note": ...} (n = order of first expansion) so a DAG of 40 objects that
+    expands to 2^40 nodes stays linear. ``to_json.last_budget_hit`` tells whether that happened."""
+    if _st is None:
+        _st = {"n": 0, "seen": {}, "hit": False}
+        out = to_json(v, depth, _st)
+        to_json.last_budget_hit = _st["hit"]
+        return out
+    _st["n"] += 1
+    if isinstance(v, (list, dict, PSet)):
+        k = id(v)
+        if k in _st["seen"] and _st["n"] > MAX_EXPANDED:
+            _st["hit"] = True
+            return {"$shared": _st["seen"][k], "note": "same object as an earlier occurrence; not expanded again (expansion budget)"}
+        _st["seen"].setdefault(k, len(_st["seen"]))
     if depth > MAX_DEPTH:
         return {"$error": "too deep"}
     if isinstance(v, bool) or v is None or isinstance(v, (int, str)):
@@ -100,13 +118,13 @@ def to_json(v, depth=0):
     if isinstance(v, (bytes, bytearray)):
         return Blob(bytes(v))
     if isinstance(v, PSet):
-        return {"$ordered_set" if v.ordered else "$set": [to_json(x, depth + 1) for x in v]}
+        return {"$ordered_set" if v.ordered else "$set": [to_json(x, depth + 1, _st) for x in v]}
     if isinstance(v, list):
-        return [to_json(x, depth + 1) for x in v]
+        return [to_json(x, depth + 1, _st) for x in v]
     if isinstance(v, dict):
         if all(isinstance(k, str) for k in v):
-            return {k: to_json(x, depth + 1) for k, x in v.items()}
-        return {"$dict_pairs": [[to_json(k, depth + 1), to_json(x, depth + 1)] for k, x in v.items()]}
+            return {k: to_json(x, depth + 1, _st) for k, x in v.items()}
+        return {"$dict_pairs": [[to_json(k, depth + 1, _st), to_json(x, depth + 1, _st)] for k, x in v.items()]}
     if v is FILL:
         return {"$fill": True}
     if isinstance(v, _Ref):
@@ -692,6 +710,10 @@ def plist_report(rep: Report, data: bytes, opts, base: int = 0) -> dict | None:
     if ka:
         rep.summary["keyed_archive"] = ka
     rep.data = {"value": to_json(v)}
+    if to_json.last_budget_hit:
+        from .. import budget
+        budget.note(rep, "expanded plist nodes (shared object references)", MAX_EXPANDED,
+                    kept="every object once; repeats as {$shared: n}")
     if r["format"] == "binary":
         cov = r["coverage"]
         rep.summary["objects"] = r["trailer"]["num_objects"]
