@@ -22,6 +22,7 @@ import re
 import struct
 
 from .. import budget, texdecode
+from . import unity_mesh
 from ..core import Blob, Report, partial_convert as _partial
 from ..markdown import esc
 from ..registry import register
@@ -476,7 +477,7 @@ def _flip(rgba, w, h):
     return b"".join(rgba[(h - 1 - y) * s:(h - y) * s] for y in range(h))
 
 
-def _extract(rep, o, v, data_path, big, opts):
+def _extract(rep, o, v, data_path, big, opts, uver=""):
     from .containers import convert_child
     from ..imaging import encode_png_rgba
     cls = o["class"]
@@ -528,6 +529,32 @@ def _extract(rep, o, v, data_path, big, opts):
                 info["raw_data"] = f"kept raw ({w}x{h} exceeds the block-decoder limit of {MAX_BLOCK_DECODE_PIXELS} pixels)"
             if not isinstance(v.get("image data"), Blob) or not v["image data"].data:
                 rep.unparsed.append(Blob(raw, None, f"{label}: texture data ({TEXTURE_FORMATS.get(fmt, fmt)})"))
+    elif cls == "Mesh" and isinstance(v, dict) and ("m_VertexData" in v or "m_CompressedMesh" in v or "m_Vertices" in v):
+        sd, stream = v.get("m_StreamData"), None
+        info = {"kind": "Mesh"}
+        if isinstance(sd, dict) and sd.get("size"):
+            res, how = _resolve(sd.get("path"), data_path)
+            info["stream"] = {"path": sd.get("path"), "offset": sd.get("offset"), "size": sd.get("size"), "resolved": how}
+            if res is not None:
+                stream = res[sd["offset"]:sd["offset"] + sd["size"]]
+                rep.unparsed.append(Blob(stream, None, f"{label}: vertex data (streamed from {sd.get('path')})"))
+        m, obj, csv = unity_mesh.decode_mesh(v, uver, ">" if big else "<", stream)
+        info.update(m)
+        _mesh_children(rep, info, label, obj, csv, data_path, opts)
+    elif cls == "Sprite" and isinstance(v, dict):
+        info = {"kind": "Sprite"}
+        info.update(unity_mesh.sprite_info(v))
+        rd = v.get("m_RD")
+        if isinstance(rd, dict) and ("m_VertexData" in rd or "vertices" in rd):
+            rdv = dict(rd)
+            if "vertices" in rd and isinstance(rd["vertices"], list):   # Unity < 5.6: SpriteVertex list
+                rdv["m_Vertices"] = [x.get("pos") for x in rd["vertices"] if isinstance(x, dict)]
+                if rd["vertices"] and isinstance(rd["vertices"][0], dict) and isinstance(rd["vertices"][0].get("uv"), dict):
+                    rdv["m_UV"] = [x.get("uv") for x in rd["vertices"]]
+            rdv["m_Name"] = label
+            m, obj, csv = unity_mesh.decode_mesh(rdv, uver, ">" if big else "<", None, kind="Sprite")
+            info["mesh"] = m
+            _mesh_children(rep, info["mesh"], label, obj, csv, data_path, opts)
     elif cls == "AudioClip" and isinstance(v, dict):
         info = {"kind": "AudioClip", "channels": v.get("m_Channels"), "frequency": v.get("m_Frequency"),
                 "bits": v.get("m_BitsPerSample"), "length_s": v.get("m_Length"),
@@ -548,6 +575,18 @@ def _extract(rep, o, v, data_path, big, opts):
             info.update(child=len(rep.children), detected=ch.format_id, data_magic=body[:4].hex())
             rep.children.append(ch)
     return info
+
+
+def _mesh_children(rep, info, label, obj, csv, data_path, opts):
+    from .containers import convert_child
+    if obj:
+        ch = convert_child(obj.encode(), f"{data_path}!/{label}.obj", opts)
+        info.update(child=len(rep.children), detected=ch.format_id)
+        rep.children.append(ch)
+    if csv:
+        ch = convert_child(csv.encode(), f"{data_path}!/{label}.vertices.csv", opts)
+        info["vertices_csv_child"] = len(rep.children)
+        rep.children.append(ch)
 
 
 def _al4(x):
@@ -733,7 +772,7 @@ class UnitySerializedConverter:
             if o["path_id"] in container:
                 o["container_path"] = container[o["path_id"]]
             try:
-                info = _extract(rep, o, v, path, big, opts) if isinstance(v, dict) else {}
+                info = _extract(rep, o, v, path, big, opts, h.get("unity_version") or "") if isinstance(v, dict) else {}
             except Exception as ex:  # noqa: BLE001
                 info = {"error": f"{type(ex).__name__}: {ex}"}
             if info:
@@ -742,6 +781,12 @@ class UnitySerializedConverter:
                     info["container_path"] = o["container_path"]
                 o["extracted"] = info
                 extracted.append(info)
+        names = {o["path_id"]: (o["class"], o.get("name")) for o in objs}
+        for info in extracted:   # same-file PPtrs (sprite -> texture / atlas) get the target's class + name
+            for k in ("texture", "alpha_texture", "sprite_atlas"):
+                ref = info.get(k)
+                if isinstance(ref, dict) and ref.get("file_id") == 0 and ref.get("path_id") in names:
+                    ref["class"], ref["name"] = names[ref["path_id"]]
         covered.sort()
         pos = 0
         for a, b in covered:

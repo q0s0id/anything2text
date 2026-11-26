@@ -10,7 +10,12 @@
 * tt_v15_be.assets     v15 big-endian, type tree, TextAsset (class id per object, script index, stripped byte)
 * tt_compressed_tex.assets  v22, block-compressed Texture2D objects: DXT1 8x8 (solid red / blue / 3-colour blocks),
   DXT5 6x5 (non-multiple-of-4 size, alpha ramp), ETC_RGB4 8x4, ETC2_RGBA8 4x4, EAC_R 4x4, plus pseudo-random blocks
-  per format (DXT1/DXT5/BC4/BC5/BC7/ETC/ETC2/EAC 8x8) for the texture2ddecoder cross-check
+  per format (DXT1/DXT5/BC4/BC5/BC7/ETC/ETC2/EAC 8x8) for the texture2ddecoder cross-check; ASTC 4x4..12x12
+  (astcenc-encoded), ASTC feature blocks (partitions / dual plane / trits / quints), void extent + reserved block
+* tt_mesh.assets       v22 / Unity 2020.3 type trees (written by a generic tree serializer): Mesh "mixed" (two vertex
+  streams, Float/Float16/UNorm8/UNorm16/UInt8 channels, 32-bit indices, triangles + quads (baseVertex) + lines
+  submeshes), Mesh "strip16" (16-bit triangle strip), Mesh "packed" (m_CompressedMesh PackedBitVectors only),
+  Sprite "icon" (rect/pivot/border/settings, m_RD vertex data + indices, texture PPtr) + its Texture2D
 """
 import os
 import struct
@@ -396,8 +401,201 @@ def compressed_tex():
     return serialized(22, e, [(28, TEX_TREE)], objs)
 
 
+# ---------------------------------------------------------------- generic type-tree serializer (meshes / sprites)
+_PRIM = {"int": "i", "unsigned int": "I", "UInt32": "I", "SInt32": "i", "UInt8": "B", "SInt8": "b", "UInt16": "H",
+         "SInt16": "h", "SInt64": "q", "UInt64": "Q", "float": "f", "bool": "?", "char": "c"}
+
+
+def ser(nd, val, w):
+    t, name, size, arr, meta, ch = nd
+    if t in _PRIM:
+        w.p(_PRIM[t], val)
+    elif t == "string":
+        w.s(val)
+    elif t == "TypelessData":
+        w.p("i", len(val)); w.b += val
+    elif t == "vector":
+        elem = ch[0][5][1]
+        if elem[0] == "UInt8":
+            w.p("i", len(val)); w.b += bytes(val)
+        else:
+            w.p("i", len(val))
+            for x in val:
+                ser(elem, x, w)
+    else:
+        for c in ch:
+            ser(c, val[c[1]], w)
+    if meta & AL:
+        w.align()
+
+
+def _vec(name, n=3):
+    return N({2: "Vector2f", 3: "Vector3f", 4: "Vector4f"}[n], name, -1, 0, [N("float", c, 4) for c in "xyzw"[:n]])
+
+
+def _aabb_node(name):
+    return N("AABB", name, -1, 0, [_vec("m_Center"), _vec("m_Extent")])
+
+
+def _pbv(name, floats=True):
+    kids = [N("unsigned int", "m_NumItems", 4)] + ([N("float", "m_Range", 4), N("float", "m_Start", 4)] if floats else [])
+    return N("PackedBitVector", name, -1, 0, kids + [V("m_Data", N("UInt8", "data", 1), AL), N("UInt8", "m_BitSize", 1, AL)])
+
+
+SUBMESH = N("SubMesh", "data", -1, 0, [N("unsigned int", "firstByte", 4), N("unsigned int", "indexCount", 4),
+                                       N("int", "topology", 4), N("unsigned int", "baseVertex", 4),
+                                       N("unsigned int", "firstVertex", 4), N("unsigned int", "vertexCount", 4),
+                                       _aabb_node("localAABB")])
+VERTEXDATA = N("VertexData", "m_VertexData", -1, 0, [
+    N("unsigned int", "m_VertexCount", 4),
+    V("m_Channels", N("ChannelInfo", "data", 4, 0, [N("UInt8", k, 1) for k in ("stream", "offset", "format", "dimension")])),
+    N("TypelessData", "m_DataSize", -1, AL, [N("int", "size", 4), N("UInt8", "data", 1)])])
+MESH_TREE = N("Mesh", "Base", -1, 0, [
+    S("m_Name"), V("m_SubMeshes", SUBMESH),
+    V("m_BindPose", N("Matrix4x4f", "data", 64, 0, [N("float", f"e{r}{c}", 4) for c in range(4) for r in range(4)])),
+    N("UInt8", "m_MeshCompression", 1), N("bool", "m_IsReadable", 1),
+    N("bool", "m_KeepVertices", 1), N("bool", "m_KeepIndices", 1, AL), N("int", "m_IndexFormat", 4),
+    V("m_IndexBuffer", N("UInt8", "data", 1), AL), VERTEXDATA,
+    N("CompressedMesh", "m_CompressedMesh", -1, 0, [
+        _pbv("m_Vertices"), _pbv("m_UV"), _pbv("m_Normals"), _pbv("m_Tangents"), _pbv("m_Weights", False),
+        _pbv("m_NormalSigns", False), _pbv("m_TangentSigns", False), _pbv("m_FloatColors"), _pbv("m_BoneIndices", False),
+        _pbv("m_Triangles", False), N("unsigned int", "m_UVInfo", 4)]),
+    _aabb_node("m_LocalAABB"), N("int", "m_MeshUsageFlags", 4),
+    N("StreamingInfo", "m_StreamData", -1, 0, [N("UInt64", "offset", 8), N("unsigned int", "size", 4), S("path")])])
+RECT = N("Rectf", "m_Rect", -1, 0, [N("float", k, 4) for k in ("x", "y", "width", "height")])
+SPRITE_TREE = N("Sprite", "Base", -1, 0, [
+    S("m_Name"), RECT, _vec("m_Offset", 2), _vec("m_Border", 4), N("float", "m_PixelsToUnits", 4), _vec("m_Pivot", 2),
+    N("unsigned int", "m_Extrude", 4), N("bool", "m_IsPolygon", 1, AL),
+    N("SpriteRenderData", "m_RD", -1, 0, [
+        PPTR("texture", "Texture2D"), PPTR("alphaTexture", "Texture2D"), V("m_SubMeshes", SUBMESH),
+        V("m_IndexBuffer", N("UInt8", "data", 1), AL), VERTEXDATA,
+        N("Rectf", "textureRect", -1, 0, [N("float", k, 4) for k in ("x", "y", "width", "height")]),
+        _vec("textureRectOffset", 2), _vec("atlasRectOffset", 2), N("unsigned int", "settingsRaw", 4),
+        _vec("uvTransform", 4), N("float", "downscaleMultiplier", 4)]),
+    V("m_PhysicsShape", V("data", _vec("data", 2)))])
+
+
+def _pack_bits(vals, bits):
+    big = 0
+    for i, v in enumerate(vals):
+        big |= v << (i * bits)
+    return list(big.to_bytes((len(vals) * bits + 7) // 8, "little"))
+
+
+def _pv(vals=(), bits=0, rng=0.0, start=0.0, floats=True):
+    d = {"m_NumItems": len(vals), "m_Data": _pack_bits(vals, bits) if bits else [], "m_BitSize": bits}
+    if floats:
+        d.update(m_Range=rng, m_Start=start)
+    return d
+
+
+def _empty_cm():
+    return {k: _pv(floats=k not in ("m_Weights", "m_NormalSigns", "m_TangentSigns", "m_BoneIndices", "m_Triangles"))
+            for k in ("m_Vertices", "m_UV", "m_Normals", "m_Tangents", "m_Weights", "m_NormalSigns", "m_TangentSigns",
+                      "m_FloatColors", "m_BoneIndices", "m_Triangles")} | {"m_UVInfo": 0}
+
+
+def _box(c, x):
+    return {"m_Center": dict(zip("xyz", c)), "m_Extent": dict(zip("xyz", x))}
+
+
+def _channels(spec):
+    """{channel index: (stream, offset, format, dim)} -> 14 ChannelInfo dicts."""
+    return [dict(zip(("stream", "offset", "format", "dimension"), spec.get(i, (0, 0, 0, 0)))) for i in range(14)]
+
+
+def _sub(first_byte, count, topo, base=0, fv=0, vc=0):
+    return {"firstByte": first_byte, "indexCount": count, "topology": topo, "baseVertex": base, "firstVertex": fv,
+            "vertexCount": vc, "localAABB": _box((0, 0, 0), (1, 1, 1))}
+
+
+# expected decoded values (tests compare against these)
+MESH_MIXED = {
+    "position": [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 1.0, 0.0), (0.0, 1.0, 0.0), (0.5, 2.0, -0.25), (1.5, 2.0, 0.125)],
+    "normal": [(0.0, 0.0, -1.0, 0.0)] * 4 + [(0.5, 0.5, 0.0, 0.0), (-1.0, 0.25, 0.0, 0.0)],
+    "color": [(255, 0, 0, 255), (0, 255, 0, 255), (0, 0, 255, 255), (255, 255, 255, 128), (1, 2, 3, 4), (250, 251, 252, 253)],
+    "uv0": [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.25, 0.75), (0.75, 0.25)],
+    "uv1": [(0, 0), (65535, 0), (65535, 65535), (0, 65535), (32768, 1), (2, 3)],
+    "blend_indices": [(0, 1, 2, 3), (1, 0, 0, 0), (2, 0, 0, 0), (3, 0, 0, 0), (4, 5, 0, 0), (255, 254, 253, 252)],
+}
+MESH_MIXED_INDICES = [0, 1, 2, 0, 2, 3, 0, 1, 2, 3, 4, 5]          # tris | quad (baseVertex 2) | line
+PACKED = {"verts": [0, 255, 128, 255, 0, 64, 10, 20, 30], "uv": [0, 15, 15, 0, 7, 8], "tris": [0, 1, 2]}
+
+
+def mesh_mixed(e):
+    vc = 6
+    s0, s1 = bytearray(), bytearray()
+    for i in range(vc):
+        s0 += struct.pack(e + "3f4e4B", *MESH_MIXED["position"][i], *MESH_MIXED["normal"][i], *MESH_MIXED["color"][i])
+        s1 += struct.pack(e + "2f2H4B", *MESH_MIXED["uv0"][i], *MESH_MIXED["uv1"][i], *MESH_MIXED["blend_indices"][i])
+    data = bytes(s0) + bytes((-len(s0)) % 16) + bytes(s1)
+    # 2019+ VertexFormat codes: Float 0, Float16 1, UNorm8 2, UNorm16 4, UInt8 6
+    ch = _channels({0: (0, 0, 0, 3), 1: (0, 12, 1, 4), 3: (0, 20, 2, 4), 4: (1, 0, 0, 2), 5: (1, 8, 4, 2), 13: (1, 12, 6, 4)})
+    ib = list(struct.pack(e + "12I", *MESH_MIXED_INDICES))
+    v = {"m_Name": "mixed", "m_SubMeshes": [_sub(0, 6, 0, 0, 0, 4), _sub(24, 4, 2, 2, 2, 4), _sub(40, 2, 3, 0, 4, 2)],
+         "m_BindPose": [],
+         "m_MeshCompression": 0, "m_IsReadable": True, "m_KeepVertices": False, "m_KeepIndices": False, "m_IndexFormat": 1,
+         "m_IndexBuffer": ib, "m_VertexData": {"m_VertexCount": vc, "m_Channels": ch, "m_DataSize": data},
+         "m_CompressedMesh": _empty_cm(), "m_LocalAABB": _box((0.75, 1.0, -0.0625), (0.75, 1.0, 0.1875)),
+         "m_MeshUsageFlags": 0, "m_StreamData": {"offset": 0, "size": 0, "path": ""}}
+    w = W(e); ser(MESH_TREE, v, w)
+    return bytes(w.b)
+
+
+def mesh_strip(e):
+    pos = [(0.0, 0.0, 0.0), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0), (1.0, 1.0, 0.0)]
+    data = b"".join(struct.pack(e + "3f", *p) for p in pos)
+    v = {"m_Name": "strip16", "m_SubMeshes": [_sub(0, 4, 1, 0, 0, 4)], "m_BindPose": [], "m_MeshCompression": 0, "m_IsReadable": True,
+         "m_KeepVertices": False, "m_KeepIndices": False, "m_IndexFormat": 0, "m_IndexBuffer": list(struct.pack(e + "4H", 0, 1, 2, 3)),
+         "m_VertexData": {"m_VertexCount": 4, "m_Channels": _channels({0: (0, 0, 0, 3)}), "m_DataSize": data},
+         "m_CompressedMesh": _empty_cm(), "m_LocalAABB": _box((0.5, 0.5, 0), (0.5, 0.5, 0)), "m_MeshUsageFlags": 0,
+         "m_StreamData": {"offset": 0, "size": 0, "path": ""}}
+    w = W(e); ser(MESH_TREE, v, w)
+    return bytes(w.b)
+
+
+def mesh_packed(e):
+    cm = _empty_cm()
+    cm["m_Vertices"] = _pv(PACKED["verts"], 8, 2.0, -1.0)
+    cm["m_UV"] = _pv(PACKED["uv"], 4, 1.0, 0.0)
+    cm["m_Triangles"] = _pv(PACKED["tris"], 2, floats=False)
+    v = {"m_Name": "packed", "m_SubMeshes": [_sub(0, 3, 0, 0, 0, 3)], "m_BindPose": [], "m_MeshCompression": 2, "m_IsReadable": False,
+         "m_KeepVertices": False, "m_KeepIndices": False, "m_IndexFormat": 0, "m_IndexBuffer": [],
+         "m_VertexData": {"m_VertexCount": 0, "m_Channels": _channels({}), "m_DataSize": b""}, "m_CompressedMesh": cm,
+         "m_LocalAABB": _box((0, 0, 0), (1, 1, 1)), "m_MeshUsageFlags": 0, "m_StreamData": {"offset": 0, "size": 0, "path": ""}}
+    w = W(e); ser(MESH_TREE, v, w)
+    return bytes(w.b)
+
+
+def sprite_icon(e, tex_pid):
+    pos = [(-0.5, -0.5, 0.0), (0.5, -0.5, 0.0), (0.5, 0.5, 0.0), (-0.5, 0.5, 0.0)]
+    uv = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    s0 = b"".join(struct.pack(e + "3f", *p) for p in pos)
+    data = s0 + bytes((-len(s0)) % 16) + b"".join(struct.pack(e + "2f", *t) for t in uv)
+    rd = {"texture": {"m_FileID": 0, "m_PathID": tex_pid}, "alphaTexture": {"m_FileID": 0, "m_PathID": 0},
+          "m_SubMeshes": [_sub(0, 6, 0, 0, 0, 4)], "m_IndexBuffer": list(struct.pack(e + "6H", 0, 1, 2, 2, 3, 0)),
+          "m_VertexData": {"m_VertexCount": 4, "m_Channels": _channels({0: (0, 0, 0, 3), 4: (1, 0, 0, 2)}), "m_DataSize": data},
+          "textureRect": {"x": 0.0, "y": 0.0, "width": 2.0, "height": 2.0}, "textureRectOffset": {"x": 0.0, "y": 0.0},
+          "atlasRectOffset": {"x": -1.0, "y": -1.0}, "settingsRaw": 64 | (4 << 2) | 1, "uvTransform": dict(zip("xyzw", (100.0, 1.0, 100.0, 1.0))),
+          "downscaleMultiplier": 1.0}
+    v = {"m_Name": "icon", "m_Rect": {"x": 0.0, "y": 0.0, "width": 2.0, "height": 2.0}, "m_Offset": {"x": 0.0, "y": 0.0},
+         "m_Border": dict(zip("xyzw", (1.0, 0.0, 1.0, 0.0))), "m_PixelsToUnits": 2.0, "m_Pivot": {"x": 0.5, "y": 0.25},
+         "m_Extrude": 1, "m_IsPolygon": False, "m_RD": rd,
+         "m_PhysicsShape": [[{"x": -0.5, "y": -0.5}, {"x": 0.5, "y": -0.5}, {"x": 0.0, "y": 0.5}]]}
+    w = W(e); ser(SPRITE_TREE, v, w)
+    return bytes(w.b)
+
+
+def mesh_file():
+    e = "<"
+    objs = [(1, 0, mesh_mixed(e)), (2, 0, mesh_strip(e)), (3, 0, mesh_packed(e)), (4, 1, sprite_icon(e, 5)),
+            (5, 2, tex_obj(e, "icon_tex", 2, 2, 4, bytes(range(16))))]
+    return serialized(22, e, [(43, MESH_TREE), (213, SPRITE_TREE), (28, TEX_TREE)], objs, uver="2020.3.1f1")
+
+
 FILES = {"pcm16.fsb": fsb5_pcm16, "tt_v22.assets": v22, "tt_v22.assets.resS": resS, "tt_v22.resource": resource, "tt_bundle.unity3d": bundle,
-         "notree_v17.assets": notree, "tt_v15_be.assets": v15_be, "tt_compressed_tex.assets": compressed_tex}
+         "notree_v17.assets": notree, "tt_v15_be.assets": v15_be, "tt_compressed_tex.assets": compressed_tex,
+         "tt_mesh.assets": mesh_file}
 
 
 def main():
