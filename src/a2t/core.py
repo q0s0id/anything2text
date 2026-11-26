@@ -321,3 +321,21 @@ def iter_strings(data: bytes, min_len: int = 4) -> Iterable[tuple[int, str, str]
         yield m.start(), "ascii", m.group().decode("ascii")
     for m in re.finditer(rb"(?:[\x20-\x7e]\x00){%d,}" % min_len, data):
         yield m.start(), "utf-16le", m.group().decode("utf-16-le")
+
+
+def partial_convert(fn):
+    """Decorator for ``convert(self, rep, data, path, opts)``: on damaged input keep what was decoded,
+    record the error on the report (no generic fallback) and keep the whole file as one raw blob."""
+    import functools
+
+    @functools.wraps(fn)
+    def convert(self, data, path, opts):
+        rep = Report(self.id, self.name)
+        try:
+            fn(self, rep, data, path, opts)
+        except Exception as e:  # noqa: BLE001
+            rep.errors.append({"converter": self.id, "error": f"{type(e).__name__}: {e}", "partial": True})
+            rep.warn(f"{self.name}: damaged or unsupported structure, partial result; whole file kept raw")
+            rep.unparsed = [Blob(data, 0, "file (damaged; raw)")]
+        return rep
+    return convert

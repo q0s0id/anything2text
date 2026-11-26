@@ -60,6 +60,8 @@ FORMAT_MODULES = [
     "a2t.formats.structured",
     "a2t.formats.sqlite",
     "a2t.formats.executables",
+    "a2t.formats.regf",
+    "a2t.formats.gamedata",
     "a2t.formats.generic",
 ]
 
