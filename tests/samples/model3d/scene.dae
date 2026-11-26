@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">
+  <asset>
+    <contributor><author>a2t</author><authoring_tool>gen_3d_more_samples</authoring_tool></contributor>
+    <created>2026-11-26T10:00:00Z</created><modified>2026-11-26T10:00:00Z</modified>
+    <unit name="centimeter" meter="0.01"/>
+    <up_axis>Z_UP</up_axis>
+  </asset>
+  <library_images><image id="red-img" name="red"><init_from>red.png</init_from></image></library_images>
+  <library_effects>
+    <effect id="red-fx"><profile_COMMON>
+      <technique sid="common"><phong>
+        <diffuse><color>0.8 0.1 0.1 1</color></diffuse>
+        <shininess><float>20</float></shininess>
+      </phong></technique>
+    </profile_COMMON></effect>
+  </library_effects>
+  <library_materials><material id="red-mat" name="Red"><instance_effect url="#red-fx"/></material></library_materials>
+  <library_geometries>
+    <geometry id="tri-geo" name="Tri">
+      <mesh>
+        <source id="tri-pos">
+          <float_array id="tri-pos-arr" count="12">0 0 0 1 0 0 0 1 0 0 0 2</float_array>
+          <technique_common><accessor source="#tri-pos-arr" count="4" stride="3">
+            <param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/></accessor></technique_common>
+        </source>
+        <vertices id="tri-vtx"><input semantic="POSITION" source="#tri-pos"/></vertices>
+        <triangles count="2" material="mat0"><input semantic="VERTEX" source="#tri-vtx" offset="0"/><p>0 1 2 0 2 3</p></triangles>
+        <polylist count="1" material="mat0"><input semantic="VERTEX" source="#tri-vtx" offset="0"/><vcount>4</vcount><p>0 1 2 3</p></polylist>
+      </mesh>
+    </geometry>
+  </library_geometries>
+  <library_cameras><camera id="cam" name="Cam"><optics><technique_common><perspective><yfov>45</yfov><znear>0.1</znear><zfar>100</zfar></perspective></technique_common></optics></camera></library_cameras>
+  <library_lights><light id="sun" name="Sun"><technique_common><directional><color>1 1 1</color></directional></technique_common></light></library_lights>
+  <library_animations>
+    <animation id="spin">
+      <source id="spin-in"><float_array id="spin-in-arr" count="3">0 1 2.5</float_array></source>
+      <source id="spin-out"><float_array id="spin-out-arr" count="3">0 90 180</float_array></source>
+      <source id="spin-interp"><Name_array id="spin-interp-arr" count="3">LINEAR LINEAR LINEAR</Name_array></source>
+      <sampler id="spin-s"><input semantic="INPUT" source="#spin-in"/><input semantic="OUTPUT" source="#spin-out"/><input semantic="INTERPOLATION" source="#spin-interp"/></sampler>
+      <channel source="#spin-s" target="TriNode/rotZ.ANGLE"/>
+    </animation>
+  </library_animations>
+  <library_visual_scenes>
+    <visual_scene id="Scene" name="Scene">
+      <node id="Root" name="Root">
+        <translate sid="t">1 2 3</translate>
+        <node id="TriNode" name="TriNode">
+          <rotate sid="rotZ">0 0 1 0</rotate>
+          <instance_geometry url="#tri-geo"><bind_material><technique_common><instance_material symbol="mat0" target="#red-mat"/></technique_common></bind_material></instance_geometry>
+        </node>
+        <node id="CamNode" name="CamNode"><instance_camera url="#cam"/></node>
+      </node>
+      <node id="SunNode" name="SunNode"><instance_light url="#sun"/></node>
+    </visual_scene>
+  </library_visual_scenes>
+  <scene><instance_visual_scene url="#Scene"/></scene>
+</COLLADA>

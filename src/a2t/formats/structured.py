@@ -452,7 +452,7 @@ class XmlConverter(_Base):
     id = "xml"
     name = "XML"
     extensions = (".xml", ".svg", ".xsd", ".xsl", ".xslt", ".rss", ".atom", ".plist", ".kml", ".gpx", ".xhtml",
-                  ".csproj", ".vcxproj", ".resx", ".config", ".manifest", ".wsdl", ".dae", ".musicxml", ".xaml")
+                  ".csproj", ".vcxproj", ".resx", ".config", ".manifest", ".wsdl", ".musicxml", ".xaml")
     description = "Generic XML: element tree (tags, attributes, text, tails, comments, PIs), namespaces, tag statistics, error position."
 
     def sniff(self, head, path):

@@ -50,6 +50,8 @@ FORMAT_MODULES = [
     "a2t.formats.epub",
     "a2t.formats.htmldoc",
     "a2t.formats.model3d",
+    "a2t.formats.fbx",
+    "a2t.formats.mesh3d",
     "a2t.formats.fonts",
     "a2t.formats.containers",
     "a2t.formats.audio",

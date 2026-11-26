@@ -1,0 +1,49 @@
+; FBX 6.1.0 project file
+; Copyright (C) 1997-2008 Autodesk Inc. and/or its licensors.
+; All rights reserved.
+; ----------------------------------------------------
+
+FBXHeaderExtension:  {
+	FBXHeaderVersion: 1003
+	FBXVersion: 6100
+	Creator: "FBX SDK/FBX Plugins build 20080212"
+}
+CreationTime: "2026-11-26 10:00:00:000"
+Creator: "a2t gen_3d_more_samples (FBX 6.1 style)"
+
+Definitions:  {
+	Version: 100
+	Count: 2
+	ObjectType: "Model" {
+		Count: 1
+	}
+}
+
+Objects:  {
+	Model: "Model::Tri", "Mesh" {
+		Version: 232
+		Properties60:  {
+			Property: "Lcl Translation", "Lcl Translation", "A+",0.5,0,-2
+			Property: "Lcl Scaling", "Lcl Scaling", "A+",1,1,1
+		}
+		MultiLayer: 0
+		Shading: Y
+		Culling: "CullingOff"
+		Vertices: 0,0,0,1,0,0,1,1,0,0,1,0,0,0,1,1,
+0,1,1,1,1,0,1,1
+		PolygonVertexIndex: 0,1,-3,0,2,-4,4,5,6,-8,0,1,5,-5,1,2,6,-6,2,3,7,-7
+		GeometryVersion: 124
+	}
+	GlobalSettings:  {
+		Version: 1000
+		Properties60:  {
+			Property: "UpAxis", "int", "",2
+			Property: "UpAxisSign", "int", "",1
+			Property: "UnitScaleFactor", "double", "",2.54
+		}
+	}
+}
+
+Connections:  {
+	Connect: "OO", "Model::Tri", "Model::Scene"
+}
