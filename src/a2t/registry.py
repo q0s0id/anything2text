@@ -42,6 +42,7 @@ FORMAT_MODULES = [
     "a2t.formats.pdf",
     "a2t.formats.office",
     "a2t.formats.mail",
+    "a2t.formats.rtf",
     "a2t.formats.epub",
     "a2t.formats.htmldoc",
     "a2t.formats.model3d",
