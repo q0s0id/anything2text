@@ -13,6 +13,7 @@ from __future__ import annotations
 import struct
 from collections import Counter
 
+from .. import budget
 from ..core import Blob, Report
 from ..markdown import esc, table
 from ..registry import register
@@ -162,6 +163,11 @@ class Mp4Parser:
         self.fragments = []
 
     def boxes(self, start: int, end: int, path: str = "") -> list:
+        depth = path.count("/")
+        if depth > budget.MAX_TREE_DEPTH:
+            budget.note(self.rep, "MP4 box nesting depth", budget.MAX_TREE_DEPTH, offset=start, kept="box body raw")
+            self.rep.unparsed.append(Blob(self.d[start:end], start, f"box body not walked (nesting budget): {path[-60:]}"))
+            return []
         d, out, p = self.d, [], start
         while p < end:
             if end - p < 8:
@@ -345,13 +351,15 @@ class Mp4Parser:
         v, fl = self._full(b)
         ss, n = struct.unpack_from(">II", b, 4)
         if ss:
-            sizes = [ss] * n
+            sizes = _ConstSizes(ss, n)
         else:
             n2 = min(n, (len(b) - 12) // 4)
             if n2 < n:
                 self.rep.warn(f"stsz declares {n} sizes but only {n2} fit")
             sizes = list(struct.unpack_from(f">{n2}I", b, 12))
         box["_rows"] = sizes
+        if ss:
+            return {"sample_size": ss, "sample_count": n, "total_bytes": ss * n, "min": ss if n else 0, "max": ss if n else 0}
         return {"sample_size": ss, "sample_count": n, "total_bytes": sum(sizes), "min": min(sizes, default=0), "max": max(sizes, default=0)}
 
     def box_stz2(self, b, s, e, path, box):
@@ -613,7 +621,36 @@ def _find(boxes, *path):
     return None
 
 
-def build_track(trak: dict, d: bytes) -> dict:
+class _ConstSizes:
+    """stsz with one constant sample size: n samples without materialising n list items
+    (a header-declared count of 0xFFFFFFFF must not allocate 32 GiB)."""
+    __slots__ = ("ss", "n")
+
+    def __init__(self, ss: int, n: int):
+        self.ss, self.n = ss, n
+
+    def __len__(self):
+        return self.n
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return [self.ss] * len(range(*i.indices(self.n)))
+        if not -self.n <= i < self.n:
+            raise IndexError(i)
+        return self.ss
+
+    def __iter__(self):
+        return iter(self[:])
+
+    def total(self):
+        return self.ss * self.n
+
+
+def _total(sizes) -> int:
+    return sizes.total() if isinstance(sizes, _ConstSizes) else sum(sizes)
+
+
+def build_track(trak: dict, d: bytes, rep: Report | None = None) -> dict:
     kids = trak.get("children", [])
     tkhd = (_find(kids, "tkhd") or {}).get("decoded", {})
     mdhd = (_find(kids, "mdia", "mdhd") or {}).get("decoded", {})
@@ -653,9 +690,9 @@ def build_track(trak: dict, d: bytes) -> dict:
     chunks = (get("stco") or get("co64") or {}).get("_rows", [])
     n = len(sizes)
     t["sample_count"] = n
-    t["total_bytes"] = sum(sizes)
+    t["total_bytes"] = _total(sizes)
     if t.get("duration_s"):
-        t["bitrate"] = round(sum(sizes) * 8 / t["duration_s"])
+        t["bitrate"] = round(t["total_bytes"] * 8 / t["duration_s"])
         if hdlr.get("handler_type") == "vide":
             t["fps"] = round(n / t["duration_s"], 3)
     if stss is not None:
@@ -667,26 +704,35 @@ def build_track(trak: dict, d: bytes) -> dict:
     if n and chunks and stsc:
         offs = []
         si = 0
+        j = 0  # stsc rows with first_chunk <= ci (a prefix that only grows: linear, not chunks x rows)
+        cap = min(n, budget.MAX_TABLE_ENTRIES)
         for ci, co in enumerate(chunks, 1):
-            spc = 0
-            for fc, c, _ in stsc:
-                if fc <= ci:
-                    spc = c
-                else:
-                    break
+            while j < len(stsc) and stsc[j][0] <= ci:
+                j += 1
+            spc = stsc[j - 1][1] if j else 0
             o = co
             for _ in range(spc):
-                if si >= n:
+                if si >= cap:
                     break
                 offs.append(o); o += sizes[si]; si += 1
+            if si >= cap:
+                break
+        if cap < n and rep is not None:
+            budget.note(rep, "MP4 sample-table entries rebuilt per track", budget.MAX_TABLE_ENTRIES, track_id=t.get("track_id"),
+                        sample_count=n, kept="sample tables (stsz/stco/stsc/stts) raw in the box tree")
+        want = min(n, MAX_SAMPLES, len(offs))  # dts/cts are only read for the listed samples
         dts = []
         cur = 0
         for c, dl in stts:
-            for _ in range(c):
+            for _ in range(min(c, want - len(dts))):
                 dts.append(cur); cur += dl
+            if len(dts) >= want:
+                break
         cts = []
         for c, o in ctts:
-            cts.extend([o] * c)
+            cts.extend([o] * min(c, want - len(cts)))
+            if len(cts) >= want:
+                break
         keyset = set(stss["_rows"]) if stss is not None else None
         smp = []
         for i in range(min(n, MAX_SAMPLES, len(offs))):
@@ -697,7 +743,7 @@ def build_track(trak: dict, d: bytes) -> dict:
             smp.append(r)
         t["samples_columns"] = ["offset", "size", "dts"] + (["cts_offset"] if ctts else []) + ["keyframe"]
         t["samples"] = smp
-        if len(offs) < n:
+        if len(offs) < cap:
             t["sample_table_problem"] = f"chunk map covers only {len(offs)} of {n} samples"
         bad = [i for i, (o, s) in enumerate(zip(offs, sizes)) if o + s > len(d)]
         if bad:
@@ -734,7 +780,7 @@ class Mp4Converter:
         for trak in [b for b in (_find(tree, "moov") or {}).get("children", []) if b["type"] == "trak"]:
             hd = _find(trak.get("children", []), "mdia", "hdlr")
             p._cur_handler = (hd or {}).get("decoded", {}).get("handler_type")
-            tracks.append(build_track(trak, data))
+            tracks.append(build_track(trak, data, rep))
         # fragments
         frags = []
         for b in tree:
@@ -855,6 +901,8 @@ class AmfError(Exception):
 
 
 def amf0(b: bytes, p: int, depth: int = 0):
+    if depth > budget.MAX_TREE_DEPTH:
+        raise AmfError(f"budget exceeded: AMF0 nesting deeper than {budget.MAX_TREE_DEPTH} at {p}")
     if p >= len(b):
         raise AmfError(f"AMF0 value truncated at {p}")
     t = b[p]; p += 1
@@ -1003,6 +1051,8 @@ class FlvConverter:
                     tag["values"] = vals
                     scripts.append({"name": name, "value": vals[0] if len(vals) == 1 else vals})
                 except (AmfError, struct.error, IndexError) as ex:
+                    if str(ex).startswith("budget exceeded"):
+                        budget.note(rep, "AMF0 nesting depth", budget.MAX_TREE_DEPTH, offset=p, kept="script tag raw")
                     rep.warn(f"script tag at offset {p}: AMF0 decode failed ({ex}); kept raw")
                     tag["data"] = Blob(body, p + 11)
             else:
@@ -1271,6 +1321,7 @@ class Ebml:
         self.d, self.rep = d, rep
         self.blocks = {}
         self.count = 0
+        self._ends: dict = {}  # offset of an unknown-size master -> where its walk ended
 
     def parse(self, start, end, depth=0, parent=""):
         d, out, p = self.d, [], start
@@ -1294,13 +1345,20 @@ class Ebml:
                     self.rep.warn(f"element {name} at offset {p} declares {size} bytes but only {end - ds} remain (truncated)")
                     el["truncated"] = True
                     de = end
-            body = d[ds:de]
+            body = d[ds:de] if typ != "m" or depth >= budget.MAX_TREE_DEPTH else b""  # masters: no copy of the whole body
             self.count += 1
-            if typ == "m":
+            if typ == "m" and depth >= budget.MAX_TREE_DEPTH:
+                budget.note(self.rep, "EBML master nesting depth", budget.MAX_TREE_DEPTH, offset=p, kept="element body raw")
+                el["data"] = Blob(body, ds, "master element not walked (nesting budget)")
+            elif typ == "m":
                 el["children"] = self.parse(ds, de, depth + 1, name)
                 if unknown and el["children"]:
                     last = el["children"][-1]
-                    de = last["data_offset"] + (last["size"] or 0)
+                    # an unknown-size last child ends where its own walk ended (not at its data offset:
+                    # that re-walked the child's body at this level - quadratic on nested unknown sizes)
+                    de = self._ends.get(last["offset"], last["data_offset"] + (last["size"] or 0))
+                if unknown:
+                    self._ends[p] = de
             elif typ == "u":
                 el["value"] = int.from_bytes(body, "big")
             elif typ == "i":
