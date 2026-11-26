@@ -97,8 +97,11 @@ def parse_xml(raw: bytes, rep: Report | None = None, what: str = "XML") -> ET.El
             return root
 
 
-def xml_to_simple(el: ET.Element):
+def xml_to_simple(el: ET.Element, _depth: int = 0):
     """Generic XML → dict for settings files (attributes, text, children grouped)."""
+    if _depth >= X.MAX_ELEMENT_DEPTH:
+        X._depth_hits[0] += 1
+        return {"depth_limit": X.MAX_ELEMENT_DEPTH, "raw_xml": X._xml_text(el)}
     kids = list(el)
     attrs = {X.local(k): X.typed(v) for k, v in el.attrib.items()}
     if not kids:
@@ -111,7 +114,7 @@ def xml_to_simple(el: ET.Element):
     out: dict = dict(attrs)
     for c in kids:
         k = X.local(c.tag)
-        v = xml_to_simple(c)
+        v = xml_to_simple(c, _depth + 1)
         if k in out:
             if not isinstance(out[k], list) or not out.get("_list_" + k):
                 out[k] = [out[k]]
@@ -437,20 +440,30 @@ def xfl_from_folder(folder: str) -> XflSource:
     return XflSource(files, entries, [], "xfl-folder")
 
 
+# hostile DOMDocument.xml can list 100k+ <Include>s; each distinct one parses a symbol file
+MAX_XFL_SYMBOLS = 20000
+
+
+def _depth_note(rep, where: str) -> None:
+    n = X.depth_hits()
+    if n:
+        budget.note(rep, f"XFL element nesting in {where} (deeper subtrees kept as raw_xml)", X.MAX_ELEMENT_DEPTH, subtrees=n)
+
+
 def timeline_rows(tl: dict) -> tuple[list[dict], list[dict]]:
     layers, frames = [], []
     for li, l in enumerate(tl.get("layers", [])):
         if not isinstance(l, dict):
             continue
         fl = [f for f in l.get("frames", []) if isinstance(f, dict)]
-        span = max((int(f.get("index", 0)) + int(f.get("duration", 1)) for f in fl), default=0)
+        span = max((X.num(f.get("index", 0)) + X.num(f.get("duration", 1), 1) for f in fl), default=0)
         layers.append({"#": li, "name": l.get("name"), "type": l.get("layerType", "normal"), "parent": l.get("parentLayerIndex"),
                        "frames": span, "keyframes": len(fl), "visible": l.get("visible", True), "locked": l.get("locked", False),
                        "outline": l.get("outline", False), "color": l.get("color"),
                        "animation": l.get("animationType")})
         for f in fl:
-            idx = int(f.get("index", 0))
-            dur = int(f.get("duration", 1))
+            idx = X.num(f.get("index", 0))
+            dur = X.num(f.get("duration", 1), 1)
             row = {"layer": l.get("name"), "frame": idx + 1, "duration": dur, "span": f"{idx + 1}-{idx + dur}" if dur > 1 else str(idx + 1)}
             if f.get("name"):
                 row["label"] = f"{f['name']} ({f.get('labelType', 'name')})"
@@ -489,6 +502,7 @@ def convert_xfl(src: XflSource, rep: Report, opts) -> None:
         doc = {}
     else:
         doc = X.el_to_obj(parse_xml(raw_doc, rep, "DOMDocument.xml"))
+        _depth_note(rep, "DOMDocument.xml")
     attrs = {k: v for k, v in doc.items() if not isinstance(v, (dict, list)) and k != "type"}
     document = {"width": attrs.get("width", DOC_DEFAULTS["width"]), "height": attrs.get("height", DOC_DEFAULTS["height"]),
                 "frame_rate": attrs.get("frameRate", DOC_DEFAULTS["frameRate"]),
@@ -503,10 +517,20 @@ def convert_xfl(src: XflSource, rep: Report, opts) -> None:
     data["scenes"] = scenes
     # library
     lib: dict = {"folders": doc.get("folders", []), "media": doc.get("media", []), "fonts": doc.get("fonts", []), "symbols": []}
-    for inc in doc.get("symbols", []) or []:
-        if not isinstance(inc, dict):
-            continue
+    seen_href: dict[str, int] = {}
+    incs = [i for i in (doc.get("symbols", []) or []) if isinstance(i, dict)]
+    if len(incs) > MAX_XFL_SYMBOLS:
+        budget.note(rep, "XFL library symbol includes (rest dropped)", MAX_XFL_SYMBOLS, includes=len(incs))
+        incs = incs[:MAX_XFL_SYMBOLS]
+    dups = 0
+    for inc in incs:
         href = str(inc.get("href", ""))
+        if href in seen_href:
+            # hostile/duplicated <Include>: reference the first parse instead of re-parsing the symbol file
+            dups += 1
+            lib["symbols"].append({"include": inc, "duplicate_of": seen_href[href]})
+            continue
+        seen_href[href] = len(lib["symbols"])
         raw = src.get("LIBRARY/" + href)
         sym = {"include": inc}
         if raw is None:
@@ -515,6 +539,7 @@ def convert_xfl(src: XflSource, rep: Report, opts) -> None:
         else:
             try:
                 item = X.el_to_obj(parse_xml(raw, rep, f"LIBRARY/{href}"))
+                _depth_note(rep, f"LIBRARY/{href}")
                 sym.update(item)
                 if isinstance(item.get("timeline"), dict):
                     sym["stats"] = X.timeline_stats(item["timeline"])
@@ -522,6 +547,8 @@ def convert_xfl(src: XflSource, rep: Report, opts) -> None:
                 sym["error"] = f"XML error: {e}"
                 rep.warn(f"LIBRARY/{href}: XML error {e}")
         lib["symbols"].append(sym)
+    if dups:
+        rep.warn(f"{dups} duplicate library <Include> entries (same href) kept as duplicate_of references")
     data["library"] = lib
     # other document children not modelled above are kept verbatim
     known = {"timelines", "folders", "media", "fonts", "symbols"}
@@ -533,6 +560,7 @@ def convert_xfl(src: XflSource, rep: Report, opts) -> None:
         if raw:
             try:
                 data[key] = xml_to_simple(parse_xml(raw, rep, fname))
+                _depth_note(rep, fname)
             except ET.ParseError as e:
                 data[key] = {"xml_error": str(e)}
             data[key + "_xml"] = raw.decode("utf-8", "replace")
@@ -590,7 +618,7 @@ def convert_xfl(src: XflSource, rep: Report, opts) -> None:
                                  **({"decoded": f["decoded"]} if f and "decoded" in f else {})}
     rep.data = data
     # summary
-    sym_types = Counter(str(s.get("symbolType", "graphic")) for s in lib["symbols"])
+    sym_types = Counter(str(s.get("symbolType", "graphic")) for s in lib["symbols"] if "duplicate_of" not in s)
     rep.summary = {
         "container": "XFL zip" if src.kind == "xfl-zip" else "XFL folder",
         "creator": attrs.get("creatorInfo") or attrs.get("versionInfo"), "xfl_version": attrs.get("xflVersion"),
@@ -615,7 +643,8 @@ def convert_xfl(src: XflSource, rep: Report, opts) -> None:
             rows.append({"name": sym.get("name"), "type": sym.get("symbolType", "graphic"), "file": sym["include"].get("href"),
                          "linkage": sym.get("linkageClassName") or sym.get("linkageIdentifier") or "",
                          "export_for_AS": sym.get("linkageExportForAS", ""), "layers": st.get("layers"), "frames": st.get("frames"),
-                         "item_id": sym.get("itemID"), "error": sym.get("error", "")})
+                         "item_id": sym.get("itemID"),
+                         "error": sym.get("error", "") or (f"duplicate of #{sym['duplicate_of']}" if "duplicate_of" in sym else "")})
         md.append(("Library symbols", table(rows, opts)))
         for sym in lib["symbols"]:
             if isinstance(sym.get("timeline"), dict):
@@ -995,6 +1024,7 @@ class FlaConverter:
             return rep
         if s.startswith(b"<DOMSymbolItem"):
             item = X.el_to_obj(parse_xml(data))
+            _depth_note(rep, "symbol XML")
             rep.data = {"container": "xfl-symbol", "symbol": item}
             rep.summary = {"symbol": item.get("name"), "type": item.get("symbolType", "graphic"),
                            **(X.timeline_stats(item["timeline"]) if isinstance(item.get("timeline"), dict) else {})}

@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import re
 
+from .xfl_model import num
+
 POS_TOL = 0.06
 
 
@@ -46,13 +48,13 @@ def normalize_fla(data: dict) -> dict:
         start = 0
         for sc in scenes:
             tl = sc.get("timeline") or {}
-            n = max([int(sc.get("frames") or 0)] +
-                    [int(f.get("index", 0)) + int(f.get("duration", 1)) for l in tl.get("layers", []) for f in l.get("frames", [])])
+            n = max([num(sc.get("frames") or 0)] +
+                    [num(f.get("index", 0)) + num(f.get("duration", 1), 1) for l in tl.get("layers", []) for f in l.get("frames", [])])
             m["scenes"].append({"name": sc.get("name"), "start": start, "frames": n})
             for l in tl.get("layers", []):
                 m["layers"].append(l.get("name"))
                 for f in l.get("frames", []):
-                    a = start + int(f.get("index", 0))
+                    a = start + num(f.get("index", 0))
                     if f.get("name") not in (None, "") and f.get("labelType", "name") == "name":
                         m["labels"].add((a, _s(f["name"])))
                     if f.get("actionscript"):

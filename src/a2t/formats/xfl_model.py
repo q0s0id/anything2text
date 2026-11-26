@@ -43,8 +43,52 @@ def local(tag: str) -> str:
     return tag.split("}", 1)[-1] if "}" in tag else tag
 
 
-def el_to_obj(el: ET.Element) -> dict:
+def num(v, default=0, kind=int):
+    """Attribute value as int/float; ``default`` for anything a hostile file can put there instead
+    ('', 'abc', NaN, inf, nested objects)."""
+    try:
+        return kind(v)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+# element nesting kept as objects; deeper subtrees stay as their XML text (hostile files nest thousands deep)
+MAX_ELEMENT_DEPTH = 128
+_depth_hits = [0]
+
+
+def depth_hits() -> int:
+    """Number of subtrees el_to_obj kept as raw XML since the last call (and reset)."""
+    n, _depth_hits[0] = _depth_hits[0], 0
+    return n
+
+
+def _xml_text(root: ET.Element) -> str:
+    """Iterative serialisation of a subtree (ET.tostring recurses and fails on very deep trees)."""
+    from xml.sax.saxutils import escape, quoteattr
+    out: list[str] = []
+    stack: list = [(root, False)]
+    while stack:
+        el, closing = stack.pop()
+        if closing:
+            out.append(f"</{local(el.tag)}>")
+            if el.tail and el is not root:
+                out.append(escape(el.tail))
+            continue
+        attrs = "".join(f" {local(k)}={quoteattr(v)}" for k, v in el.attrib.items())
+        out.append(f"<{local(el.tag)}{attrs}>")
+        if el.text:
+            out.append(escape(el.text))
+        stack.append((el, True))
+        stack.extend((c, False) for c in reversed(list(el)))
+    return "".join(out)
+
+
+def el_to_obj(el: ET.Element, _depth: int = 0) -> dict:
     tag = local(el.tag)
+    if _depth >= MAX_ELEMENT_DEPTH:
+        _depth_hits[0] += 1
+        return {"type": tag, "depth_limit": MAX_ELEMENT_DEPTH, "raw_xml": _xml_text(el)}
     o: dict = {"type": tag}
     for k, v in el.attrib.items():
         o[local(k)] = typed(v)
@@ -65,18 +109,18 @@ def el_to_obj(el: ET.Element) -> dict:
                                                      "script": (s.text or "") if s is not None else ""})
             continue
         if ct in LIST_WRAPPERS:
-            o[ct] = [el_to_obj(g) for g in c] if list(c) or not c.attrib else el_to_obj(c)
+            o[ct] = [el_to_obj(g, _depth + 1) for g in c] if list(c) or not c.attrib else el_to_obj(c, _depth + 1)
             if c.attrib and list(c):
                 o[ct + "_attributes"] = {local(k): typed(v) for k, v in c.attrib.items()}
             continue
         if ct in SINGLE_WRAPPERS:
             gs = list(c)
             if len(gs) == 1 and not c.attrib:
-                o[ct] = el_to_obj(gs[0])
+                o[ct] = el_to_obj(gs[0], _depth + 1)
             else:
-                o[ct] = el_to_obj(c)
+                o[ct] = el_to_obj(c, _depth + 1)
             continue
-        o.setdefault("children", []).append(el_to_obj(c))
+        o.setdefault("children", []).append(el_to_obj(c, _depth + 1))
         if c.tail and c.tail.strip():
             o.setdefault("tails", []).append(c.tail)
     enrich(o)
@@ -144,7 +188,7 @@ def _px(v: float) -> str:
 
 
 def matrix_info(m: dict) -> dict:
-    a, b, c, d = (float(m.get(k, dv)) for k, dv in (("a", 1), ("b", 0), ("c", 0), ("d", 1)))
+    a, b, c, d = (num(m.get(k, dv), float(dv), float) for k, dv in (("a", 1), ("b", 0), ("c", 0), ("d", 1)))
     sx = math.hypot(a, b)
     sy = math.hypot(c, d)
     det = a * d - b * c
@@ -153,7 +197,7 @@ def matrix_info(m: dict) -> dict:
     rot = math.degrees(math.atan2(b, a))
     skew = math.degrees(math.atan2(-c, d)) - rot if sy else 0.0
     skew = (skew + 180) % 360 - 180
-    return {"x": float(m.get("tx", 0)), "y": float(m.get("ty", 0)), "scale_x": round(sx, 6), "scale_y": round(sy, 6),
+    return {"x": num(m.get("tx", 0), 0.0, float), "y": num(m.get("ty", 0), 0.0, float), "scale_x": round(sx, 6), "scale_y": round(sy, 6),
             "rotation_deg": round(rot, 4), "skew_deg": round(skew, 4)}
 
 
@@ -284,7 +328,7 @@ def timeline_stats(tl: dict) -> dict:
         for f in l.get("frames", []):
             if isinstance(f, dict):
                 keyframes += 1
-                total = max(total, int(f.get("index", 0)) + int(f.get("duration", 1)))
+                total = max(total, num(f.get("index", 0)) + num(f.get("duration", 1), 1))
     return {"layers": len(layers), "frames": total, "keyframes": keyframes}
 
 
@@ -297,10 +341,10 @@ def scripts_in(tl: dict, where: str) -> list[dict]:
             if not isinstance(f, dict):
                 continue
             for a in f.get("actionscript", []):
-                out.append({"location": where, "layer": l.get("name"), "frame": int(f.get("index", 0)) + 1, "script": a.get("script", "")})
+                out.append({"location": where, "layer": l.get("name"), "frame": num(f.get("index", 0)) + 1, "script": a.get("script", "")})
             for e in _walk_elements(f.get("elements", [])):
                 for a in e.get("actionscript", []):
-                    out.append({"location": where, "layer": l.get("name"), "frame": int(f.get("index", 0)) + 1,
+                    out.append({"location": where, "layer": l.get("name"), "frame": num(f.get("index", 0)) + 1,
                                 "on_instance": e.get("name") or e.get("libraryItemName"), "script": a.get("script", "")})
     return out
 
