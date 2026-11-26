@@ -1,6 +1,6 @@
 # anything2text — progress log
 
-Last updated: 2026-11-26 03:05 MSK (latest: robustness fuzz harness + MIDI/FLP differential cross-checks; suite **454 passed**). Earlier status line: 2026-11-26 03:10 MSK (latest: FLA binary sprite/button/component tails fully accounted, FLA<->SWF twin cross-check, AVM1 for..in/ifFrameLoaded; suite **438 passed**). Earlier status line: 2026-11-26 02:09 MSK (real PSP UMD CSO cross-check — ATRAC3plus WAVEFORMATEXTENSIBLE decode + CSO header_size 0). Test suite then: `python3 -m pytest -q tests/` → **187 passed**. SWF glyph-outline SVG paths + AVM1 pseudocode 2026-11-26 02:40 MSK: suite **431 passed**. Video converters added 2026-11-25 23:37 MSK: suite **331 passed**. SQLite + ELF/PE added 2026-11-26 00:11 MSK: suite **351 passed**. FLA MX + CS4 frame alignment 2026-11-26 00:20 MSK: suite **353 passed**. APK/AXML/arsc/DEX added 2026-11-26 00:27 MSK: suite **364 passed**. IPA/Mach-O/plist/mobileprovision added 2026-11-26 00:55 MSK: suite **380 passed**. ISO 9660 + UDF added 2026-11-26 01:03 MSK: suite **387 passed**. PSP (UMD ISO, CSO/ZSO, PARAM.SFO, PBP, ~PSP, DATA.PSAR) added 2026-11-26 01:26 MSK: suite **400 passed**. FLA binary exact object ends + CPicText/CPicSwf/layer fixes, q1s v2 rig tail, FLA/SWF video → FLV children 2026-11-26 02:00 MSK: suite **418 passed**. Real PSP UMD CSO cross-check, ATRAC3plus RIFF, CSO header_size 0, APP_VER in UMD summary 2026-11-26 02:09 MSK: suite **420 passed**.
+Last updated: 2026-11-26 04:36 MSK (latest: structure-aware fuzzing (tools/structfuzz.py) + XFL duplicate-<Include> memory blow-up fixed; suite **527 passed**). Earlier status line: 2026-11-26 03:05 MSK (latest: robustness fuzz harness + MIDI/FLP differential cross-checks; suite **454 passed**). Earlier status line: 2026-11-26 03:10 MSK (latest: FLA binary sprite/button/component tails fully accounted, FLA<->SWF twin cross-check, AVM1 for..in/ifFrameLoaded; suite **438 passed**). Earlier status line: 2026-11-26 02:09 MSK (real PSP UMD CSO cross-check — ATRAC3plus WAVEFORMATEXTENSIBLE decode + CSO header_size 0). Test suite then: `python3 -m pytest -q tests/` → **187 passed**. SWF glyph-outline SVG paths + AVM1 pseudocode 2026-11-26 02:40 MSK: suite **431 passed**. Video converters added 2026-11-25 23:37 MSK: suite **331 passed**. SQLite + ELF/PE added 2026-11-26 00:11 MSK: suite **351 passed**. FLA MX + CS4 frame alignment 2026-11-26 00:20 MSK: suite **353 passed**. APK/AXML/arsc/DEX added 2026-11-26 00:27 MSK: suite **364 passed**. IPA/Mach-O/plist/mobileprovision added 2026-11-26 00:55 MSK: suite **380 passed**. ISO 9660 + UDF added 2026-11-26 01:03 MSK: suite **387 passed**. PSP (UMD ISO, CSO/ZSO, PARAM.SFO, PBP, ~PSP, DATA.PSAR) added 2026-11-26 01:26 MSK: suite **400 passed**. FLA binary exact object ends + CPicText/CPicSwf/layer fixes, q1s v2 rig tail, FLA/SWF video → FLV children 2026-11-26 02:00 MSK: suite **418 passed**. Real PSP UMD CSO cross-check, ATRAC3plus RIFF, CSO header_size 0, APP_VER in UMD summary 2026-11-26 02:09 MSK: suite **420 passed**.
 
 ## Done
 
@@ -17,6 +17,16 @@ Last updated: 2026-11-26 03:05 MSK (latest: robustness fuzz harness + MIDI/FLP d
   mutated files): before 0 escaped / **1292 internal** / **1 hang** / 4 render; after **0/0/0/0** (28k runs at 8 seeds: 0;
   24 seeds on q0s/q1s/q0v/qvs/mid/rmi/flp/fla: 0 for the required formats; 51 real binary FLAs from /workspace/fla-corpus x2 seeds: 0).
   Damaged input now keeps the partial result + `rep.errors` entry (`{converter, error[, offset]}`) + raw remainder as `unparsed`.
+- Structure-aware fuzzing (2026-11-26 04:36 MSK, TODO #8): `tools/structfuzz.py` mutators for q0v/qvs, q0s/q1s, FLP, MIDI/RMI,
+  FLA (CFB + XFL zip) keep framing valid (lengths, CRCs, re-deflated bodies, re-zipped XFL) and inject hostile values
+  (counts, varints, offsets, dimensions, event/track floods, XML num/dup/deep/trunc/attr-flood/entity). Run via
+  `tools/fuzz_samples.py --structured [--mem-mb 3072]` (RLIMIT_AS so runaway allocations become MemoryError). Bugs fixed:
+  XFL DOMDocument with 100k duplicated `<Include href>` re-parsed the same LIBRARY symbol per include (>10 GB RAM, hang) ->
+  distinct hrefs parsed once, duplicates kept as `{include, duplicate_of}`, `fla.MAX_XFL_SYMBOLS`=20000 cap with budget note
+  (0.9 s / 158 MB now); non-numeric/NaN/inf frame/matrix attributes (`xfl_model.num`); XFL element nesting > 128 kept as
+  `raw_xml` (iterative serialiser) with budget note; short SMPTE-offset meta crashed MIDI describe; PNG/GIF skipped pixel
+  previews now carry budget notes. Regression tests in `tests/test_hostile.py` (73). Fuzz runs after the fix: 2852 structured
+  runs on tests/samples (2 seeds) + 282 on /workspace/fla-corpus (every 15th, 1 seed): 0 escaped/internal/hang/render.
 - Cross-checks (2026-11-26 03:05 MSK): `tools/crosscheck_midi.py` vs mido (every event type/field/delta/tick/seconds, lengths, note counts;
   samples + `--generate N` random mido-written SMFs: 237k events, 0 mismatches) and `tools/crosscheck_flp.py` + `tools/pyflp_dump.py`
   vs PyFLP (PyFLP needs Python <= 3.11: runs in /workspace/venv310 or $PYFLP_PYTHON; 81 files, 8151 events byte-identical, 2 files with models).
@@ -69,6 +79,7 @@ Last updated: 2026-11-26 03:05 MSK (latest: robustness fuzz harness + MIDI/FLP d
 
 ## Known gaps
 
+- Hostile XFL: only the first 20000 library `<Include>`s are kept (budget note); duplicate includes reference the first parse instead of being re-listed in full. Structured fuzzing has covered only 2 seeds on samples and 1/15 of fla-corpus so far.
 - ISO 9660 / UDF: verified only on pycdlib-generated images (no real CD/DVD/BD images on the box). zisofs (ZF) files are
   reported, not decompressed; HFS/HFS+ hybrid partitions and multisession (later sessions) are not decoded; UDF metadata
   partitions (UDF 2.50+ type-2 maps, i.e. most Blu-ray discs), VAT (packet-written CD-R) and sparable maps are reported but
@@ -152,7 +163,7 @@ Last updated: 2026-11-26 03:05 MSK (latest: robustness fuzz harness + MIDI/FLP d
 6. (done: JSON/JSONL/XML/CSV/TSV/INI/TOML/YAML structured text; SQLite; ELF/PE, 2026-11-26).
 7. (done: `--summary-only`, `--max-md-bytes`, `-f html|all` (src/a2t/html.py), `--progress`, `--list-formats`, exit codes 0/1/2/3; stdlib web UI `python3 -m a2t serve` in src/a2t/web.py; tests/test_cli.py + tests/test_web.py — suite 187 passed).
 
-8. Robustness (started 2026-11-26 03:05 MSK): (done: fuzz harness + deterministic pytest subset, all crash/hang classes found fixed) next: coverage-guided / structure-aware mutation of q0v/q0s/FLP/MIDI (valid framing, hostile values), memory/time budgets for decoders that allocate from header sizes (PNG/GIF/BMP dimensions, FLV/MP4 box counts), run the harness on every new converter before merge, CI-style `tools/fuzz_samples.py --seeds 8` before releases.
+8. Robustness (started 2026-11-26 03:05 MSK): (done: fuzz harness + deterministic pytest subset, all crash/hang classes found fixed; structure-aware mutation of q0v/q0s/FLP/MIDI/FLA 2026-11-26 04:36 MSK, see Done) next: longer structured runs (`--seeds 8`, whole fla-corpus, under `ulimit -v`), coverage-guided fuzzing (atheris/coverage feedback), slow-but-ok cases (MIDI event_flood600000 ~5 s, track_flood65535 ~2.5 s) could get tighter per-event cost, memory/time budgets for decoders that allocate from header sizes (PNG/GIF/BMP dimensions, FLV/MP4 box counts), run the harness on every new converter before merge, CI-style `tools/fuzz_samples.py --seeds 8` before releases.
 
 ## USER PRIORITY (Nov 26, 00:19 MSK) — do these next, before other TODOs
 1. (done 2026-11-26 00:27 MSK: src/a2t/formats/android.py, tests/test_android.py, tools/gen_apk_sample.py) APK (Android): ZIP + binary AndroidManifest.xml (AXML) decoding, resources.arsc, DEX headers/classes/methods, signatures (v1 META-INF + v2/v3 signing block). Next: cross-check on a real APK the user supplies (or one built with an SDK), AAB protobuf manifest, arsc bag attr names, DEX annotations/static values, optional crypto verification.
