@@ -21,9 +21,11 @@ ZIP converter would make it. Budgets cap paragraphs/cells/slides/markdown; hits 
 from __future__ import annotations
 
 import datetime as _dt
+import math
 import posixpath
 import re
 import xml.etree.ElementTree as ET
+from fractions import Fraction
 
 from .. import budget
 from ..core import Blob, Report
@@ -40,7 +42,7 @@ MAX_MD_SHEET_COLS = 40
 MAX_ODF_REPEAT = 10_000  # number-rows/columns-repeated expanded at most this far (rest summarised)
 MAX_DEPTH = budget.MAX_TREE_DEPTH
 
-OOXML_EXT = (".docx", ".docm", ".dotx", ".dotm", ".xlsx", ".xlsm", ".xltx", ".xltm", ".pptx", ".pptm", ".potx", ".ppsx", ".ppsm")
+OOXML_EXT = (".docx", ".docm", ".dotx", ".dotm", ".xlsx", ".xlsm", ".xltx", ".xltm", ".xlsb", ".pptx", ".pptm", ".potx", ".ppsx", ".ppsm")
 ODF_EXT = (".odt", ".ott", ".ods", ".ots", ".odp", ".otp", ".fodt")
 
 
@@ -205,6 +207,17 @@ class Package:
         if name in self.cache:
             return self.cache[name]
         e = self.entries.get(name)
+        if e is None:  # OPC part names are case-insensitive (writers disagree on rels vs zip case)
+            if not hasattr(self, "_lower"):
+                self._lower = {}
+                for k in self.entries:
+                    self._lower.setdefault(k.lower(), k)
+            real = self._lower.get(name.lower())
+            if real is not None:
+                e = self.entries[real]
+                if real in self.cache:
+                    self.cache[name] = self.cache[real]
+                    return self.cache[name]
         b = self.z.read(e) if e is not None else None
         if e is not None and e.budget_hit:
             bh = dict(e.budget_hit)
@@ -313,6 +326,20 @@ def render_number(v: float, kind: str, code: str, date1904: bool) -> str:
     if kind == "percent":
         dec = len(code.split(".")[1].split("%")[0]) if "." in code.split(";")[0] else 0
         return f"{v * 100:.{dec}f}%"
+    if kind == "number" and "/" in code.split(";")[0]:
+        fm = re.search(r"([#0?]*)\s*[#0?]+/([#0?]+|\d+)", code.split(";")[0])
+        if fm and math.isfinite(v):
+            den = fm.group(2)
+            fr = Fraction(v).limit_denominator(10 ** len(den) - 1) if not den.isdigit() else Fraction(round(v * int(den)), int(den))
+            whole = bool(fm.group(1))
+            sign = "-" if fr < 0 else ""
+            fr = abs(fr)
+            if whole:
+                w, rem = divmod(fr.numerator, fr.denominator)
+                if rem == 0:
+                    return f"{sign}{w}"
+                return f"{sign}{w} {rem}/{fr.denominator}" if w else f"{sign}{rem}/{fr.denominator}"
+            return f"{sign}{fr.numerator}/{fr.denominator}"
     if kind == "number" and code not in ("General",):
         m = re.search(r"0\.(0+)", code)
         dec = len(m.group(1)) if m else 0
@@ -1575,11 +1602,13 @@ class OfficeConverter:
                 if r["type"] == "officeDocument" and not r["external"] and r["target"] in names:
                     main = r["target"]
             if main is None:
-                for cand in ("word/document.xml", "xl/workbook.xml", "ppt/presentation.xml"):
+                for cand in ("word/document.xml", "xl/workbook.xml", "xl/workbook.bin", "ppt/presentation.xml"):
                     if cand in names:
                         main = cand
             if main:
                 kind = {"word": "docx", "xl": "xlsx", "ppt": "pptx"}.get(main.split("/", 1)[0])
+                if kind == "xlsx" and main.lower().endswith(".bin"):
+                    kind = "xlsb"
         elif "mimetype" in names:
             mt = (pkg.read("mimetype") or b"").decode("ascii", "replace").strip()
             if mt.startswith("application/vnd.oasis.opendocument.") and "content.xml" in names:
@@ -1591,11 +1620,15 @@ class OfficeConverter:
             zrep.warn("extension suggests an Office document but no Word/Excel/PowerPoint/OpenDocument main part was found; shown as ZIP")
             return zrep
         rep.format_id = kind
-        rep.format_name = {"docx": "Word document (DOCX)", "xlsx": "Excel workbook (XLSX)", "pptx": "PowerPoint presentation (PPTX)",
+        rep.format_name = {"docx": "Word document (DOCX)", "xlsx": "Excel workbook (XLSX)", "pptx": "PowerPoint presentation (PPTX)", "xlsb": "Excel binary workbook (XLSB)",
                            "odt": "OpenDocument text (ODT)", "ods": "OpenDocument spreadsheet (ODS)", "odp": "OpenDocument presentation (ODP)"}.get(kind, f"OpenDocument ({kind})")
-        if kind in ("docx", "xlsx", "pptx"):
+        if kind in ("docx", "xlsx", "pptx", "xlsb"):
             props = core_props(pkg)
-            model = {"docx": Docx, "xlsx": Xlsx, "pptx": Pptx}[kind](pkg, rep, main).run_all()
+            if kind == "xlsb":
+                from .xlsb import Xlsb
+                model = Xlsb(pkg, rep, main).run_all()
+            else:
+                model = {"docx": Docx, "xlsx": Xlsx, "pptx": Pptx}[kind](pkg, rep, main).run_all()
             mi = pkg.entries[main]
             if pkg.read(main) is None and mi.encrypted:
                 rep.warn("main part is encrypted")
@@ -1620,7 +1653,7 @@ class OfficeConverter:
                     for n in model["notes"]:
                         (model["endnotes"] if n.get("class") == "endnote" else model["footnotes"])[n["id"]] = n
                 text = md(model)
-            elif kind in ("xlsx", "ods"):
+            elif kind in ("xlsx", "ods", "xlsb"):
                 model.setdefault("defined_names", [])
                 model.setdefault("charts", [])
                 text = xlsx_markdown(model, opts)
@@ -1684,7 +1717,7 @@ class OfficeConverter:
                       "images": len(m.get("images", [])), "tracked_changes": len(m.get("tracked_changes", [])),
                       "comments": len(m.get("comments", []) or m.get("annotations", [])),
                       "notes": len(m.get("footnotes", {})) + len(m.get("endnotes", {})) + len(m.get("notes", []))})
-        elif kind in ("xlsx", "ods"):
+        elif kind in ("xlsx", "ods", "xlsb"):
             m.setdefault("sheets", [])
             s.update({"sheets": len(m["sheets"]), "hidden_sheets": sum(1 for x in m["sheets"] if x.get("state") != "visible"),
                       "cells": sum(len(x.get("cells", [])) for x in m["sheets"]),

@@ -28,6 +28,8 @@ def is_encrypted_ooxml(root_names) -> bool:
 
 def _kind_from_path(path: str) -> str | None:
     ext = path.lower().rsplit(".", 1)[-1] if "." in path else ""
+    if ext == "xlsb":
+        return "xlsb"
     return KINDS.get(ext[:1]) if ext[:3] in ("doc", "dot", "xls", "xlt", "ppt", "pot", "pps") and len(ext) == 4 else None
 
 

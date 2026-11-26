@@ -7,3 +7,5 @@ issue9655_reduced.pdf, annotation-tx.pdf - mozilla/pdf.js test/pdfs, distributed
 poi-shared_formulas.xlsx - apache/poi test-data/spreadsheet/shared_formulas.xlsx, Apache-2.0
 Full source URLs: see /workspace/a2t-realcorpus/NOTICE pattern (raw.githubusercontent.com/<repo>/<branch>/<path>).
 00_extras_action.blend, 34_animation_pointer_action.blend - KhronosGroup/glTF-Blender-IO tests/scenes (Blender 5.x, zstd + seek table), Apache-2.0
+poi-62815.xlsb, poi-testVarious.xlsb, poi-protected_passtika.xlsb (password "tika") - apache/poi test-data/spreadsheet/{62815,testVarious,protected_passtika}.xlsb, Apache-2.0
+calamine-formula_references.xlsb - tafia/calamine tests/formula_references.xlsb, MIT (c) calamine authors
