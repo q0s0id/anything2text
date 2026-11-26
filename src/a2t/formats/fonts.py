@@ -6,7 +6,9 @@ vendor, fsType embedding, Unicode/codepage ranges, metrics), post (italic angle,
 cmap (subtables, format, coverage: mapped code points, ranges, Unicode blocks summary), kern (format 0 pairs)
 and GPOS presence for kerning, CFF name. WOFF tables are zlib-inflated and decoded the same way; WOFF2
 tables are Brotli-decoded by the pure-Python ``a2t.brotli`` (the ``brotli`` module is used when installed) and
-decoded the same way, except the transformed glyf/loca/hmtx streams (kept raw); undecodable streams stay raw.
+decoded the same way; the transformed glyf/loca and hmtx tables are reversed to the original tables
+(``fonts_glyf``); undecodable streams stay raw. glyf/loca/hmtx give per-glyph metrics, contours/points, bbox,
+composite components and outlines (lossless point lists + SVG paths).
 """
 from __future__ import annotations
 
@@ -17,6 +19,7 @@ from .. import budget
 from ..core import Blob, Report
 from ..markdown import esc, table
 from ..registry import register
+from . import fonts_glyf as GL
 
 MAX_TABLES = 512
 MAX_NAME_RECORDS = 5000
@@ -45,6 +48,27 @@ WOFF2_TAGS = ["cmap", "head", "hhea", "hmtx", "maxp", "name", "OS/2", "post", "c
               "GSUB", "EBSC", "JSTF", "MATH", "CBDT", "CBLC", "COLR", "CPAL", "SVG ", "sbix", "acnt", "avar", "bdat", "bloc",
               "bsln", "cvar", "fdsc", "feat", "fmtx", "fvar", "gvar", "hsty", "just", "lcar", "mort", "morx", "opbd", "prop",
               "trak", "Zapf", "Silf", "Glat", "Gloc", "Feat", "Sill"]
+
+# standard Macintosh glyph order (post format 1 / format 2 indices < 258)
+MAC_GLYPH_NAMES = (
+    ".notdef .null nonmarkingreturn space exclam quotedbl numbersign dollar percent ampersand quotesingle parenleft "
+    "parenright asterisk plus comma hyphen period slash zero one two three four five six seven eight nine colon "
+    "semicolon less equal greater question at A B C D E F G H I J K L M N O P Q R S T U V W X Y Z bracketleft "
+    "backslash bracketright asciicircum underscore grave a b c d e f g h i j k l m n o p q r s t u v w x y z "
+    "braceleft bar braceright asciitilde Adieresis Aring Ccedilla Eacute Ntilde Odieresis Udieresis aacute agrave "
+    "acircumflex adieresis atilde aring ccedilla eacute egrave ecircumflex edieresis iacute igrave icircumflex "
+    "idieresis ntilde oacute ograve ocircumflex odieresis otilde uacute ugrave ucircumflex udieresis dagger degree "
+    "cent sterling section bullet paragraph germandbls registered copyright trademark acute dieresis notequal AE "
+    "Oslash infinity plusminus lessequal greaterequal yen mu partialdiff summation product pi integral ordfeminine "
+    "ordmasculine Omega ae oslash questiondown exclamdown logicalnot radical florin approxequal Delta guillemotleft "
+    "guillemotright ellipsis nonbreakingspace Agrave Atilde Otilde OE oe endash emdash quotedblleft quotedblright "
+    "quoteleft quoteright divide lozenge ydieresis Ydieresis fraction currency guilsinglleft guilsinglright fi fl "
+    "daggerdbl periodcentered quotesinglbase quotedblbase perthousand Acircumflex Ecircumflex Aacute Edieresis Egrave "
+    "Iacute Icircumflex Idieresis Igrave Oacute Ocircumflex apple Ograve Uacute Ucircumflex Ugrave dotlessi "
+    "circumflex tilde macron breve dotaccent ring cedilla hungarumlaut ogonek caron Lslash lslash Scaron scaron "
+    "Zcaron zcaron brokenbar Eth eth Yacute yacute Thorn thorn minus multiply onesuperior twosuperior threesuperior "
+    "onehalf onequarter threequarters franc Gbreve gbreve Idotaccent Scedilla scedilla Cacute cacute Ccaron ccaron "
+    "dcroat").split()
 
 
 def _u(b, fmt, off):
@@ -226,7 +250,10 @@ def dec_post(b, ng):
             if i >= 258 and i - 258 < len(extra):
                 names[g] = extra[i - 258]
             elif i < 258:
-                names[g] = {0: ".notdef", 1: ".null", 2: "nonmarkingreturn", 3: "space"}.get(i, f"mac#{i}")
+                names[g] = MAC_GLYPH_NAMES[i]
+        d["glyph_names"] = len(names)
+    elif ver == 0x10000:
+        names = dict(enumerate(MAC_GLYPH_NAMES[:ng]))
         d["glyph_names"] = len(names)
     return d, names
 
@@ -278,6 +305,7 @@ def decode_sfnt(tables, rep, opts, directory):
             s["kern_pairs"] = sum(t.get("pairs", 0) for t in D["kern"]["subtables"])
         s["kerning"] = ", ".join(x for x in ("kern table" if g("kern") else "", "GPOS" if g("GPOS") else "") if x) or "none"
         s["outlines"] = "CFF2" if g("CFF2") else "CFF (PostScript)" if g("CFF ") else "TrueType (glyf)" if g("glyf") else "bitmap/other"
+        _glyphs(tables, D, s, names, rep)
         if g("fvar") and len(g("fvar")) >= 16:
             f = g("fvar")
             ao, _r, ac, asz = _u(f, "HHHH", 4)
@@ -297,6 +325,42 @@ def decode_sfnt(tables, rep, opts, directory):
     return D, s
 
 
+def _glyphs(tables, D, s, names, rep):
+    """glyf/loca/hmtx -> D["glyphs"] (per-glyph metrics + outlines) or D["hmtx"] metrics only."""
+    g = tables.get
+    ng = (D.get("maxp") or {}).get("numGlyphs", 0)
+    nh = (D.get("hhea") or {}).get("numberOfHMetrics", 0)
+    if g("glyf") is not None and g("loca") and D.get("head"):
+        lf = D["head"]["indexToLocFormat"]
+        D["glyphs"] = GL.decode_glyphs(g("glyf"), g("loca"), ng, lf, g("hmtx"), nh, names, warn=rep.warn)
+        st = D["glyphs"]["stats"]
+        s["glyph_outlines"] = {k: st[k] for k in ("simple", "composite", "empty", "contours", "points") if k in st}
+        if st.get("damaged"):
+            s["glyph_outlines"]["damaged"] = st["damaged"]
+    elif g("hmtx") and ng:
+        m = GL.parse_hmtx(g("hmtx"), min(ng, GL.MAX_GLYPHS), nh)
+        D["hmtx"] = {"numberOfHMetrics": nh, "metrics": [{"gid": i, "name": names.get(i), "advance": a, "lsb": l}
+                                                          for i, (a, l) in enumerate(m)]}
+
+
+def _md_glyphs(rep, D, opts):
+    gd = D.get("glyphs")
+    if not gd:
+        return
+    st = gd["stats"]
+    rows = []
+    for r in gd["list"][:300]:
+        rows.append({"gid": r["gid"], "name": r.get("name", ""), "advance": r.get("advance", ""), "lsb": r.get("lsb", ""),
+                     "contours": r.get("contours", 0), "points": r.get("points", ""), "bbox": r.get("bbox", ""),
+                     "components": ", ".join(str(c.get("glyph_name", c["glyph"])) for c in r.get("components", [])),
+                     "path": (r.get("path") or "")[:120] + ("…" if len(r.get("path") or "") > 120 else "")})
+    head = (f"{st['glyphs']} glyphs: {st['simple']} simple, {st['composite']} composite, {st['empty']} empty"
+            f"{', ' + str(st['damaged']) + ' damaged' if st['damaged'] else ''}; {st['contours']} contours, {st['points']} points, "
+            f"{st['instruction_bytes']} instruction bytes. Full outlines (lossless point lists + SVG paths) in the JSON output"
+            f"{' (first 300 listed here)' if len(gd['list']) > 300 else ''}.\n\n")
+    rep.markdown_sections.append(("Glyphs", head + table(rows, opts)))
+
+
 def _md(rep, D, opts):
     nm = (D.get("name") or {}).get("records", [])
     if nm:
@@ -306,6 +370,7 @@ def _md(rep, D, opts):
     if u:
         rep.markdown_sections.append(("Character coverage", f"{u['code_points']} code points in {u['ranges_total']} ranges.\n\n" +
                                       "\n".join(f"- {esc(k)}: {v}" for k, v in u["blocks"].items()) + f"\n\nSample: {esc(u['sample'][:120])}"))
+    _md_glyphs(rep, D, opts)
     rep.markdown_sections.append(("Tables", table([{k: v for k, v in t.items()} for t in D.get("table_directory", [])], opts)))
 
 
@@ -337,7 +402,8 @@ class FontConverter:
     extensions = (".ttf", ".otf", ".ttc", ".otc", ".woff", ".woff2", ".dfont")
     description = ("Table directory with checksums, name strings, OS/2, head/hhea/maxp (glyph count), post, cmap coverage "
                    "(ranges, Unicode blocks), kern pairs / GPOS, variable axes; TTC collections; WOFF inflated; WOFF2 "
-                   "Brotli stream decoded (pure-Python a2t.brotli) -> tables (glyf/loca/hmtx transforms kept raw).")
+                   "Brotli stream decoded (pure-Python a2t.brotli) -> tables (glyf/loca/hmtx transforms reversed); per-glyph metrics + "
+                   "TrueType outlines (point lists, SVG paths, composites).")
 
     def sniff(self, head, path):
         m = head[:4]
@@ -417,6 +483,48 @@ class FontConverter:
         _md(rep, D, opts)
         return rep
 
+    @staticmethod
+    def _woff2_untransform(tables, tv, hdr, rep):
+        """Reverse the glyf/loca and hmtx transforms in place; returns tags left transformed (kept raw)."""
+        raw = set()
+        if "glyf" in tables and tv.get("glyf") == 0:
+            mx, hd = tables.get("maxp") or b"", tables.get("head") or b""
+            ng = _u(mx, "H", 4)[0] if len(mx) >= 6 else None
+            try:
+                gl, lo, info = GL.woff2_reconstruct_glyf(tables["glyf"], ng)
+            except (GL.GlyfError, struct.error, IndexError) as ex:
+                rep.warn(f"WOFF2 glyf transform could not be reversed ({ex}); transformed stream kept raw")
+                hdr["glyf_transform"] = {"reversed": False, "error": str(ex)}
+                raw |= {"glyf", "loca"} & set(tables)
+                if tv.get("hmtx") == 1:
+                    raw.add("hmtx")
+                return raw
+            info["reversed"] = True
+            info["transformed_bytes"] = len(tables["glyf"])
+            if len(hd) >= 54 and _u(hd, "h", 50)[0] != info["indexFormat"]:
+                rep.warn(f"WOFF2 glyf indexFormat {info['indexFormat']} differs from head.indexToLocFormat")
+            tables["glyf"], tables["loca"] = gl, lo
+            hdr["glyf_transform"] = info
+            if info.get("unused_stream_bytes"):
+                rep.warn(f"WOFF2 glyf transform: unused stream bytes {info['unused_stream_bytes']}")
+        elif tv.get("glyf") == 0 or tv.get("loca") == 0:
+            raw |= {"glyf", "loca"} & set(tables)
+        if "hmtx" in tables and tv.get("hmtx") == 1:
+            if "glyf" in raw or "glyf" not in tables or "loca" not in tables:
+                raw.add("hmtx")
+                return raw
+            mx, hh, hd = tables.get("maxp") or b"", tables.get("hhea") or b"", tables.get("head") or b""
+            try:
+                ng, nh, lf = _u(mx, "H", 4)[0], _u(hh, "H", 34)[0], _u(hd, "h", 50)[0]
+                tables["hmtx"], info = GL.woff2_reconstruct_hmtx(tables["hmtx"], ng, nh, tables["glyf"], tables["loca"], lf)
+                info["reversed"] = True
+                hdr["hmtx_transform"] = info
+            except (GL.GlyfError, struct.error, IndexError) as ex:
+                rep.warn(f"WOFF2 hmtx transform could not be reversed ({ex}); transformed table kept raw")
+                hdr["hmtx_transform"] = {"reversed": False, "error": str(ex)}
+                raw.add("hmtx")
+        return raw
+
     def _woff2(self, data, rep, opts):
         sig, flavor, length, n, _res, tot, ctot = _u(data, "4s4sIHHII", 0)
         hdr = {"flavor": _tag(flavor) if flavor != b"\0\1\0\0" else "TrueType", "length": length, "numTables": n,
@@ -471,10 +579,15 @@ class FontConverter:
                 q += ln
             if q != len(raw):
                 rep.warn(f"WOFF2 table directory accounts for {q} bytes, Brotli stream gave {len(raw)}")
-            # glyf/loca (transform 0) and hmtx (transform 1) are stored transformed: kept out of the sfnt decode
-            D, s = decode_sfnt({k: v for k, v in tables.items() if k not in ("glyf", "loca", "hmtx")}, rep, opts, dirs)
-            if "glyf" in tables:
-                s["outlines"] = "TrueType (glyf; WOFF2-transformed stream kept raw)"
+            # glyf/loca (transform 0) and hmtx (transform 1) are stored transformed: reversed to the original tables
+            tv = {e["tag"]: e["transform_version"] for e in dirs}
+            kept_raw = self._woff2_untransform(tables, tv, hdr, rep)
+            D, s = decode_sfnt({k: v for k, v in tables.items() if k not in kept_raw}, rep, opts, dirs)
+            if kept_raw:
+                for k in kept_raw:
+                    D.setdefault("raw_tables", {})[k] = Blob(tables[k], None, f"table {k} (WOFF2-transformed, not reversed)")
+                if "glyf" in kept_raw:
+                    s["outlines"] = "TrueType (glyf; WOFF2-transformed stream kept raw)"
             rep.data.update(D)
             rep.summary.update(s)
             _md(rep, D, opts)
