@@ -65,7 +65,7 @@ def _write(rep, fmt: str, opts: Options, out_dir: str | None, pretty: bool, src:
         else:
             os.makedirs(out_dir, exist_ok=True)
             p = os.path.join(out_dir, os.path.basename(src) + "." + ext)
-            with open(p, "w", encoding="utf-8") as f:
+            with open(p, "w", encoding="utf-8", newline="\n") as f:
                 f.write(text)
             written.append(p)
     return written

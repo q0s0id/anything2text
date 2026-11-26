@@ -5,3 +5,4 @@ bridges/*/target/
 *.egg-info/
 /out-*/
 bin/
+/build-win/
