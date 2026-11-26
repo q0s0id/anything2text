@@ -48,7 +48,9 @@ def norm(r):
     d = {k: v for k, v in r.data.items() if k not in ("woff2", "woff", "table_directory", "file", "raw_tables", "sfnt_version")}
     d = jsonable(d, Options())
     if "head" in d:
-        d["head"] = dict(d["head"], flags=d["head"]["flags"] & ~0x800, checkSumAdjustment=None)
+        # the WOFF2 encoder sets flags bit 11, rewrites checkSumAdjustment and may switch to long loca (4-byte glyph
+        # padding can overflow a short loca): those head fields legitimately differ
+        d["head"] = dict(d["head"], flags=d["head"]["flags"] & ~0x800, checkSumAdjustment=None, indexToLocFormat=None)
     s = {k: v for k, v in r.summary.items() if k not in ("kind", "tables")}
     return d, s
 
@@ -177,11 +179,15 @@ def ft_woff2_decoded(data):
     return TTFont(io.BytesIO(b.getvalue()))
 
 
-def compare_glyphs(a_glyf, a_loca, ref_font, label, errs):
+def compare_glyphs(a_glyf, a_loca, ref_font, label, errs, loca_format=None):
     """Compile every glyph from a2t's glyf/loca via fontTools and compare with ref_font's compiled glyphs."""
+    import copy
     f = TTFont()
-    for t in ("head", "maxp", "hhea"):
+    for t in ("maxp", "hhea"):
         f[t] = ref_font[t]
+    f["head"] = copy.copy(ref_font["head"])
+    if loca_format is not None:
+        f["head"].indexToLocFormat = loca_format
     f.setGlyphOrder(ref_font.getGlyphOrder())
     from fontTools.ttLib import newTable
     lo = newTable("loca")
@@ -244,7 +250,7 @@ def check_ttf(path, errs, quick=False):
                 errs.append(f"{name}: hmtx not reversed {h['hmtx_transform']}")
             if raw["hmtx"].data != font.reader["hmtx"]:
                 errs.append(f"{name}: reconstructed hmtx != original hmtx")
-        compare_glyphs(raw["glyf"].data, raw["loca"].data, font, f"{name} [{lab}]", errs)
+        compare_glyphs(raw["glyf"].data, raw["loca"].data, font, f"{name} [{lab}]", errs, h["glyf_transform"]["indexFormat"])
     return True
 
 
@@ -266,7 +272,7 @@ def check_woff2(path, errs):
     check_ref(raw, data, name, errs, bool(h["glyf_transform"]["optionFlags"] & 1))
     if "hmtx" in raw and raw["hmtx"].data != ref.reader["hmtx"]:
         errs.append(f"{name}: reconstructed hmtx != fontTools WOFF2 decode")
-    compare_glyphs(raw["glyf"].data, raw["loca"].data, TTFont(io.BytesIO(data)), name, errs)
+    compare_glyphs(raw["glyf"].data, raw["loca"].data, TTFont(io.BytesIO(data)), name, errs, h["glyf_transform"]["indexFormat"])
     if a2t_records(rw) != ft_records(TTFont(io.BytesIO(data))):
         errs.append(f"{name}: glyph records differ from fontTools")
     return True
