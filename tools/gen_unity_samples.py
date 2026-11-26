@@ -8,6 +8,9 @@
 * notree_v17.assets    v17, type trees disabled: TextAsset (hand-decoded), Texture2D + AudioClip (layout heuristics)
 * pcm16.fsb            FSB5 PCM16 bank (2 samples, loop chunk, names) - also the AudioClip payload above
 * tt_v15_be.assets     v15 big-endian, type tree, TextAsset (class id per object, script index, stripped byte)
+* tt_compressed_tex.assets  v22, block-compressed Texture2D objects: DXT1 8x8 (solid red / blue / 3-colour blocks),
+  DXT5 6x5 (non-multiple-of-4 size, alpha ramp), ETC_RGB4 8x4, ETC2_RGBA8 4x4, EAC_R 4x4, plus pseudo-random blocks
+  per format (DXT1/DXT5/BC4/BC5/BC7/ETC/ETC2/EAC 8x8) for the texture2ddecoder cross-check
 """
 import os
 import struct
@@ -325,8 +328,38 @@ def v15_be():
     return serialized(15, e, [(49, TEXT_TREE)], [(7, 0, text_obj(e, "be_text", "big endian text asset"))], uver="5.3.4f1")
 
 
+def compressed_tex_blocks():
+    """(name, width, height, unity format id, data) for tt_compressed_tex.assets."""
+    import random
+    red, blue = 0xF800, 0x001F
+    dxt1 = (struct.pack("<HHI", red, blue, 0) + struct.pack("<HHI", red, blue, 0x55555555)   # all c0 / all c1
+            + struct.pack("<HHI", blue, red, 0xAAAAAAAA) + struct.pack("<HHI", blue, red, 0xFFFFFFFF))  # 3-colour: mid / black
+    # DXT5 6x5 -> 2x2 blocks: alpha a0=255 a1=0 indices 0..7 ramp, colour white
+    ab = bytes([255, 0]) + (sum(((i % 8) << (3 * i)) for i in range(16))).to_bytes(6, "little")
+    dxt5 = (ab + struct.pack("<HHI", 0xFFFF, 0, 0)) * 4
+    # ETC1 individual mode: block 1 base (15,0,0)/(0,15,0) table 0 no flip, all pixel indices 0 (+2)
+    etc = struct.pack(">II", (15 << 28) | (0 << 24) | (0 << 20) | (15 << 16), 0) * 2
+    # ETC2 RGBA8: EAC alpha base 128 mult 1 table 0, indices 0 (-3) ; colour differential mode R=31 others 0
+    eac_a = struct.pack(">Q", (128 << 56) | (1 << 52))
+    etc2 = eac_a + struct.pack(">II", (31 << 27) | 2, 0)
+    eacr = struct.pack(">Q", (100 << 56) | (2 << 52) | (0 << 48) | sum(4 << (45 - 3 * i) for i in range(16)))
+    out = [("dxt1_8x8", 8, 8, 10, dxt1), ("dxt5_6x5", 6, 5, 12, dxt5), ("etc1_8x4", 8, 4, 34, etc),
+           ("etc2rgba8_4x4", 4, 4, 47, etc2), ("eacr_4x4", 4, 4, 41, eacr)]
+    rnd = random.Random(2026)
+    for name, fid, bs in (("DXT1", 10, 8), ("DXT5", 12, 16), ("BC4", 26, 8), ("BC5", 27, 16), ("ETC_RGB4", 34, 8),
+                          ("ETC2_RGB", 45, 8), ("ETC2_RGBA1", 46, 8), ("ETC2_RGBA8", 47, 16), ("EAC_R", 41, 8), ("EAC_RG", 43, 16), ("BC7", 25, 16)):
+        out.append((f"random_{name}", 8, 8, fid, bytes(rnd.getrandbits(8) for _ in range(4 * bs))))
+    return out
+
+
+def compressed_tex():
+    e = "<"
+    objs = [(10 + i, 0, tex_obj(e, n, wd, ht, fid, data)) for i, (n, wd, ht, fid, data) in enumerate(compressed_tex_blocks())]
+    return serialized(22, e, [(28, TEX_TREE)], objs)
+
+
 FILES = {"pcm16.fsb": fsb5_pcm16, "tt_v22.assets": v22, "tt_v22.assets.resS": resS, "tt_v22.resource": resource, "tt_bundle.unity3d": bundle,
-         "notree_v17.assets": notree, "tt_v15_be.assets": v15_be}
+         "notree_v17.assets": notree, "tt_v15_be.assets": v15_be, "tt_compressed_tex.assets": compressed_tex}
 
 
 def main():

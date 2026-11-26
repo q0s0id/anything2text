@@ -1,0 +1,428 @@
+"""Block-compressed GPU texture decoders (stdlib only) -> RGBA8 rows (first row = first row of the data).
+
+Formats: BC1/DXT1, BC2/DXT3, BC3/DXT5, BC4, BC5 (S3TC / RGTC), BC7 (BPTC, all 8 modes, partitions, rotation,
+index selection), ETC1, ETC2 RGB (individual / differential / T / H /
+planar modes), ETC2 RGBA1 (punch-through alpha), ETC2 RGBA8 (EAC alpha), EAC R11 / RG11 (unsigned + signed).
+Checked block-for-block against the ``texture2ddecoder`` package (Perfare's Texture2DDecoder, what UnityPy /
+AssetStudio export) on random blocks; identical except where the specs are followed on purpose:
+* DXT3/DXT5 colour blocks always use 4-colour interpolation (D3D/Khronos spec; Texture2DDecoder switches to the
+  BC1 3-colour mode when c0 <= c1);
+* ETC2 RGBA1 punch-through transparent pixels are (0, 0, 0, 0) (spec) instead of the base colour with alpha 0;
+* BC4 / EAC R single-channel output as grey (R = G = B) instead of red only; BC5 / EAC RG -> (R, G, 0);
+* signed EAC (rare) may differ by 1 from Texture2DDecoder's float rounding.
+DXT1 3-colour index 3 is opaque black (Unity's DXT1 has no alpha; same as Texture2DDecoder).
+
+    decode(fmt, width, height, data) -> bytes (width*height*4 RGBA) | None for an unknown format
+    block_bytes(fmt) -> 8 or 16; data_size(fmt, w, h) -> bytes needed for the top mip
+"""
+
+FORMATS = {   # name -> (bytes per 4x4 block, decoder name)
+    "DXT1": (8, "bc1"), "BC1": (8, "bc1"), "DXT3": (16, "bc2"), "BC2": (16, "bc2"), "DXT5": (16, "bc3"), "BC3": (16, "bc3"),
+    "BC4": (8, "bc4"), "BC5": (16, "bc5"), "BC7": (16, "bc7"), "ETC_RGB4": (8, "etc1"), "ETC1": (8, "etc1"), "ETC2_RGB": (8, "etc2"),
+    "ETC2_RGBA1": (8, "etc2a1"), "ETC2_RGBA8": (16, "etc2a8"), "EAC_R": (8, "eacr"), "EAC_R_SIGNED": (8, "eacrs"),
+    "EAC_RG": (16, "eacrg"), "EAC_RG_SIGNED": (16, "eacrgs"),
+}
+
+
+def block_bytes(fmt):
+    return FORMATS[fmt][0] if fmt in FORMATS else None
+
+
+def data_size(fmt, w, h):
+    return ((w + 3) // 4) * ((h + 3) // 4) * FORMATS[fmt][0]
+
+
+# ---------------------------------------------------------------- BCn
+def _c565(v):
+    r, g, b = (v >> 11) & 31, (v >> 5) & 63, v & 31
+    return (r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2)
+
+
+def _bc1_colors(blk, o, force4=False):
+    c0 = blk[o] | blk[o + 1] << 8
+    c1 = blk[o + 2] | blk[o + 3] << 8
+    r0, g0, b0 = _c565(c0)
+    r1, g1, b1 = _c565(c1)
+    if c0 > c1 or force4:
+        return ((r0, g0, b0, 255), (r1, g1, b1, 255),
+                ((2 * r0 + r1) // 3, (2 * g0 + g1) // 3, (2 * b0 + b1) // 3, 255),
+                ((r0 + 2 * r1) // 3, (g0 + 2 * g1) // 3, (b0 + 2 * b1) // 3, 255))
+    # 3-colour mode: index 3 is black; Unity's DXT1 has no alpha channel, so it is opaque (as Texture2DDecoder)
+    return ((r0, g0, b0, 255), (r1, g1, b1, 255), ((r0 + r1) // 2, (g0 + g1) // 2, (b0 + b1) // 2, 255), (0, 0, 0, 255))
+
+
+def _bc1(blk, o=0, force4=False):
+    pal = _bc1_colors(blk, o, force4)
+    idx = blk[o + 4] | blk[o + 5] << 8 | blk[o + 6] << 16 | blk[o + 7] << 24
+    out = []
+    for i in range(16):
+        out.append(pal[(idx >> (2 * i)) & 3])
+    return out
+
+
+def _bc3_alpha(blk, o):
+    a0, a1 = blk[o], blk[o + 1]
+    if a0 > a1:
+        pal = [a0, a1] + [((7 - i) * a0 + i * a1) // 7 for i in range(1, 7)]
+    else:
+        pal = [a0, a1] + [((5 - i) * a0 + i * a1) // 5 for i in range(1, 5)] + [0, 255]
+    bits = int.from_bytes(blk[o + 2:o + 8], "little")
+    return [pal[(bits >> (3 * i)) & 7] for i in range(16)]
+
+
+def _rgb_with_alpha(rgb, alpha):
+    return [(c[0], c[1], c[2], a) for c, a in zip(rgb, alpha)]
+
+
+def _bc2(blk):
+    bits = int.from_bytes(blk[0:8], "little")
+    alpha = [((bits >> (4 * i)) & 15) * 17 for i in range(16)]
+    return _rgb_with_alpha(_bc1(blk, 8, True), alpha)
+
+
+def _bc3(blk):
+    return _rgb_with_alpha(_bc1(blk, 8, True), _bc3_alpha(blk, 0))
+
+
+def _bc4(blk):
+    return [(v, v, v, 255) for v in _bc3_alpha(blk, 0)]
+
+
+def _bc5(blk):
+    return [(r, g, 0, 255) for r, g in zip(_bc3_alpha(blk, 0), _bc3_alpha(blk, 8))]
+
+
+# ---------------------------------------------------------------- ETC1 / ETC2 / EAC
+_ETC1_MOD = ((2, 8), (5, 17), (9, 29), (13, 42), (18, 60), (24, 80), (33, 106), (47, 183))
+_ETC2_DIST = (3, 6, 11, 16, 23, 32, 41, 64)
+_EAC_MOD = ((-3, -6, -9, -15, 2, 5, 8, 14), (-3, -7, -10, -13, 2, 6, 9, 12), (-2, -5, -8, -13, 1, 4, 7, 12),
+            (-2, -4, -6, -13, 1, 3, 5, 12), (-3, -6, -8, -12, 2, 5, 7, 11), (-3, -7, -9, -11, 2, 6, 8, 10),
+            (-4, -7, -8, -11, 3, 6, 7, 10), (-3, -5, -8, -11, 2, 4, 7, 10), (-2, -6, -8, -10, 1, 5, 7, 9),
+            (-2, -5, -8, -10, 1, 4, 7, 9), (-2, -4, -8, -10, 1, 3, 7, 9), (-2, -5, -7, -10, 1, 4, 6, 9),
+            (-3, -4, -7, -10, 2, 3, 6, 9), (-1, -2, -3, -10, 0, 1, 2, 9), (-4, -6, -8, -9, 3, 5, 7, 8),
+            (-3, -5, -7, -9, 2, 4, 6, 8))
+_SIGNED3 = (0, 1, 2, 3, -4, -3, -2, -1)
+
+
+def _cl(v):
+    return 0 if v < 0 else 255 if v > 255 else v
+
+
+def _etc(b, mode):
+    """mode: 1 = ETC1, 2 = ETC2 RGB, 3 = ETC2 punch-through (RGBA1). -> 16 RGBA in row-major order."""
+    hi = int.from_bytes(b[0:4], "big")
+    lo = int.from_bytes(b[4:8], "big")
+    bit33 = (hi >> 1) & 1
+    out = [None] * 16
+    diff = bit33 if mode != 3 else 1
+    opaque = bit33 if mode == 3 else 1
+    if diff:
+        r, g, bl = hi >> 27, (hi >> 19) & 31, (hi >> 11) & 31
+        dr, dg, db = _SIGNED3[(hi >> 24) & 7], _SIGNED3[(hi >> 16) & 7], _SIGNED3[(hi >> 8) & 7]
+        r2, g2, b2 = r + dr, g + dg, bl + db
+        if mode != 1 and not 0 <= r2 <= 31:
+            return _etc2_t(hi, lo, opaque)
+        if mode != 1 and not 0 <= g2 <= 31:
+            return _etc2_h(hi, lo, opaque)
+        if mode != 1 and not 0 <= b2 <= 31:
+            return _etc2_planar(hi, lo)
+        r2, g2, b2 = r2 & 31, g2 & 31, b2 & 31
+        base = (((r << 3) | (r >> 2), (g << 3) | (g >> 2), (bl << 3) | (bl >> 2)),
+                ((r2 << 3) | (r2 >> 2), (g2 << 3) | (g2 >> 2), (b2 << 3) | (b2 >> 2)))
+    else:
+        base = (((hi >> 28) * 17, ((hi >> 20) & 15) * 17, ((hi >> 12) & 15) * 17),
+                (((hi >> 24) & 15) * 17, ((hi >> 16) & 15) * 17, ((hi >> 8) & 15) * 17))
+    tabs = (_ETC1_MOD[(hi >> 5) & 7], _ETC1_MOD[(hi >> 2) & 7])
+    flip = hi & 1
+    for i in range(16):
+        x, y = i >> 2, i & 3
+        sb = (y >= 2) if flip else (x >= 2)
+        idx = ((lo >> (i + 15)) & 2) | ((lo >> i) & 1)
+        a, bb = tabs[sb]
+        if not opaque:
+            if idx == 2:
+                out[y * 4 + x] = (0, 0, 0, 0)
+                continue
+            m = (0, bb, 0, -bb)[idx]
+        else:
+            m = (a, bb, -a, -bb)[idx]
+        c = base[sb]
+        out[y * 4 + x] = (_cl(c[0] + m), _cl(c[1] + m), _cl(c[2] + m), 255)
+    return out
+
+
+def _paint(lo, pal, opaque):
+    out = [None] * 16
+    for i in range(16):
+        x, y = i >> 2, i & 3
+        idx = ((lo >> (i + 15)) & 2) | ((lo >> i) & 1)
+        out[y * 4 + x] = (0, 0, 0, 0) if (not opaque and idx == 2) else pal[idx]
+    return out
+
+
+def _etc2_t(hi, lo, opaque):
+    r1 = (((hi >> 27) & 3) << 2) | ((hi >> 24) & 3)
+    g1, b1 = (hi >> 20) & 15, (hi >> 16) & 15
+    r2, g2, b2 = (hi >> 12) & 15, (hi >> 8) & 15, (hi >> 4) & 15
+    d = _ETC2_DIST[(((hi >> 2) & 3) << 1) | (hi & 1)]
+    c1 = (r1 * 17, g1 * 17, b1 * 17)
+    c2 = (r2 * 17, g2 * 17, b2 * 17)
+    pal = ((*c1, 255), (_cl(c2[0] + d), _cl(c2[1] + d), _cl(c2[2] + d), 255), (*c2, 255),
+           (_cl(c2[0] - d), _cl(c2[1] - d), _cl(c2[2] - d), 255))
+    return _paint(lo, pal, opaque)
+
+
+def _etc2_h(hi, lo, opaque):
+    r1 = (hi >> 27) & 15
+    g1 = (((hi >> 24) & 7) << 1) | ((hi >> 20) & 1)
+    b1 = (((hi >> 19) & 1) << 3) | ((hi >> 15) & 7)
+    r2, g2, b2 = (hi >> 11) & 15, (hi >> 7) & 15, (hi >> 3) & 15
+    c1 = (r1 * 17, g1 * 17, b1 * 17)
+    c2 = (r2 * 17, g2 * 17, b2 * 17)
+    v1 = (c1[0] << 16) | (c1[1] << 8) | c1[2]
+    v2 = (c2[0] << 16) | (c2[1] << 8) | c2[2]
+    d = _ETC2_DIST[(((hi >> 2) & 1) << 2) | ((hi & 1) << 1) | (1 if v1 >= v2 else 0)]
+    pal = tuple((_cl(c[0] + s), _cl(c[1] + s), _cl(c[2] + s), 255) for c, s in ((c1, d), (c1, -d), (c2, d), (c2, -d)))
+    return _paint(lo, pal, opaque)
+
+
+def _etc2_planar(hi, lo):
+    v = (hi << 32) | lo
+    ro = (v >> 57) & 63
+    go = (((v >> 56) & 1) << 6) | ((v >> 49) & 63)
+    bo = (((v >> 48) & 1) << 5) | (((v >> 43) & 3) << 3) | ((v >> 39) & 7)
+    rh = (((v >> 34) & 31) << 1) | ((v >> 32) & 1)
+    gh, bh = (v >> 25) & 127, (v >> 19) & 63
+    rv, gv, bv = (v >> 13) & 63, (v >> 6) & 127, v & 63
+    e6 = lambda c: (c << 2) | (c >> 4)
+    e7 = lambda c: (c << 1) | (c >> 6)
+    O = (e6(ro), e7(go), e6(bo))
+    H = (e6(rh), e7(gh), e6(bh))
+    V = (e6(rv), e7(gv), e6(bv))
+    out = []
+    for y in range(4):
+        for x in range(4):
+            out.append(tuple(_cl((x * (H[k] - O[k]) + y * (V[k] - O[k]) + 4 * O[k] + 2) >> 2) for k in range(3)) + (255,))
+    return out
+
+
+def _eac8(b, o=0):
+    """EAC alpha block (8-bit values), row-major."""
+    v = int.from_bytes(b[o:o + 8], "big")
+    base, mult, tab = v >> 56, (v >> 52) & 15, _EAC_MOD[(v >> 48) & 15]
+    out = [0] * 16
+    for i in range(16):
+        out[(i & 3) * 4 + (i >> 2)] = _cl(base + tab[(v >> (45 - 3 * i)) & 7] * mult)
+    return out
+
+
+def _eac11(b, o=0, signed=False):
+    """EAC R11 block -> 8-bit values (11-bit value >> 3; signed: mapped to 0..255 like Texture2DDecoder)."""
+    v = int.from_bytes(b[o:o + 8], "big")
+    base, mult, tab = v >> 56, (v >> 52) & 15, _EAC_MOD[(v >> 48) & 15]
+    out = [0] * 16
+    if signed:
+        base = base - 256 if base > 127 else base
+        if base == -128:
+            base = -127
+    for i in range(16):
+        m = tab[(v >> (45 - 3 * i)) & 7]
+        if signed:
+            val = base * 8 + m * (mult * 8 if mult else 1)
+            val = -1023 if val < -1023 else 1023 if val > 1023 else val
+            px = (val + 1023) * 255 // 2046
+        else:
+            val = base * 8 + 4 + m * (mult * 8 if mult else 1)
+            val = 0 if val < 0 else 2047 if val > 2047 else val
+            px = val >> 3
+        out[(i & 3) * 4 + (i >> 2)] = px
+    return out
+
+
+def _etc1(b):
+    return _etc(b, 1)
+
+
+def _etc2(b):
+    return _etc(b, 2)
+
+
+def _etc2a1(b):
+    return _etc(b, 3)
+
+
+def _etc2a8(b):
+    return _rgb_with_alpha(_etc(b[8:16], 2), _eac8(b, 0))
+
+
+def _eacr(b):
+    return [(v, v, v, 255) for v in _eac11(b)]
+
+
+def _eacrs(b):
+    return [(v, v, v, 255) for v in _eac11(b, signed=True)]
+
+
+def _eacrg(b):
+    return [(r, g, 0, 255) for r, g in zip(_eac11(b, 0), _eac11(b, 8))]
+
+
+def _eacrgs(b):
+    return [(r, g, 0, 255) for r, g in zip(_eac11(b, 0, True), _eac11(b, 8, True))]
+
+
+# ---------------------------------------------------------------- BC7 (BPTC)
+# BPTC (BC7) partition / anchor tables (D3D11 / Khronos BPTC spec); partitions packed 2 bits per pixel
+_BC7_P2 = (
+    0x50505050, 0x40404040, 0x54545454, 0x54505040, 0x50404000, 0x55545450,
+    0x55545040, 0x54504000, 0x50400000, 0x55555450, 0x55544000, 0x54400000,
+    0x55555440, 0x55550000, 0x55555500, 0x55000000, 0x55150100, 0x00004054,
+    0x15010000, 0x00405054, 0x00004050, 0x15050100, 0x05010000, 0x40505054,
+    0x00404050, 0x05010100, 0x14141414, 0x05141450, 0x01155440, 0x00555500,
+    0x15014054, 0x05414150, 0x44444444, 0x55005500, 0x11441144, 0x05055050,
+    0x05500550, 0x11114444, 0x41144114, 0x44111144, 0x15055054, 0x01055040,
+    0x05041050, 0x05455150, 0x14414114, 0x50050550, 0x41411414, 0x00141400,
+    0x00041504, 0x00105410, 0x10541000, 0x04150400, 0x50410514, 0x41051450,
+    0x05415014, 0x14054150, 0x41050514, 0x41505014, 0x40011554, 0x54150140,
+    0x50505500, 0x00555050, 0x15151010, 0x54540404,
+)
+_BC7_P3 = (
+    0xAA685050, 0x6A5A5040, 0x5A5A4200, 0x5450A0A8, 0xA5A50000, 0xA0A05050,
+    0x5555A0A0, 0x5A5A5050, 0xAA550000, 0xAA555500, 0xAAAA5500, 0x90909090,
+    0x94949494, 0xA4A4A4A4, 0xA9A59450, 0x2A0A4250, 0xA5945040, 0x0A425054,
+    0xA5A5A500, 0x55A0A0A0, 0xA8A85454, 0x6A6A4040, 0xA4A45000, 0x1A1A0500,
+    0x0050A4A4, 0xAAA59090, 0x14696914, 0x69691400, 0xA08585A0, 0xAA821414,
+    0x50A4A450, 0x6A5A0200, 0xA9A58000, 0x5090A0A8, 0xA8A09050, 0x24242424,
+    0x00AA5500, 0x24924924, 0x24499224, 0x50A50A50, 0x500AA550, 0xAAAA4444,
+    0x66660000, 0xA5A0A5A0, 0x50A050A0, 0x69286928, 0x44AAAA44, 0x66666600,
+    0xAA444444, 0x54A854A8, 0x95809580, 0x96969600, 0xA85454A8, 0x80959580,
+    0xAA141414, 0x96960000, 0xAAAA1414, 0xA05050A0, 0xA0A5A5A0, 0x96000000,
+    0x40804080, 0xA9A8A9A8, 0xAAAAAA44, 0x2A4A5254,
+)
+_BC7_A2 = (15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 2, 8, 2, 2, 8, 8, 15, 2, 8, 2, 2, 8, 8, 2, 2,
+            15, 15, 6, 8, 2, 8, 15, 15, 2, 8, 2, 2, 2, 15, 15, 6, 6, 2, 6, 8, 15, 15, 2, 2, 15, 15, 15, 15, 15, 2, 2, 15)
+_BC7_A3A = (3, 3, 15, 15, 8, 3, 15, 15, 8, 8, 6, 6, 6, 5, 3, 3, 3, 3, 8, 15, 3, 3, 6, 10, 5, 8, 8, 6, 8, 5, 15, 15,
+            8, 15, 3, 5, 6, 10, 8, 15, 15, 3, 15, 5, 15, 15, 15, 15, 3, 15, 5, 5, 5, 8, 5, 10, 5, 10, 8, 13, 15, 12, 3, 3)
+_BC7_A3B = (15, 8, 8, 3, 15, 15, 3, 8, 15, 15, 15, 15, 15, 15, 15, 8, 15, 8, 15, 3, 15, 8, 15, 8, 3, 15, 6, 10, 15, 15, 10, 8,
+            15, 3, 15, 10, 10, 8, 9, 10, 6, 15, 8, 15, 3, 6, 6, 8, 15, 3, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 3, 15, 15, 8)
+_BC7_W = {2: (0, 21, 43, 64), 3: (0, 9, 18, 27, 37, 46, 55, 64),
+          4: (0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64)}
+# mode -> (subsets, partition bits, rotation bits, index-selection bit, colour bits, alpha bits, endpoint p-bits,
+#          shared p-bits, index bits, secondary index bits)
+_BC7_MODES = ((3, 4, 0, 0, 4, 0, 1, 0, 3, 0), (2, 6, 0, 0, 6, 0, 0, 1, 3, 0), (3, 6, 0, 0, 5, 0, 0, 0, 2, 0),
+              (2, 6, 0, 0, 7, 0, 1, 0, 2, 0), (1, 0, 2, 1, 5, 6, 0, 0, 2, 3), (1, 0, 2, 0, 7, 8, 0, 0, 2, 2),
+              (1, 0, 0, 0, 7, 7, 1, 0, 4, 0), (2, 6, 0, 0, 5, 5, 1, 0, 2, 0))
+
+
+def _bc7(blk):
+    v = int.from_bytes(blk, "little")
+    if not v & 0xFF:
+        return [(0, 0, 0, 0)] * 16          # reserved mode 8: transparent black
+    mode = ((v & 0xFF) & -(v & 0xFF)).bit_length() - 1
+    ns, pb, rb, isb, cb, ab, epb, spb, ib, ib2 = _BC7_MODES[mode]
+    pos = mode + 1
+
+    def rd(n):
+        nonlocal pos
+        r = (v >> pos) & ((1 << n) - 1)
+        pos += n
+        return r
+    part = rd(pb)
+    rot = rd(rb)
+    isel = rd(isb)
+    ne = ns * 2
+    ep = [[0, 0, 0, 255] for _ in range(ne)]
+    for c in range(3):
+        for e in range(ne):
+            ep[e][c] = rd(cb)
+    if ab:
+        for e in range(ne):
+            ep[e][3] = rd(ab)
+    nb_c, nb_a = cb, ab
+    if epb:
+        for e in range(ne):
+            p = rd(1)
+            for c in range(4 if ab else 3):
+                ep[e][c] = (ep[e][c] << 1) | p
+        nb_c += 1
+        nb_a += 1 if ab else 0
+    elif spb:
+        for sub in range(ns):
+            p = rd(1)
+            for e in (2 * sub, 2 * sub + 1):
+                for c in range(3):
+                    ep[e][c] = (ep[e][c] << 1) | p
+        nb_c += 1
+    for e in range(ne):
+        for c in range(3):
+            ep[e][c] = (ep[e][c] << (8 - nb_c)) | (ep[e][c] >> (2 * nb_c - 8))
+        if ab:
+            ep[e][3] = (ep[e][3] << (8 - nb_a)) | (ep[e][3] >> (2 * nb_a - 8))
+    if ns == 1:
+        pmap, anchors = 0, (0,)
+    elif ns == 2:
+        pmap, anchors = _BC7_P2[part], (0, _BC7_A2[part])
+    else:
+        pmap, anchors = _BC7_P3[part], (0, _BC7_A3A[part], _BC7_A3B[part])
+    subs = [(pmap >> (2 * i)) & 3 for i in range(16)]
+    idx1 = [rd(ib - 1 if i in anchors else ib) for i in range(16)]   # anchors are pixel 0 / subset anchors
+    idx2 = [rd(ib2 - 1 if i == 0 else ib2) for i in range(16)] if ib2 else None
+    w1, w2 = _BC7_W[ib], _BC7_W[ib2] if ib2 else None
+    out = []
+    for i in range(16):
+        s0 = subs[i]
+        lo, hi = ep[2 * s0], ep[2 * s0 + 1]
+        if idx2 is None:
+            wc = wa = w1[idx1[i]]
+        elif isel:
+            wc, wa = w2[idx2[i]], w1[idx1[i]]
+        else:
+            wc, wa = w1[idx1[i]], w2[idx2[i]]
+        px = [(lo[c] * (64 - wc) + hi[c] * wc + 32) >> 6 for c in range(3)]
+        px.append((lo[3] * (64 - wa) + hi[3] * wa + 32) >> 6)
+        if rot:
+            px[3], px[rot - 1] = px[rot - 1], px[3]
+        out.append(tuple(px))
+    return out
+
+
+_DEC = {"bc7": _bc7, "bc1": _bc1, "bc2": _bc2, "bc3": _bc3, "bc4": _bc4, "bc5": _bc5, "etc1": _etc1, "etc2": _etc2, "etc2a1": _etc2a1,
+        "etc2a8": _etc2a8, "eacr": _eacr, "eacrs": _eacrs, "eacrg": _eacrg, "eacrgs": _eacrgs}
+
+
+def decode_block(fmt, blk):
+    """16 (r, g, b, a) tuples, row-major."""
+    return _DEC[FORMATS[fmt][1]](bytes(blk))
+
+
+def decode(fmt, w, h, data):
+    """RGBA8 for the top mip (``data`` may hold more: mips are ignored). None for unknown formats; ValueError when
+    ``data`` is shorter than ``data_size``."""
+    if fmt not in FORMATS:
+        return None
+    bs, name = FORMATS[fmt]
+    dec = _DEC[name]
+    bw, bh = (w + 3) // 4, (h + 3) // 4
+    if len(data) < bw * bh * bs:
+        raise ValueError(f"{fmt}: {len(data)} bytes < {bw * bh * bs} needed for {w}x{h}")
+    W = bw * 4
+    out = bytearray(W * bh * 4 * 4)
+    cache = {}
+    row = W * 4
+    p = 0
+    for by in range(bh):
+        for bx in range(bw):
+            blk = data[p:p + bs]
+            p += bs
+            px = cache.get(blk)
+            if px is None:
+                px = bytes(v for c in dec(blk) for v in c)
+                if len(cache) < 65536:
+                    cache[blk] = px
+            base = by * 4 * row + bx * 16
+            for y in range(4):
+                o = base + y * row
+                out[o:o + 16] = px[y * 16:y * 16 + 16]
+    if W == w and bh * 4 == h:
+        return bytes(out)
+    return b"".join(bytes(out[y * row:y * row + w * 4]) for y in range(h))

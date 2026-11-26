@@ -8,7 +8,8 @@
   TypelessData, alignment flags); without one, TextAsset and the leading ``m_Name`` are read by hand and the
   object bytes stay raw.  Every object's bytes are kept raw when not fully consumed.
 * extraction: TextAsset -> child (text/bytes), Texture2D -> header fields + first mip as PNG child for
-  Alpha8/R8/RGB24/RGBA32/ARGB32/BGRA32/RGB565/ARGB4444/RGBA4444/R16 (else raw data child), resolving ``m_StreamData``
+  Alpha8/R8/RGB24/RGBA32/ARGB32/BGRA32/RGB565/ARGB4444/RGBA4444/R16 + block-compressed DXT1/DXT3/DXT5/BC4/BC5/BC7/ETC/ETC2/EAC
+  via ``a2t.texdecode`` (else raw data child), resolving ``m_StreamData``
   against .resS siblings (bundle nodes or files next to the .assets); AudioClip -> resource (FSB5 etc.) child from
   ``m_Resource`` (.resource) or inline ``m_AudioData``.
 """
@@ -19,7 +20,7 @@ import os
 import re
 import struct
 
-from .. import budget
+from .. import budget, texdecode
 from ..core import Blob, Report, partial_convert as _partial
 from ..markdown import esc
 from ..registry import register
@@ -464,6 +465,8 @@ def _to_rgba(fmt, w, h, raw, big):
     return None
 
 
+# pure-Python block decoding costs ~10-30 us per 4x4 block: 2048x2048 (262k blocks) is the largest decoded
+MAX_BLOCK_DECODE_PIXELS = 2048 * 2048
 _BPP = {1: 1, 63: 1, 3: 3, 4: 4, 5: 4, 14: 4, 7: 2, 2: 2, 13: 2, 9: 2}
 
 
@@ -507,8 +510,21 @@ def _extract(rep, o, v, data_path, big, opts):
             rep.children.append(ch)
             if len(raw) > w * h * _BPP[fmt] and not isinstance(v.get("image data"), Blob):
                 rep.unparsed.append(Blob(raw, None, f"{label}: full texture data incl. mips (streamed)"))
+        elif raw and isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0 and TEXTURE_FORMATS.get(fmt) in texdecode.FORMATS \
+                and len(raw) >= texdecode.data_size(TEXTURE_FORMATS[fmt], w, h) and w * h <= MAX_BLOCK_DECODE_PIXELS:
+            fname = TEXTURE_FORMATS[fmt]
+            rgba = texdecode.decode(fname, w, h, raw)
+            png = encode_png_rgba(w, h, _flip(rgba, w, h))
+            ch = convert_child(png, f"{data_path}!/{label}.png", opts)
+            info.update(child=len(rep.children), detected=ch.format_id,
+                        png=f"first mip decoded from {fname} (pure-Python block decoder), flipped to top-down")
+            rep.children.append(ch)
+            if not isinstance(v.get("image data"), Blob) or not v["image data"].data:
+                rep.unparsed.append(Blob(raw, None, f"{label}: {fname} texture data incl. mips (streamed)"))
         elif raw:
             info["raw_data"] = "kept raw (format not decoded to PNG)"
+            if TEXTURE_FORMATS.get(fmt) in texdecode.FORMATS and isinstance(w, int) and isinstance(h, int) and w * h > MAX_BLOCK_DECODE_PIXELS:
+                info["raw_data"] = f"kept raw ({w}x{h} exceeds the block-decoder limit of {MAX_BLOCK_DECODE_PIXELS} pixels)"
             if not isinstance(v.get("image data"), Blob) or not v["image data"].data:
                 rep.unparsed.append(Blob(raw, None, f"{label}: texture data ({TEXTURE_FORMATS.get(fmt, fmt)})"))
     elif cls == "AudioClip" and isinstance(v, dict):
