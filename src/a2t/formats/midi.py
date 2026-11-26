@@ -513,7 +513,7 @@ def describe(e: dict) -> str:
                 if k == "bpm":
                     return f"{v} BPM ({e['microseconds_per_quarter']} µs/qn)"
                 return f"{k}: {v}"
-        if e.get("meta_name") == "smpte_offset":
+        if e.get("meta_name") == "smpte_offset" and "hours" in e:
             return f"{e['hours']:02d}:{e['minutes']:02d}:{e['seconds']:02d}:{e['frames']:02d}.{e['subframes']:02d} @ {e['fps']}fps"
         return e.get("data_hex", "")
     if t and t.startswith("sysex"):
