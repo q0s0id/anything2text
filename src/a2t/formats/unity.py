@@ -1,0 +1,649 @@
+"""Unity SerializedFile (.assets, sharedassets*.assets, level*, CAB-* inside UnityFS bundles); stdlib only.
+
+* header (v9..v22+ incl. 64-bit sizes), metadata: Unity version, platform, types (class ID, stripped flag, script
+  index, script/old type hashes, v23 type-tree hash/size), **embedded type trees** (blob format v10/v12+ with local
+  string buffer + the engine's common-strings table; legacy recursive format), type dependencies, objects table
+  (path IDs incl. big IDs, byte offsets/sizes, type index, class ID), script types, externals, ref types, user info.
+* objects: with a type tree every field is decoded generically (primitives, aligned strings, vectors/maps/pairs,
+  TypelessData, alignment flags); without one, TextAsset and the leading ``m_Name`` are read by hand and the
+  object bytes stay raw.  Every object's bytes are kept raw when not fully consumed.
+* extraction: TextAsset -> child (text/bytes), Texture2D -> header fields + first mip as PNG child for
+  Alpha8/R8/RGB24/RGBA32/ARGB32/BGRA32/RGB565/ARGB4444/RGBA4444/R16 (else raw data child), resolving ``m_StreamData``
+  against .resS siblings (bundle nodes or files next to the .assets); AudioClip -> resource (FSB5 etc.) child from
+  ``m_Resource`` (.resource) or inline ``m_AudioData``.
+"""
+from __future__ import annotations
+
+import contextvars
+import os
+import re
+import struct
+
+from .. import budget
+from ..core import Blob, Report, partial_convert as _partial
+from ..markdown import esc
+from ..registry import register
+from .unity_tables import CLASS_IDS_TEXT, COMMON_STRINGS
+
+CLASS_IDS = {int(k): v for k, v in (t.split(":", 1) for t in CLASS_IDS_TEXT.split())}
+_COMMON = {}
+_p = 0
+for _s in COMMON_STRINGS.split("\0")[:-1]:
+    _COMMON[_p] = _s
+    _p += len(_s.encode()) + 1
+
+TEXTURE_FORMATS = {1: "Alpha8", 2: "ARGB4444", 3: "RGB24", 4: "RGBA32", 5: "ARGB32", 6: "ARGBFloat", 7: "RGB565",
+                   8: "BGR24", 9: "R16", 10: "DXT1", 11: "DXT3", 12: "DXT5", 13: "RGBA4444", 14: "BGRA32", 15: "RHalf",
+                   16: "RGHalf", 17: "RGBAHalf", 18: "RFloat", 19: "RGFloat", 20: "RGBAFloat", 21: "YUY2",
+                   22: "RGB9e5Float", 23: "RGBFloat", 24: "BC6H", 25: "BC7", 26: "BC4", 27: "BC5", 28: "DXT1Crunched",
+                   29: "DXT5Crunched", 30: "PVRTC_RGB2", 31: "PVRTC_RGBA2", 32: "PVRTC_RGB4", 33: "PVRTC_RGBA4",
+                   34: "ETC_RGB4", 35: "ATC_RGB4", 36: "ATC_RGBA8", 41: "EAC_R", 42: "EAC_R_SIGNED", 43: "EAC_RG",
+                   44: "EAC_RG_SIGNED", 45: "ETC2_RGB", 46: "ETC2_RGBA1", 47: "ETC2_RGBA8", 62: "RG16", 63: "R8",
+                   64: "ETC_RGB4Crunched", 65: "ETC2_RGBA8Crunched", 72: "RG32", 73: "RGB48", 74: "RGBA64"}
+for _i, _n in enumerate(("4x4", "5x5", "6x6", "8x8", "10x10", "12x12")):
+    TEXTURE_FORMATS[48 + _i] = "ASTC_RGB_" + _n
+    TEXTURE_FORMATS[54 + _i] = "ASTC_RGBA_" + _n
+    TEXTURE_FORMATS[66 + _i] = "ASTC_HDR_" + _n
+AUDIO_FORMATS = {0: "PCM", 1: "Vorbis", 2: "ADPCM", 3: "MP3", 4: "VAG", 5: "HEVAG", 6: "XMA", 7: "AAC", 8: "GCADPCM",
+                 9: "ATRAC9"}
+
+MAX_OBJECTS = 200_000
+MAX_NODES = 100_000
+MAX_DECODED_VALUES = 4_000_000
+INLINE_ARRAY = 4096  # primitive arrays longer than this are kept as raw bytes (+count)
+
+# name -> bytes of sibling files (UnityFS nodes) so m_StreamData / m_Resource can be resolved
+SIBLINGS: contextvars.ContextVar = contextvars.ContextVar("unity_siblings", default=None)
+
+
+class _R:
+    __slots__ = ("d", "p", "e", "end")
+
+    def __init__(self, d, p=0, e="<", end=None):
+        self.d, self.p, self.e, self.end = d, p, e, len(d) if end is None else end
+
+    def take(self, n):
+        if n < 0 or self.p + n > self.end:
+            raise ValueError(f"read of {n} bytes at {self.p} past end {self.end}")
+        b = self.d[self.p:self.p + n]
+        self.p += n
+        return b
+
+    def un(self, f):
+        s = struct.calcsize(self.e + f)
+        v = struct.unpack_from(self.e + f, self.take(s))
+        return v[0] if len(v) == 1 else v
+
+    def align(self, n=4):
+        self.p = min((self.p + n - 1) & ~(n - 1), self.end)
+
+    def cstr(self):
+        z = self.d.find(b"\0", self.p, self.end)
+        if z < 0:
+            raise ValueError("unterminated string")
+        s = self.d[self.p:z].decode("utf-8", "replace")
+        self.p = z + 1
+        return s
+
+
+def _cz(data, pos):
+    e = data.find(b"\0", pos)
+    if e < 0:
+        raise ValueError("unterminated string")
+    return data[pos:e].decode("utf-8", "replace"), e + 1
+
+
+def parse_serialized_header(data, full=True):
+    md, fs, ver, doff = struct.unpack_from(">4I", data, 0)
+    if ver < 9 or ver > 50:
+        return None
+    endian = data[16]
+    pos = 20
+    if ver >= 22:
+        md, fs, doff, _unk = struct.unpack_from(">IQQQ", data, 20)
+        pos = 48
+    if not (0 < doff <= fs and (fs <= len(data) + 16 or not full) and endian in (0, 1)):
+        return None
+    e = ">" if endian else "<"
+    uver, pos = _cz(data, pos)
+    if not re.match(r"\d+\.\d", uver):
+        return None
+    plat, = struct.unpack_from(e + "I", data, pos)
+    pos += 4
+    tt = None
+    if ver >= 13:
+        tt = bool(data[pos])
+        pos += 1
+    ntypes, = struct.unpack_from(e + "I", data, pos)
+    return {"version": ver, "metadata_size": md, "file_size": fs, "data_offset": doff, "big_endian": bool(endian),
+            "unity_version": uver, "target_platform": plat, "type_tree_enabled": tt, "type_count": ntypes}
+
+
+# ------------------------------------------------------------------------------------- type trees
+def _blob_tree(r, ver):
+    out = {}
+    if ver >= 23:
+        magic = r.take(4)
+        out["blob_magic"] = magic.decode("latin-1")
+        out["blob_format_version"] = r.un("i")
+    n, sbs = r.un("i"), r.un("i")
+    if not (0 <= n <= MAX_NODES) or sbs < 0:
+        raise ValueError(f"implausible type tree: {n} nodes, {sbs} string bytes")
+    fmt = "hBBIIiii" + ("Q" if ver >= 19 else "")
+    sz = struct.calcsize("<" + fmt)
+    raw = r.take(sz * n)
+    sb = r.take(sbs)
+    out["string_buffer"] = sb.decode("utf-8", "replace").split("\0")[:-1]
+
+    def sget(v):
+        if v & 0x80000000:
+            o = v & 0x7FFFFFFF
+            return _COMMON.get(o, f"<common {o}>"), "common"
+        z = sb.find(b"\0", v)
+        return sb[v:z if z >= 0 else len(sb)].decode("utf-8", "replace"), "local"
+    nodes = []
+    for t in struct.iter_unpack(r.e + fmt, raw):
+        typ, ts = sget(t[3])
+        name, ns = sget(t[4])
+        nd = {"level": t[1], "type": typ, "name": name, "byte_size": t[5], "index": t[6], "meta_flag": t[7],
+              "type_flags": t[2], "version": t[0]}
+        if ts == "common" or ns == "common":
+            nd["strings"] = f"{ts}/{ns}"
+        if ver >= 19:
+            nd["ref_type_hash"] = t[8]
+        nodes.append(nd)
+    out["nodes"] = nodes
+    return out
+
+
+def _legacy_tree(r, ver, level=0, nodes=None):
+    nodes = [] if nodes is None else nodes
+    if level > budget.MAX_TREE_DEPTH or len(nodes) > MAX_NODES:
+        raise ValueError("legacy type tree too deep / large")
+    nd = {"level": level, "type": r.cstr(), "name": r.cstr(), "byte_size": r.un("i")}
+    if ver == 2:
+        nd["variable_count"] = r.un("i")
+    if ver != 3:
+        nd["index"] = r.un("i")
+    nd["type_flags"] = r.un("i")
+    nd["version"] = r.un("i")
+    if ver != 3:
+        nd["meta_flag"] = r.un("i")
+    nodes.append(nd)
+    for _ in range(r.un("i")):
+        _legacy_tree(r, ver, level + 1, nodes)
+    return nodes
+
+
+def build_tree(nodes):
+    """Flat pre-order node list (with levels) -> nested {'node', 'children'}."""
+    if not nodes:
+        return None
+    root = {"n": nodes[0], "c": []}
+    stack = [root]
+    for nd in nodes[1:]:
+        lv = nd["level"]
+        while len(stack) > 1 and stack[-1]["n"]["level"] >= lv:
+            stack.pop()
+        t = {"n": nd, "c": []}
+        stack[-1]["c"].append(t)
+        stack.append(t)
+    return root
+
+
+def _serialized_type(r, ver, tt_enabled, is_ref):
+    t = {"class_id": r.un("i")}
+    t["class"] = CLASS_IDS.get(t["class_id"], f"class_{t['class_id']}")
+    if ver >= 16:
+        t["is_stripped"] = bool(r.un("B"))
+    if ver >= 17:
+        t["script_type_index"] = r.un("h")
+    if ver >= 13:
+        if (is_ref and t.get("script_type_index", -1) >= 0) or (ver < 16 and t["class_id"] < 0) or (ver >= 16 and t["class_id"] == 114):
+            t["script_id"] = r.take(16).hex()
+        t["old_type_hash"] = r.take(16).hex()
+    if tt_enabled:
+        tts = None
+        if ver >= 23:
+            t["type_tree_content_hash"] = r.take(16).hex()
+            tts = t["type_tree_serialized_size"] = r.un("i")
+        if ver >= 12 or ver == 10:
+            if ver < 23 or tts:
+                t["type_tree"] = _blob_tree(r, ver)
+        else:
+            t["type_tree"] = {"nodes": _legacy_tree(r, ver)}
+        if ver >= 21:
+            if is_ref:
+                t["ref_class_name"], t["ref_namespace"], t["ref_assembly"] = r.cstr(), r.cstr(), r.cstr()
+            else:
+                n = r.un("i")
+                if not 0 <= n <= 1_000_000:
+                    raise ValueError("implausible type dependency count")
+                t["type_dependencies"] = list(r.un(f"{n}i")) if n > 1 else ([r.un("i")] if n == 1 else [])
+    return t
+
+
+def parse_serialized(data):
+    """Parse header + metadata of a SerializedFile. Returns a dict (raises on damage)."""
+    md, fs, ver, doff = struct.unpack_from(">4I", data, 0)
+    hdr = {"metadata_size": md, "file_size": fs, "version": ver, "data_offset": doff}
+    r = _R(data, 16, ">")
+    if ver >= 9:
+        endian = r.un("B")
+        hdr["reserved"] = r.take(3).hex()
+        if ver >= 22:
+            hdr["metadata_size"], hdr["file_size"], hdr["data_offset"], hdr["unknown"] = r.un("IQQQ")
+    else:
+        r.p = fs - md
+        endian = r.un("B")
+    hdr["big_endian"] = bool(endian)
+    r.e = ">" if endian else "<"
+    meta_start = r.p
+    if ver >= 7:
+        hdr["unity_version"] = r.cstr()
+    if ver >= 8:
+        hdr["target_platform"] = r.un("i")
+    tt = True
+    if ver >= 13:
+        tt = bool(r.un("B"))
+    hdr["type_tree_enabled"] = tt
+    nt = r.un("i")
+    if not 0 <= nt <= 100_000:
+        raise ValueError(f"implausible type count {nt}")
+    types = [_serialized_type(r, ver, tt, False) for _ in range(nt)]
+    big = 0
+    if 7 <= ver < 14:
+        big = hdr["big_id_enabled"] = r.un("i")
+    no = r.un("i")
+    if not 0 <= no <= 10_000_000:
+        raise ValueError(f"implausible object count {no}")
+    objects = []
+    doff = hdr["data_offset"]
+    for _ in range(min(no, MAX_OBJECTS)):
+        o = {}
+        if big:
+            o["path_id"] = r.un("q")
+        elif ver < 14:
+            o["path_id"] = r.un("i")
+        else:
+            r.align()
+            o["path_id"] = r.un("q")
+        o["byte_start"] = (r.un("q") if ver >= 22 else r.un("I")) + doff
+        o["byte_size"] = r.un("I")
+        o["type_id"] = r.un("i")
+        if ver < 16:
+            o["class_id"] = r.un("H")
+        else:
+            ti = o["type_id"]
+            o["class_id"] = types[ti]["class_id"] if 0 <= ti < len(types) else None
+        if ver < 11:
+            o["is_destroyed"] = r.un("H")
+        if 11 <= ver < 17:
+            o["script_type_index"] = r.un("h")
+        if ver in (15, 16):
+            o["stripped"] = r.un("B")
+        o["class"] = CLASS_IDS.get(o["class_id"], f"class_{o['class_id']}")
+        objects.append(o)
+    scripts = []
+    if ver >= 11:
+        for _ in range(min(r.un("i"), MAX_OBJECTS)):
+            fi = r.un("i")
+            if ver < 14:
+                li = r.un("i")
+            else:
+                r.align()
+                li = r.un("q")
+            scripts.append({"file_index": fi, "path_id": li})
+    externals = []
+    for _ in range(min(r.un("i"), MAX_OBJECTS)):
+        x = {}
+        if ver >= 6:
+            x["temp_empty"] = r.cstr()
+        if ver >= 5:
+            g = r.take(16)
+            x["guid"] = g.hex()
+            x["type"] = r.un("i")
+        x["path"] = r.cstr()
+        externals.append(x)
+    ref_types = []
+    if ver >= 20:
+        nr = r.un("i")
+        if not 0 <= nr <= 100_000:
+            raise ValueError("implausible ref type count")
+        ref_types = [_serialized_type(r, ver, tt, True) for _ in range(nr)]
+    user_info = r.cstr() if ver >= 5 and r.p < r.end else None
+    return {"header": hdr, "types": types, "objects": objects, "object_count": no, "scripts": scripts,
+            "externals": externals, "ref_types": ref_types, "user_information": user_info,
+            "metadata_range": [meta_start, r.p]}
+
+
+# ----------------------------------------------------------------------------- type-tree reader
+_PRIM = {"SInt8": "b", "UInt8": "B", "char": "B", "short": "h", "SInt16": "h", "unsigned short": "H", "UInt16": "H",
+         "int": "i", "SInt32": "i", "unsigned int": "I", "UInt32": "I", "Type*": "I", "long long": "q", "SInt64": "q",
+         "unsigned long long": "Q", "UInt64": "Q", "FileSize": "Q", "float": "f", "double": "d", "bool": "?"}
+
+
+class _Ctx:
+    __slots__ = ("count", "notes")
+
+    def __init__(self):
+        self.count = 0
+        self.notes = []
+
+
+def _aligned(nd):
+    return bool((nd.get("meta_flag") or 0) & 0x4000)
+
+
+def _string(r):
+    n = r.un("i")
+    b = r.take(n)
+    r.align()
+    try:
+        return b.decode("utf-8")
+    except UnicodeDecodeError:
+        return Blob(b, None, "non-UTF-8 string")
+
+
+def read_value(t, r, ctx, depth=0):
+    nd = t["n"]
+    typ = nd["type"]
+    ctx.count += 1
+    if ctx.count > MAX_DECODED_VALUES or depth > budget.MAX_TREE_DEPTH:
+        raise ValueError("type-tree value budget exceeded")
+    align = _aligned(nd)
+    f = _PRIM.get(typ)
+    if f:
+        v = r.un(f)
+    elif typ == "string":
+        v = _string(r)
+        align = False  # already aligned
+    elif typ == "TypelessData":
+        n = r.un("i")
+        v = Blob(r.take(n), r.p - n, nd["name"])
+    elif typ == "pair" and len(t["c"]) == 2:
+        v = [read_value(t["c"][0], r, ctx, depth + 1), read_value(t["c"][1], r, ctx, depth + 1)]
+    elif t["c"] and t["c"][0]["n"]["type"] == "Array" and len(t["c"][0]["c"]) >= 2:
+        arr = t["c"][0]
+        if _aligned(arr["n"]):
+            align = True
+        n = r.un("i")
+        if n < 0 or n > r.end - r.p:
+            raise ValueError(f"implausible array length {n} at {r.p}")
+        sub = arr["c"][1]
+        sf = _PRIM.get(sub["n"]["type"])
+        if sf and not sub["c"]:
+            sz = struct.calcsize(sf)
+            raw = r.take(n * sz)
+            if sf in ("B", "b") and n > 64 or n > INLINE_ARRAY:
+                v = {"count": n, "element": sub["n"]["type"], "bytes": Blob(raw, r.p - len(raw), nd["name"])}
+            else:
+                v = list(struct.unpack(f"{r.e}{n}{sf}", raw))
+            if _aligned(sub["n"]):
+                r.align()
+        else:
+            v = [read_value(sub, r, ctx, depth + 1) for _ in range(n)]
+        if typ == "map":
+            v = {"$map": v}
+    else:
+        v = {}
+        for c in t["c"]:
+            v[c["n"]["name"]] = read_value(c, r, ctx, depth + 1)
+    if align:
+        r.align()
+    return v
+
+
+def tree_lines(nodes, limit=400):
+    out = []
+    for nd in nodes[:limit]:
+        flag = " (aligned)" if _aligned(nd) else ""
+        out.append("  " * nd["level"] + f"{nd['type']} {nd['name']} [{nd['byte_size']}]{flag}")
+    if len(nodes) > limit:
+        out.append(f"... {len(nodes) - limit} more nodes")
+    return "\n".join(out)
+
+
+# -------------------------------------------------------------------------------- extraction
+def _resolve(src, path):
+    if not src:
+        return None, "no source"
+    base = src.replace("\\", "/").rsplit("/", 1)[-1]
+    sib = SIBLINGS.get()
+    if sib:
+        for k, v in sib.items():
+            if k == src or k.rsplit("/", 1)[-1] == base:
+                return v, f"bundle node {k}"
+    try:
+        d = os.path.dirname(path)
+        for cand in (os.path.join(d, base), os.path.join(d, src)):
+            if os.path.isfile(cand) and os.path.getsize(cand) <= (1 << 31):
+                with open(cand, "rb") as fh:
+                    return fh.read(), f"file {cand}"
+    except (OSError, ValueError):
+        pass
+    return None, f"resource {src!r} not found next to the file"
+
+
+def _to_rgba(fmt, w, h, raw, big):
+    n = w * h
+    if fmt in (1, 63):  # Alpha8 / R8
+        px = raw[:n]
+        return b"".join(bytes((255, 255, 255, a)) for a in px) if fmt == 1 else b"".join(bytes((v, v, v, 255)) for v in px)
+    if fmt == 3:
+        s = raw[:n * 3]
+        out = bytearray(n * 4)
+        out[0::4], out[1::4], out[2::4], out[3::4] = s[0::3], s[1::3], s[2::3], b"\xff" * n
+        return bytes(out)
+    if fmt == 4:
+        return bytes(raw[:n * 4])
+    if fmt in (5, 14):
+        s = raw[:n * 4]
+        out = bytearray(n * 4)
+        if fmt == 5:  # ARGB
+            out[3::4], out[0::4], out[1::4], out[2::4] = s[0::4], s[1::4], s[2::4], s[3::4]
+        else:  # BGRA
+            out[2::4], out[1::4], out[0::4], out[3::4] = s[0::4], s[1::4], s[2::4], s[3::4]
+        return bytes(out)
+    if fmt in (7, 2, 13, 9):
+        vals = struct.unpack(("<" if not big else ">") + f"{n}H", raw[:n * 2])
+        out = bytearray()
+        for v in vals:
+            if fmt == 7:
+                out += bytes((((v >> 11) & 31) * 255 // 31, ((v >> 5) & 63) * 255 // 63, (v & 31) * 255 // 31, 255))
+            elif fmt == 9:
+                out += bytes((v >> 8, v >> 8, v >> 8, 255))
+            else:
+                a, b_, c, d = (v >> 12) & 15, (v >> 8) & 15, (v >> 4) & 15, v & 15
+                if fmt == 2:  # ARGB4444
+                    out += bytes((b_ * 17, c * 17, d * 17, a * 17))
+                else:  # RGBA4444
+                    out += bytes((a * 17, b_ * 17, c * 17, d * 17))
+        return bytes(out)
+    return None
+
+
+_BPP = {1: 1, 63: 1, 3: 3, 4: 4, 5: 4, 14: 4, 7: 2, 2: 2, 13: 2, 9: 2}
+
+
+def _flip(rgba, w, h):
+    s = w * 4
+    return b"".join(rgba[(h - 1 - y) * s:(h - y) * s] for y in range(h))
+
+
+def _extract(rep, o, v, data_path, big, opts):
+    from .containers import convert_child
+    from ..imaging import encode_png_rgba
+    cls = o["class"]
+    name = v.get("m_Name") if isinstance(v, dict) else None
+    label = name if isinstance(name, str) and name else f"{cls}_{o['path_id']}"
+    info = {}
+    if cls == "TextAsset" and isinstance(v, dict) and "m_Script" in v:
+        s = v["m_Script"]
+        body = s.encode("utf-8") if isinstance(s, str) else s.data
+        ch = convert_child(body, f"{data_path}!/{label}.txt" if isinstance(s, str) else f"{data_path}!/{label}.bytes", opts)
+        info = {"kind": "TextAsset", "length": len(body), "child": len(rep.children), "detected": ch.format_id}
+        rep.children.append(ch)
+    elif cls == "Texture2D" and isinstance(v, dict):
+        w, h, fmt = v.get("m_Width"), v.get("m_Height"), v.get("m_TextureFormat")
+        info = {"kind": "Texture2D", "width": w, "height": h, "format": TEXTURE_FORMATS.get(fmt, fmt),
+                "mips": v.get("m_MipCount", v.get("m_MipMap")), "complete_image_size": v.get("m_CompleteImageSize")}
+        raw = v.get("image data")
+        raw = raw.data if isinstance(raw, Blob) else b""
+        sd = v.get("m_StreamData")
+        if not raw and isinstance(sd, dict) and sd.get("size"):
+            res, how = _resolve(sd.get("path"), data_path)
+            info["stream"] = {"path": sd.get("path"), "offset": sd.get("offset"), "size": sd.get("size"), "resolved": how}
+            if res is not None:
+                raw = res[sd["offset"]:sd["offset"] + sd["size"]]
+        if raw and isinstance(w, int) and isinstance(h, int) and 0 < w * h <= budget.MAX_DECODE_PIXELS and fmt in _BPP \
+                and len(raw) >= w * h * _BPP[fmt]:
+            rgba = _to_rgba(fmt, w, h, raw, big)
+            png = encode_png_rgba(w, h, _flip(rgba, w, h))
+            ch = convert_child(png, f"{data_path}!/{label}.png", opts)
+            info.update(child=len(rep.children), detected=ch.format_id, png="first mip, flipped to top-down")
+            rep.children.append(ch)
+            if len(raw) > w * h * _BPP[fmt] and not isinstance(v.get("image data"), Blob):
+                rep.unparsed.append(Blob(raw, None, f"{label}: full texture data incl. mips (streamed)"))
+        elif raw:
+            info["raw_data"] = "kept raw (format not decoded to PNG)"
+            if not isinstance(v.get("image data"), Blob) or not v["image data"].data:
+                rep.unparsed.append(Blob(raw, None, f"{label}: texture data ({TEXTURE_FORMATS.get(fmt, fmt)})"))
+    elif cls == "AudioClip" and isinstance(v, dict):
+        info = {"kind": "AudioClip", "channels": v.get("m_Channels"), "frequency": v.get("m_Frequency"),
+                "bits": v.get("m_BitsPerSample"), "length_s": v.get("m_Length"),
+                "compression": AUDIO_FORMATS.get(v.get("m_CompressionFormat"), v.get("m_CompressionFormat"))}
+        body = None
+        res = v.get("m_Resource")
+        if isinstance(res, dict) and res.get("m_Size"):
+            src, how = _resolve(res.get("m_Source"), data_path)
+            info["resource"] = {"source": res.get("m_Source"), "offset": res.get("m_Offset"), "size": res.get("m_Size"), "resolved": how}
+            if src is not None:
+                body = src[res["m_Offset"]:res["m_Offset"] + res["m_Size"]]
+        ad = v.get("m_AudioData")
+        if body is None and ad is not None:
+            body = ad.data if isinstance(ad, Blob) else ad["bytes"].data if isinstance(ad, dict) and "bytes" in ad else bytes(ad) if isinstance(ad, list) else None
+        if body:
+            ext = ".fsb" if body[:4] == b"FSB5" else ".bin"
+            ch = convert_child(body, f"{data_path}!/{label}{ext}", opts)
+            info.update(child=len(rep.children), detected=ch.format_id, data_magic=body[:4].hex())
+            rep.children.append(ch)
+    return info
+
+
+def _hand_decode(o, body, e):
+    """No type tree: read what is version-stable (leading m_Name of named objects; TextAsset m_Script)."""
+    r = _R(body, 0, e)
+    v = {}
+    try:
+        n = r.un("i")
+        if 0 <= n <= min(1024, len(body) - 4):
+            nm = r.take(n)
+            if all(32 <= c < 127 or c >= 0x80 for c in nm):
+                r.align()
+                v["m_Name"] = nm.decode("utf-8", "replace")
+                if o["class"] == "TextAsset":
+                    v["m_Script"] = _string(r)
+                return v, r.p
+    except (ValueError, struct.error):
+        pass
+    return v, 0
+
+
+@register
+class UnitySerializedConverter:
+    id = "unity_serialized"
+    name = "Unity serialized file (.assets / CAB)"
+    extensions = (".assets", ".sharedassets")
+    description = ("SerializedFile header, types + embedded type trees, object table; every object decoded via its type "
+                   "tree; TextAsset/Texture2D/AudioClip extracted as children.")
+
+    def sniff(self, head, path):
+        try:
+            return 0.9 if len(head) >= 48 and parse_serialized_header(head, full=False) else 0.0
+        except (struct.error, ValueError):
+            return 0.0
+
+    @_partial
+    def convert(self, rep, data, path, opts):
+        sf = parse_serialized(data)
+        h = sf["header"]
+        big = h["big_endian"]
+        e = ">" if big else "<"
+        ver = h["version"]
+        trees = {}
+        for i, t in enumerate(sf["types"]):
+            tt = t.get("type_tree")
+            if tt and tt.get("nodes"):
+                trees[i] = build_tree(tt["nodes"])
+        objs = sf["objects"]
+        covered = [(0, sf["metadata_range"][1])]
+        counts = {}
+        extracted = []
+        decoded_n = 0
+        for o in objs:
+            counts[o["class"]] = counts.get(o["class"], 0) + 1
+            a, n = o["byte_start"], o["byte_size"]
+            if a + n > len(data):
+                o["error"] = "object outside the file"
+                continue
+            body = data[a:a + n]
+            covered.append((a, a + n))
+            tkey = o["type_id"] if ver >= 16 else next((i for i, t in enumerate(sf["types"]) if t["class_id"] == o["type_id"]), None)
+            tree = trees.get(tkey)
+            v, used = None, 0
+            if tree:
+                r = _R(data, a, e, a + n)
+                try:
+                    v = read_value(tree, r, _Ctx())
+                    used = r.p - a
+                    decoded_n += 1
+                except (ValueError, struct.error) as ex:
+                    o["decode_error"] = f"{type(ex).__name__}: {ex}"
+                    used = 0
+                    v = None
+            else:
+                v, used = _hand_decode(o, body, e)
+            o["fields"] = v
+            if isinstance(v, dict) and isinstance(v.get("m_Name"), str):
+                o["name"] = v["m_Name"]
+            if used < n:
+                o["undecoded_bytes"] = n - used
+                o["raw"] = Blob(body if used == 0 else body[used:], a + used,
+                                "object bytes (no type tree)" if not tree and used == 0 else "object bytes not consumed")
+            try:
+                info = _extract(rep, o, v, path, big, opts) if isinstance(v, dict) else {}
+            except Exception as ex:  # noqa: BLE001
+                info = {"error": f"{type(ex).__name__}: {ex}"}
+            if info:
+                info.update(path_id=o["path_id"], name=o.get("name"))
+                o["extracted"] = info
+                extracted.append(info)
+        covered.sort()
+        pos = 0
+        for a, b in covered:
+            if a > pos and data[pos:a].strip(b"\0"):
+                rep.unparsed.append(Blob(data[pos:a], pos, "bytes between objects"))
+            pos = max(pos, b)
+        if pos < len(data) and data[pos:].strip(b"\0"):
+            rep.unparsed.append(Blob(data[pos:], pos, "trailing bytes"))
+        if sf["object_count"] > len(objs):
+            budget.note(rep, "Unity objects", MAX_OBJECTS)
+        rep.data = sf
+        rep.summary = {"unity_version": h.get("unity_version"), "serialized_version": ver,
+                       "target_platform": h.get("target_platform"), "type_tree_enabled": h.get("type_tree_enabled"),
+                       "type_count": len(sf["types"]), "objects": sf["object_count"], "objects_by_class": counts,
+                       "objects_decoded_via_type_tree": decoded_n, "extracted": len(extracted),
+                       "externals": [x["path"] for x in sf["externals"]]}
+        if not trees and objs:
+            rep.warn("no embedded type trees (release build): objects kept raw except m_Name / TextAsset")
+        rows = [{"path_id": o["path_id"], "class": o["class"], "class_id": o["class_id"], "offset": o["byte_start"],
+                 "size": o["byte_size"], "name": o.get("name", ""), "extracted": (o.get("extracted") or {}).get("detected", "")}
+                for o in objs]
+        cols = ["path_id", "class", "class_id", "offset", "size", "name", "extracted"]
+        rep.markdown_sections.append(("Objects", "| " + " | ".join(cols) + " |\n|" + "---|" * len(cols) + "\n" + "\n".join(
+            "| " + " | ".join(esc(str(r_[c])) for c in cols) + " |" for r_ in rows[:2000])))
+        for i, t in enumerate(sf["types"]):
+            if t.get("type_tree", {}).get("nodes"):
+                rep.markdown_sections.append((f"Type tree {i}: {t['class']} ({t['class_id']})",
+                                              "```\n" + tree_lines(t["type_tree"]["nodes"]) + "\n```"))

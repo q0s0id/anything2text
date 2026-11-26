@@ -507,11 +507,16 @@ class UnityFSConverter:
                 rep.unparsed.append(Blob(src, q, "undecodable storage block"))
                 stream += bytes(b["uncompressed"])
             q += b["compressed"]
-        for n in nodes:
-            body = bytes(stream[n["offset"]:n["offset"] + n["size"]])
-            ch = convert_child(body, f"{path}!/{n['path']}", opts)
-            n["child"], n["detected"] = len(rep.children), ch.format_id
-            rep.children.append(ch)
+        from .unity import SIBLINGS
+        bodies = {n["path"]: bytes(stream[n["offset"]:n["offset"] + n["size"]]) for n in nodes}
+        tok = SIBLINGS.set(bodies)  # serialized files resolve .resS / .resource against sibling nodes
+        try:
+            for n in nodes:
+                ch = convert_child(bodies[n["path"]], f"{path}!/{n['path']}", opts)
+                n["child"], n["detected"] = len(rep.children), ch.format_id
+                rep.children.append(ch)
+        finally:
+            SIBLINGS.reset(tok)
         if flags & 0x3F == 0 and not any(b["compression"] for b in blocks):
             pass
         else:
@@ -521,54 +526,4 @@ class UnityFSConverter:
         rep.markdown_sections.append(("Nodes", _members_md(nodes, ["path", "offset", "size", "flags", "detected"])))
 
 
-def _parse_serialized_header(data):
-    md, fs, ver, doff = struct.unpack_from(">4I", data, 0)
-    if ver < 9 or ver > 50:
-        return None
-    endian = data[16]
-    pos = 20
-    if ver >= 22:
-        md, fs, doff, _unk = struct.unpack_from(">IQQQ", data, 20)
-        pos = 48
-    if not (0 < doff <= fs and fs <= len(data) + 16 and endian in (0, 1)):
-        return None
-    e = ">" if endian else "<"
-    uver, pos = _cz(data, pos)
-    if not re.match(r"\d+\.\d", uver):
-        return None
-    plat, = struct.unpack_from(e + "I", data, pos)
-    pos += 4
-    tt = None
-    if ver >= 13:
-        tt = bool(data[pos])
-        pos += 1
-    ntypes, = struct.unpack_from(e + "I", data, pos)
-    return {"version": ver, "metadata_size": md, "file_size": fs, "data_offset": doff, "big_endian": bool(endian),
-            "unity_version": uver, "target_platform": plat, "type_tree_enabled": tt, "type_count": ntypes}
-
-
-@register
-class UnitySerializedConverter:
-    id = "unity_serialized"
-    name = "Unity serialized file (.assets / CAB)"
-    extensions = (".assets", ".sharedassets", ".resS")
-    description = "SerializedFile header (version, sizes, endianness, Unity version, platform, type count); body raw + strings."
-
-    def sniff(self, head, path):
-        try:
-            return 0.9 if len(head) >= 48 and _parse_serialized_header(head) else 0.0
-        except (struct.error, ValueError):
-            return 0.0
-
-    def convert(self, data, path, opts) -> Report:
-        from .generic import analyse_binary
-        rep = Report(self.id, self.name)
-        h = _parse_serialized_header(data)
-        if not h:
-            raise ValueError("not a Unity serialized file")
-        analyse_binary(rep, data, path, opts, carve_children=False)
-        rep.data["serialized_header"] = h
-        rep.summary = {"unity_version": h["unity_version"], "serialized_version": h["version"],
-                       "target_platform": h["target_platform"], "type_count": h["type_count"], "size": len(data)}
-        rep.warn("object table / type trees not decoded yet (header only); body kept raw")
-        return rep
+from .unity import parse_serialized_header as _parse_serialized_header  # noqa: E402,F401  (moved to unity.py)

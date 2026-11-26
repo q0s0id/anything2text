@@ -36,3 +36,16 @@ def stats_and_preview(w: int, h: int, rgba: bytes, max_cols: int = 64) -> dict:
         lines.append("".join(line).rstrip())
     return {"distinct_colors_sampled": len(cnt), "top_colors": top, "transparent_share": round(transparent, 4),
             "ascii_preview": "\n".join(lines), "ascii_preview_note": "dark=@ light=space; transparent=space"}
+
+
+def encode_png_rgba(w: int, h: int, rgba: bytes) -> bytes:
+    """Minimal lossless PNG writer (8-bit RGBA, filter 0, zlib level 6)."""
+    import struct as _st
+    import zlib as _z
+    stride = w * 4
+    raw = b"".join(b"\0" + rgba[y * stride:(y + 1) * stride] for y in range(h))
+
+    def chunk(t, d):
+        return _st.pack(">I", len(d)) + t + d + _st.pack(">I", _z.crc32(t + d) & 0xFFFFFFFF)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", _st.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", _z.compress(raw, 6)) + chunk(b"IEND", b""))
