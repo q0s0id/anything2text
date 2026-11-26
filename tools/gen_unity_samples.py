@@ -11,7 +11,9 @@
 * tt_compressed_tex.assets  v22, block-compressed Texture2D objects: DXT1 8x8 (solid red / blue / 3-colour blocks),
   DXT5 6x5 (non-multiple-of-4 size, alpha ramp), ETC_RGB4 8x4, ETC2_RGBA8 4x4, EAC_R 4x4, plus pseudo-random blocks
   per format (DXT1/DXT5/BC4/BC5/BC7/ETC/ETC2/EAC 8x8) for the texture2ddecoder cross-check; ASTC 4x4..12x12
-  (astcenc-encoded), ASTC feature blocks (partitions / dual plane / trits / quints), void extent + reserved block
+  (astcenc-encoded), ASTC feature blocks (partitions / dual plane / trits / quints), void extent + reserved block,
+  crunched DXT1 / DXT5 / ETC_RGB4 / ETC2_RGBA8 12x8 (Unity-variant crunch, 4 mip levels)
+* tt_crunch_legacy.assets  v17 / Unity 2017.1: DXT1Crunched + DXT5Crunched in the legacy (Binomial v1.04) layout
 * tt_mesh.assets       v22 / Unity 2020.3 type trees (written by a generic tree serializer): Mesh "mixed" (two vertex
   streams, Float/Float16/UNorm8/UNorm16/UInt8 channels, 32-bit indices, triangles + quads (baseVertex) + lines
   submeshes), Mesh "strip16" (16-bit triangle strip), Mesh "packed" (m_CompressedMesh PackedBitVectors only),
@@ -355,7 +357,69 @@ def compressed_tex_blocks():
                           ("ETC2_RGB", 45, 8), ("ETC2_RGBA1", 46, 8), ("ETC2_RGBA8", 47, 16), ("EAC_R", 41, 8), ("EAC_RG", 43, 16), ("BC7", 25, 16)):
         out.append((f"random_{name}", 8, 8, fid, bytes(rnd.getrandbits(8) for _ in range(4 * bs))))
     out += astc_tex_blocks()
+    out += [(f"crunch_{k[2:]}", 12, 8, fid, crn(k)) for k, fid in (("u_DXT1", 28), ("u_DXT5", 29), ("u_ETC1", 64), ("u_ETC2A", 65))]
     return out
+
+
+# .crn files of one 12x8 test pattern (RGB gradients, checker in B, alpha ramp), quality 128, all mips: "u_" written by
+# the Unity/Daemon crunch encoder (crunch-ref daemon build), "l_" by Binomial crunch v1.04 (legacy layout);
+# transcoded blocks re-checked against texture2ddecoder.unpack_unity_crunch / unpack_crunch (tools/crosscheck_crunch.py)
+CRUNCH_ENCODED = {
+    "u_DXT1": (
+        "48780056770b000000f9e673000c00080401000000000000000000000100000000000056000053000f0000a900001f0007000000"
+        "0000000000000000000000000000240000c8000000ec000000f0000000f3000000f70081e000800820c3f06b0f370819a9790f01"
+        "022a0080002104131aa082c986cd1d83e01443a1c2686ea1948a530e40c0651e2d62f4579efd2c7da7ffdac2c9fe4e5bbbac9b54"
+        "62fc3f1f76ea1ca52918640c0600426c0080000044004e51894f0090037730b95bf9c5294afbfbfbfbcc24dd0206608000000000"
+        "082d2320800f9c0010000020c011caf14c6001e20000000008108be0a0d00180681f0075b73a00fd54"
+    ),
+    "u_DXT5": (
+        "48780056d365000001451ff9000c0008040102000000000000000000010000000000005600004b000d0000a100001d00060000be"
+        "00001900060000d7000023000600370000fa00000131000001380000013c0000014100823001000820841346ec606f6f971a2401"
+        "022a00c000208013a08e1cc1f00ec054b122463f9c191ec6d84e0d51377ce8ed9a7d7139f32b35cd68a7da04135ff7ed6b9e4ac4"
+        "473697408000426c0080003083003885dcb82a01dc01bbef13b36fbe6318cb2cb2c003b5e900c00000c2861bc0fc6c577fac1111"
+        "228240c7bfd2a000d62e0080000082112083b7b187c4392924924318c7f3e7cf86186194a529bdbdbdbc020629000000000005c4"
+        "41a0001916006000000084b274001a6000000000810022f000d30004000000104105b800d10000000000082b806118e205236100"
+        "c1c76f67df69517580aec63180"
+    ),
+    "u_ETC1": (
+        "48780056a0440000011d63bb000c000804010a000000000000000000010000000000005600004a001e0000a00000350010000000"
+        "00000000000000000000000000002a0000d5000000ff0000010d000001140000011a00823040c20c30c4131eb74a442389e2695b"
+        "24da5c41809f1ee572b5038c775be4f2b807ba139348724c6b20880afb69f5d279bedd6ca6c2c33107ff8060192ff45a360587ab"
+        "02c3737400426000800830c3003947541c71e016f7a016da6e839dd8ee989c2031390e405a54328130984c32b2567d6e489cb77f"
+        "8fb7c7b7c002862c80000000020f9a038c31a604801e7c00300004211d35678b33c3115c0083c0080000410530e2002d20952762"
+        "4463843fa1936f6dc04e2af7cd39dfe8e9cf814413788a2800"
+    ),
+    "u_ETC2A": (
+        "487800562b760000018d4586000c000804010c000000000000000000010000000000005600004a001e0000a000003500100000d5"
+        "00001c00080000f10000350008003e0001260000016400000176000001800000018900823040c20c30c4131eb74a442389e2695b"
+        "24da5c41809f1ee572b5038c775be4f2b807ba139348724c6b20880afb69f5d279bedd6ca6c2c33107ff8060192ff45a360587ab"
+        "02c3737400426000800830c3003947541c71e016f7a016da6e839dd8ee989c2031390e405a54328130984c32b2567d6e489cb77f"
+        "8fb7c7b7c003f9e98100000044fc11349f8920a26dffb88b0e29947991dae6e3100101e800800c30c3843261534caa193d1c8df5"
+        "1c2b332cb2cdcdcdcdcf9ee8686825dea400096f7ce4ff1f32c8a14285464646460002862900000000020a2b77686d0c2200f3e0"
+        "018000210974d59e2ccf0c44e0041e004000020829871000888002000000081ae60011100000000021058e4013c80a561394142a"
+        "c9bf40f9a83118fd75b04b9ecc179bc8fc747f7eeb758c313329574de48c068421"
+    ),
+    "l_DXT1": (
+        "487800569b6e000000ffe43b000c00080401000000000000000000000000000000000056000054000f0000aa0000270007000000"
+        "0000000000000000000000000000230000d1000000f4000000f8000000fa000000fd007df000c0082084eb2622ccf913b42c6404"
+        "08a102000083145f6060f116a9b0304c0cda34fe7b2fc2d748cf52dcc6b4c231ffd5f3bf19586c43b5dd66d416dea8140485485a"
+        "0500d84210fb33bf585fe21d4ca800c628000000304411a6a7e93d3ea1377660371090773694cc400006624925ff6dededba74e9"
+        "d00102690000000000082646b5003e6c00400000030c3c62f90007980000000010800a1bc197028041f0723780b700"
+    ),
+    "l_DXT5": (
+        "487800567e8d000001466618000c0008040102000000000000000000000000000000005600004d000d0000a300002100060000c4"
+        "00001900060000dd000021000600360000fe000001340000013a0000013e00000142007e2000800c20800f724bbce240d44c4900"
+        "811500400018428be43431b475707c182c19bc11bd43c657898f790dd6fed44539adfdede63197b876fdf2f4d147dc84822aa2ac"
+        "8485a5ad2c204000aa2800c00030830e758c3ab5175800000aaabbaa176155761ff767676108420003b5e900c00000c2861bc0fc"
+        "6c577fac1111228240c7bfd2a002822100c00000010eaa823100f04410db6db6739ce739ce4210996596575d75c000ea69000000"
+        "00000826469d00366c00400000030c3c62f50004980000000000420a60016200000000001054002c4000000000020e00e0f41298"
+        "14102904288068e3d338bedb3300"
+    ),
+}
+
+
+def crn(key):
+    return bytes.fromhex("".join(CRUNCH_ENCODED[key]))
 
 
 # ASTC blocks made with ARM astcenc (astc_encoder package, quality 60) from a small test pattern, one 2-block texture
@@ -399,6 +463,12 @@ def compressed_tex():
     e = "<"
     objs = [(10 + i, 0, tex_obj(e, n, wd, ht, fid, data)) for i, (n, wd, ht, fid, data) in enumerate(compressed_tex_blocks())]
     return serialized(22, e, [(28, TEX_TREE)], objs)
+
+
+def crunch_legacy():
+    e = "<"
+    objs = [(10, 0, tex_obj(e, "legacy_DXT1", 12, 8, 28, crn("l_DXT1"))), (11, 0, tex_obj(e, "legacy_DXT5", 12, 8, 29, crn("l_DXT5")))]
+    return serialized(17, e, [(28, TEX_TREE)], objs, uver="2017.1.0f3")
 
 
 # ---------------------------------------------------------------- generic type-tree serializer (meshes / sprites)
@@ -594,7 +664,7 @@ def mesh_file():
 
 
 FILES = {"pcm16.fsb": fsb5_pcm16, "tt_v22.assets": v22, "tt_v22.assets.resS": resS, "tt_v22.resource": resource, "tt_bundle.unity3d": bundle,
-         "notree_v17.assets": notree, "tt_v15_be.assets": v15_be, "tt_compressed_tex.assets": compressed_tex,
+         "notree_v17.assets": notree, "tt_v15_be.assets": v15_be, "tt_compressed_tex.assets": compressed_tex, "tt_crunch_legacy.assets": crunch_legacy,
          "tt_mesh.assets": mesh_file}
 
 

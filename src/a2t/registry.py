@@ -63,6 +63,7 @@ FORMAT_MODULES = [
     "a2t.formats.executables",
     "a2t.formats.regf",
     "a2t.formats.unity",
+    "a2t.formats.crn",
     "a2t.formats.fsb",
     "a2t.formats.rpgmaker",
     "a2t.formats.browser",

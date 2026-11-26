@@ -10,9 +10,11 @@
 * extraction: TextAsset -> child (text/bytes), Texture2D -> header fields + first mip as PNG child for
   Alpha8/R8/RGB24/RGBA32/ARGB32/BGRA32/RGB565/ARGB4444/RGBA4444/R16 + block-compressed DXT1/DXT3/DXT5/BC4/BC5/BC7/ETC/ETC2/EAC
   and ASTC LDR (4x4..12x12)
-  via ``a2t.texdecode`` (else raw data child), resolving ``m_StreamData``
+  via ``a2t.texdecode``, crunched DXT1/DXT5/ETC_RGB4/ETC2_RGBA8 via ``a2t.crunch`` (Unity >= 2017.3 / ETC: Unity
+  crunch layout, older DXT crunched: legacy Binomial layout) (else raw data child), resolving ``m_StreamData``
   against .resS siblings (bundle nodes or files next to the .assets); AudioClip -> resource (FSB5 etc.) child from
-  ``m_Resource`` (.resource) or inline ``m_AudioData``.
+  ``m_Resource`` (.resource) or inline ``m_AudioData``; Mesh / Sprite (``m_RD``) -> vertex channels, indices,
+  submeshes, bounds as JSON + OBJ / vertex CSV children via ``unity_mesh``; Sprite rect / pivot / texture reference.
 """
 from __future__ import annotations
 
@@ -21,7 +23,7 @@ import os
 import re
 import struct
 
-from .. import budget, texdecode
+from .. import budget, crunch, texdecode
 from . import unity_mesh
 from ..core import Blob, Report, partial_convert as _partial
 from ..markdown import esc
@@ -476,6 +478,54 @@ def _flip(rgba, w, h):
     s = w * 4
     return b"".join(rgba[(h - 1 - y) * s:(h - y) * s] for y in range(h))
 
+_CRUNCHED = (28, 29, 64, 65)   # DXT1Crunched, DXT5Crunched, ETC_RGB4Crunched, ETC2_RGBA8Crunched
+
+
+def _uver_tuple(uver):
+    m = re.match(r"(\d+)\.(\d+)", str(uver or ""))
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def _crunched(rep, info, v, raw, uver, label, data_path, opts):
+    """Crunched texture: CRN header -> info; first mip transcoded (a2t.crunch) to DXT/ETC blocks, decoded to PNG.
+    Layout like UnityPy: Unity >= 2017.3 and every ETC crunched texture use the Unity crunch variant, older DXT
+    crunched ones Binomial's legacy crunch (falls back to the other layout when the chosen one does not decode)."""
+    from .containers import convert_child
+    from ..imaging import encode_png_rgba
+    hdr = crunch.header(raw)
+    if hdr is None:
+        info["raw_data"] = "kept raw (CRN header unreadable)"
+    else:
+        info["crunch"] = {k: hdr[k] for k in ("format", "width", "height", "levels", "faces", "header_crc_ok",
+                                               "userdata0", "userdata1", "data_size")}
+        uv = _uver_tuple(uver)
+        want = "unity" if v.get("m_TextureFormat") in (64, 65) or uv is None or uv >= (2017, 3) else "legacy"
+        cw, ch_ = hdr["width"], hdr["height"]
+        if cw * ch_ > MAX_BLOCK_DECODE_PIXELS:
+            info["raw_data"] = f"kept raw ({cw}x{ch_} exceeds the block-decoder limit of {MAX_BLOCK_DECODE_PIXELS} pixels)"
+        else:
+            res = err = None
+            for var in (want, "legacy" if want == "unity" else "unity"):
+                try:
+                    res = crunch.unpack_level(raw, legacy=var == "legacy")
+                    info["crunch"]["variant"] = var + ("" if var == want else " (fallback)")
+                    break
+                except crunch.CrunchError as ex:
+                    err = err or str(ex)
+            if res is None:
+                info["raw_data"] = f"kept raw (crunch: {err})"
+            else:
+                bfmt, cw, ch_, blocks = res
+                rgba = texdecode.decode(bfmt, cw, ch_, blocks)
+                png = encode_png_rgba(cw, ch_, _flip(rgba, cw, ch_))
+                ch = convert_child(png, f"{data_path}!/{label}.png", opts)
+                info.update(child=len(rep.children), detected=ch.format_id,
+                            png=f"first mip: crunch -> {bfmt} -> RGBA (pure-Python), flipped to top-down")
+                rep.children.append(ch)
+    if not isinstance(v.get("image data"), Blob) or not v["image data"].data:
+        rep.unparsed.append(Blob(raw, None, f"{label}: crunched texture data ({TEXTURE_FORMATS.get(v.get('m_TextureFormat'))})"))
+
+
 
 def _extract(rep, o, v, data_path, big, opts, uver=""):
     from .containers import convert_child
@@ -512,6 +562,8 @@ def _extract(rep, o, v, data_path, big, opts, uver=""):
             rep.children.append(ch)
             if len(raw) > w * h * _BPP[fmt] and not isinstance(v.get("image data"), Blob):
                 rep.unparsed.append(Blob(raw, None, f"{label}: full texture data incl. mips (streamed)"))
+        elif raw and fmt in _CRUNCHED and raw[:2] == b"Hx":
+            _crunched(rep, info, v, raw, uver, label, data_path, opts)
         elif raw and isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0 and TEXTURE_FORMATS.get(fmt) in texdecode.FORMATS \
                 and len(raw) >= texdecode.data_size(TEXTURE_FORMATS[fmt], w, h) and w * h <= MAX_BLOCK_DECODE_PIXELS:
             fname = TEXTURE_FORMATS[fmt]
