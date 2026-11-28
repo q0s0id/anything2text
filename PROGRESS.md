@@ -1,9 +1,16 @@
 # anything2text — progress log
 
-Last updated: 2026-11-28 17:58 MSK (latest: **RAR archives (new `rar` converter: RAR 1.5 – 4.x + RAR 5 listing, pure-Python RAR 5 decompression, multi-volume sets)**, before that **password-protected ZIP entries (ZipCrypto, WinZip AES)**, before that **7-Zip archives (new `7z` converter)**, before that **Release v0.1.2**, before that **Inno Setup 4.2 – 5.4 setups decoded (pre-5.5 layouts; old CALL filter bug fixed)**, before that **Inno Setup DiskSpanning slices read**, before that **Inno Setup [Code] disassembled (new `ifps` Pascal Script bytecode converter)**, before that **Inno Setup password-protected installers decrypted (ARC4 4.2 – 6.3 and XChaCha20 6.4 – 7.2, `--password`)**, before that **Inno Setup solid chunks decoded incrementally (Git for Windows: >12 min -> 36 s; Git / KeePass / WinSCP identical to innoextract)**, before that **Inno Setup 6.5 – 7.2 setup data fully decoded (setup data 6.5.0, 6.5.2, 6.6.0, 6.6.1, 6.7.0, 7.0.0.1, 7.0.0.3, 7.1.1, 7.2.0: encryption header, ISSigKeys, per-entry Bitness, zstd; 9 ISCC releases under Wine, field-by-field identical to innoextract PR #210 for 6.5.0 – 7.0.0.3)**, then Inno Setup 5.5.0 – 6.4.x and NSIS installers; suite see the Inno 6.5+ entry)
+Last updated: 2026-11-28 18:01 MSK (latest: **Deflate64 decoded (ZIP method 9, 7z)**, before that **RAR archives (new `rar` converter: RAR 1.5 – 4.x + RAR 5 listing, pure-Python RAR 5 decompression, multi-volume sets)**, before that **password-protected ZIP entries (ZipCrypto, WinZip AES)**, before that **7-Zip archives (new `7z` converter)**, before that **Release v0.1.2**, before that **Inno Setup 4.2 – 5.4 setups decoded (pre-5.5 layouts; old CALL filter bug fixed)**, before that **Inno Setup DiskSpanning slices read**, before that **Inno Setup [Code] disassembled (new `ifps` Pascal Script bytecode converter)**, before that **Inno Setup password-protected installers decrypted (ARC4 4.2 – 6.3 and XChaCha20 6.4 – 7.2, `--password`)**, before that **Inno Setup solid chunks decoded incrementally (Git for Windows: >12 min -> 36 s; Git / KeePass / WinSCP identical to innoextract)**, before that **Inno Setup 6.5 – 7.2 setup data fully decoded (setup data 6.5.0, 6.5.2, 6.6.0, 6.6.1, 6.7.0, 7.0.0.1, 7.0.0.3, 7.1.1, 7.2.0: encryption header, ISSigKeys, per-entry Bitness, zstd; 9 ISCC releases under Wine, field-by-field identical to innoextract PR #210 for 6.5.0 – 7.0.0.3)**, then Inno Setup 5.5.0 – 6.4.x and NSIS installers; suite see the Inno 6.5+ entry)
 
 ## Done
 
+- Deflate64 (2026-11-28 17:55–18:01 MSK, commit 2c2436e; suite 1325 passed, 5 skipped): new src/a2t/inflate64.py,
+  pure-Python Deflate64 decoder (64 KiB window, length code 285 = base 3 + 16 extra bits, distance codes 30 / 31),
+  wired into ZIP method 9 (budget-capped like Deflate) and 7z method 040109. Verification: tests/samples/deflate64
+  (d64.zip, d64.7z built with 7-Zip 25.01 by tools/gen_deflate64_samples.py; far.bin uses distance codes 30 / 31)
+  decode to the originals' sha256; 7-Zip's encoder emitted no length code 285, so that path is tested with a
+  hand-built fixed-Huffman stream; plain zlib stored / Huffman-only / fixed streams decode too. A 2.3 MB -mx9
+  Deflate64 ZIP of a source tree (126 files) was identical to `7z x` (checked by hand, not committed).
 - Session choice (2026-11-28 17:12 MSK): the last sessions went deep on installers (Inno / NSIS / MSI); this one went to
   broad-value archive formats instead. `.7z` and `.rar` — two of the most common archive types people hand to an AI —
   fell to the generic converter (strings + hex), and password-protected ZIPs kept every entry raw.
@@ -63,7 +70,7 @@ Last updated: 2026-11-28 17:58 MSK (latest: **RAR archives (new `rar` converter:
   filter is fed to liblzma inside an uncompressed-chunk LZMA2 stream), ARM64 and BCJ2 in pure Python (BCJ2 with the
   exact IsJ(prev, b) rule, regex jump to candidates), Deflate, BZip2 (multi-stream), zstd / Brotli for the 7-Zip ZS
   method ids (a2t's own decoders), 7zAES (SHA-256 key stretching 2^N, AES-256-CBC; every given password tried, the one
-  whose output passes the CRC wins; 2^>24 rounds refused). PPMd / Deflate64 / unknown methods: folder listed, packed
+  whose output passes the CRC wins; 2^>24 rounds refused). PPMd / unknown methods: folder listed, packed
   bytes kept raw. Every file converted as a child with CRC32 checked; multi-volume `.7z.001` + siblings joined; bytes
   outside pack streams / header kept; budget honoured per folder. Verification: 14 samples built with 7-Zip 25.01
   (`tools/gen_7z_samples.py`; LZMA / LZMA2 / Copy / Deflate / BZip2 / PPMd / BCJ / BCJ2 / ARM / ARM64 / Delta, solid /
@@ -1038,7 +1045,7 @@ Last updated: 2026-11-28 17:58 MSK (latest: **RAR archives (new `rar` converter:
 
 | format | status | verified by |
 |---|---|---|
-| 7-Zip (.7z, .7z.001 + volumes, carved) | new 2026-11-28 17:25 MSK (src/a2t/formats/sevenzip.py): full header (plain / packed / 7zAES), coder graphs, LZMA / LZMA2 / BCJ family / Delta / ARM64 / BCJ2 / Deflate / BZip2 / zstd / Brotli / 7zAES decoded, every file a child with CRC32; PPMd / Deflate64 listed, raw | 14 samples + 9 built archives + a 39 MB -mx9 tree identical to `7z x` (tools/crosscheck_7z.py) |
+| 7-Zip (.7z, .7z.001 + volumes, carved) | new 2026-11-28 17:25 MSK (src/a2t/formats/sevenzip.py): full header (plain / packed / 7zAES), coder graphs, LZMA / LZMA2 / BCJ family / Delta / ARM64 / BCJ2 / Deflate / Deflate64 (since 18:02 MSK) / BZip2 / zstd / Brotli / 7zAES decoded, every file a child with CRC32; PPMd listed, raw | 14 samples + 9 built archives + a 39 MB -mx9 tree identical to `7z x` (tools/crosscheck_7z.py) |
 | ZIP encryption (ZipCrypto, WinZip AES) | new 2026-11-28 17:31 MSK (src/a2t/zipcrypt.py): decrypted with --password, status per entry; strong encryption unsupported | 5 samples from 7-Zip 25.01 identical to `7z x` + hand-built streamed / AE-1 cases |
 | RAR (.rar, .rNN, .partN.rar, SFX overlay) | new 2026-11-28 17:40 MSK (src/a2t/formats/rar.py, src/a2t/rar5unpack.py): RAR 4 + RAR 5 headers fully listed; stored + RAR 5 compressed members decoded (solid, AES, volumes); RAR 4 compressed / RAR 3.x AES / RAR 7 algorithm listed, raw | listings vs `7z l` on libarchive fixtures (tools/crosscheck_rar.py); decoded data by CRC32 / BLAKE2sp (local 7z lacks the RAR codec) |
 | Brotli (.br, .tar.br; HTTP content-encoding br; WOFF2 streams) | new 2026-11-26 12:22 MSK: pure-Python RFC 7932 decoder (all meta-block kinds, context modes/maps, dictionary + 121 transforms), budgeted, trailing bytes kept, window bits reported | 16 pip-brotli vectors + 45 google/brotli reference vectors identical; 250-file random cross-check; fuzz (only BrotliError) |
@@ -1385,7 +1392,7 @@ glTF only count-checked (keyframe values not compared); no real ODF, OBJ/MTL or 
   (RAR 2.9 LZ + PPMd H + VM standard filters; RAR 1.5 / 2.0 older codecs) — the remaining big gap for RAR; RAR 3.x / 4.x
   AES-128 (encrypted members + encrypted headers, SHA-1 key schedule 2^18) with --password; RAR 7 large-dictionary
   algorithm (version 1: 80 distance codes); RAR 4 comments (compressed CMT / old comment blocks) and recovery-record
-  details; PPMd H (PPMd7) for 7z folders (and ZIP method 98 PPMd I); Deflate64 (ZIP method 9 + 7z); a big-file speed
+  details; PPMd H (PPMd7) for 7z folders (and ZIP method 98 PPMd I); a big-file speed
   check of a2t.rar5unpack (only libarchive fixtures up to 366 KB were available: no rar encoder on the box) and of BCJ2;
   get a 7z build with the RAR codec (or unrar) for byte-for-byte RAR cross-checks; ZIP: PKWARE strong encryption stays
   unsupported; multi-volume ZIP (.z01) not joined yet.
