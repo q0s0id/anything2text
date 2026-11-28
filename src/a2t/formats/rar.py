@@ -823,6 +823,9 @@ class RarConverter:
         except (Rar5Error, IndexError, ValueError) as ex:
             return None, f"RAR 5 data does not decode: {ex}", None
         budget.charge(len(body))
+        fl = getattr(unp, "stats", {}).get("filters")
+        if fl:
+            e["decoder"] = {"filters": dict(fl)}
         return body, None, unp
 
     @staticmethod

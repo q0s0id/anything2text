@@ -331,9 +331,13 @@ class Rar5Unpacker:
             raise Rar5Error(f"decoded {len(out)} of {size} bytes")
         if size is not None and len(hist) > start + size:
             del hist[start + size:]
+        fcount = {}
+        self.stats = {"filters": fcount}
         for fstart, flen, ft, ch in filters:
             if flen == 0 or fstart >= len(out):
                 continue
+            fname = {0: "DELTA", 1: "E8", 2: "E8E9", 3: "ARM"}.get(ft, f"type {ft}")
+            fcount[fname] = fcount.get(fname, 0) + 1
             seg = bytes(hist[start + fstart:start + fstart + flen])
             if ft == 0:
                 res = _delta(seg, ch)
