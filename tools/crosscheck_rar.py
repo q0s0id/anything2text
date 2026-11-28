@@ -70,9 +70,16 @@ def check(path, pw=None, verbose=True):
             diffs.append(f"{name}: directory flag differs")
     # stored member bytes
     with tempfile.TemporaryDirectory() as tmp:
-        subprocess.run(["7z", "x", "-y", f"-p{pw or 'x'}", f"-o{tmp}", path], capture_output=True)
+        r = subprocess.run(["7z", "x", "-y", f"-p{pw or 'x'}", f"-o{tmp}", path], capture_output=True, text=True,
+                           errors="replace")
+        unsupported = {line.split(" : ", 1)[1].strip() for line in (r.stdout + r.stderr).splitlines()
+                       if "Unsupported Method : " in line}  # 7-Zip builds without the RAR codec
+        skipped = 0
         for e in ours:
             if e.get("child") is None:
+                continue
+            if e["name"] in unsupported:
+                skipped += 1
                 continue
             p = os.path.join(tmp, e["name"])
             if not os.path.isfile(p):
@@ -83,7 +90,8 @@ def check(path, pw=None, verbose=True):
                 diffs.append(f"{e['name']}: stored bytes differ from 7z x")
     if verbose:
         print(f"{'OK  ' if not diffs else 'DIFF'} {os.path.basename(path)}: {len(ours)} entries, "
-              f"{sum(1 for e in ours if e.get('child') is not None)} converted")
+              f"{sum(1 for e in ours if e.get('child') is not None)} converted"
+              + (f", {skipped} not comparable (this 7z has no RAR decoder; CRC32 / BLAKE2sp checked instead)" if skipped else ""))
         for d in diffs[:10]:
             print("    ", d)
     return not diffs

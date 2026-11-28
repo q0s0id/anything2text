@@ -85,20 +85,47 @@ def test_rar5_records():
     assert conv("rar5_zip_in_rar.rar").data["entries"][0]["detected"] == "zip"
 
 
-def test_compressed_members_listed_and_kept_raw():
-    rep = conv("rar5_compressed.rar")
-    e = rep.data["entries"][0]
-    assert e["decoded"] is False and "not implemented" in e["note"]
-    assert e["method"] == "best" and e["dictionary_size"] == 128 << 10
-    blob = [b for b in rep.unparsed if "test.bin" in (b.label or "")][0]
-    assert len(blob.data) == e["packed_size"] == 361
-    assert rep.summary["not_decoded"] == 1
+def test_rar4_compressed_members_listed_and_kept_raw():
+    rep = conv("rar_compress_best.rar")
+    comp = [e for e in rep.data["entries"] if e.get("decoded") is False]
+    assert comp and all("not implemented" in e["note"] for e in comp)
+    for e in comp:
+        blob = [b for b in rep.unparsed if b.label and b.label.startswith(e["name"] + ":")][0]
+        assert len(blob.data) == e["packed_size"]
+    assert rep.summary["not_decoded"] == len(comp)
+
+
+@pytest.mark.parametrize("name,files", [("rar5_compressed.rar", 1), ("rar5_solid.rar", 7), ("rar5_win32.rar", 7),
+                                        ("rar5_blake2.rar", 1)])
+def test_rar5_decompression(name, files):
+    rep = conv(name)
+    done = [e for e in rep.data["entries"] if e.get("decompressed")]
+    assert len(done) == files and rep.summary["not_decoded"] == 0, rep.warnings
+    assert all(e.get("crc_ok", True) and e.get("hash_ok", True) for e in done)
+    assert all(e.get("crc_ok") is not None or e.get("hash_ok") is not None for e in done)
+    assert not rep.warnings
+    if name == "rar5_compressed.rar":
+        e = done[0]
+        assert e["method"] == "best" and e["dictionary_size"] == 128 << 10 and rep.children[0].source["size"] == 1200
+    if name == "rar5_blake2.rar":
+        assert done[0]["hash_ok"] is True
+
+
+def test_blake2sp_vector():
+    assert rar.blake2sp(b"").hex() == "dd0e891776933f43c7d032b08a917e25741f8aa9a12c12e1cac8801500f2ca4f"
 
 
 def test_rar5_encrypted_members_and_headers():
     rep = conv("rar5_encrypted.rar", ("wrong", PW))
     ents = {e["name"]: e for e in rep.data["entries"]}
     assert ents["b.txt"]["encryption"]["kdf_log2_rounds"] == 15 and ents["b.txt"]["encryption"]["check_value_ok"]
+    assert ents["b.txt"]["decompressed"] and ents["b.txt"]["crc_ok"] and ents["b.txt"]["crc_is_mac"]
+    assert ents["b.txt"]["password"] == "ok"  # (d.txt uses another password in this fixture)
+    rep = conv("rar5_encrypted.rar")
+    ents = {e["name"]: e for e in rep.data["entries"]}
+    assert ents["b.txt"]["decoded"] is False and "password not given" in ents["b.txt"]["note"]
+    rep = conv("rar5_encrypted.rar", ("wrong",))
+    assert {e["name"]: e for e in rep.data["entries"]}["b.txt"]["password"] == "wrong"
     rep = conv("rar5_encrypted_filenames.rar")
     assert rep.summary["headers_encrypted"] and rep.summary["password"] == "not given" and rep.summary["files"] == 0
     assert len(rep.unparsed) == 1 and "encrypted RAR headers" in rep.unparsed[0].label
@@ -137,7 +164,8 @@ def test_sniff_and_fuzz():
     data = open(os.path.join(D, "rar5_stored.rar"), "rb").read()
     assert convert_bytes(data, "noext", Options()).format_id == "rar"
     rnd = random.Random(3)
-    for name in ("rar5_owner.rar", "rar_unicode.rar", "rar5_encrypted_filenames.rar", "rar4_encrypted.rar"):
+    for name in ("rar5_owner.rar", "rar_unicode.rar", "rar5_encrypted_filenames.rar", "rar4_encrypted.rar",
+                 "rar5_solid.rar", "rar5_compressed.rar"):
         d = open(os.path.join(D, name), "rb").read()
         for _ in range(40):
             b = bytearray(d)

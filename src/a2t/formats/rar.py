@@ -7,8 +7,9 @@ locators and the end-of-archive record.
 
 Data: stored members (method 0 / "m0") are converted as children with their CRC32 verified; RAR 5 stored members that
 are AES-256 encrypted are decrypted with --password (PBKDF2-HMAC-SHA256 key, password check value verified), and so
-are RAR 5 archives with encrypted headers (file names). Compressed RAR data (RAR's own LZ / PPMd codecs) is not
-decoded: such members are listed with their packed bytes kept raw.
+are RAR 5 archives with encrypted headers (file names). RAR 5 compressed members (algorithm 0, solid or not, AES
+encrypted too) are decompressed by ``a2t.rar5unpack``; RAR 1.5 - 4.x compression (LZ + PPMd + VM filters) and the
+RAR 7 large-dictionary algorithm are not decoded: such members are listed with their packed bytes kept raw.
 
 Layouts from RARLAB's published format descriptions ("RAR 5.0 archive format" and the RAR 1.5 - 4.x technote)."""
 from __future__ import annotations
@@ -547,6 +548,19 @@ def parse5(d: bytes, start: int, passwords):
     return out
 
 
+def blake2sp(data: bytes) -> bytes:
+    """BLAKE2sp (8 parallel BLAKE2s leaves over 64-byte stripes + a root node), RAR 5's file hash."""
+    leaves = [hashlib.blake2s(digest_size=32, fanout=8, depth=2, node_offset=i, node_depth=0, inner_size=32,
+                              last_node=(i == 7)) for i in range(8)]
+    mv = memoryview(data)
+    for k in range(0, len(data), 64):
+        leaves[(k >> 6) & 7].update(mv[k:k + 64])
+    root = hashlib.blake2s(digest_size=32, fanout=8, depth=2, node_offset=0, node_depth=1, inner_size=32, last_node=True)
+    for leaf in leaves:
+        root.update(leaf.digest())
+    return root.digest()
+
+
 def _mac_crc(crc: int, hash_key: bytes) -> int:
     """RAR 5 'use MAC for checksums': the stored CRC32 is HMAC-SHA256(hash key, crc LE) folded to 32 bits."""
     d = hmac.new(hash_key, struct.pack("<I", crc), hashlib.sha256).digest()
@@ -584,11 +598,42 @@ class RarConverter:
     extensions = (".rar", ".r00", ".cbr")
     description = ("RAR 1.5 - 4.x and RAR 5 / 7: block headers with CRCs, archive flags, every file / service record "
                    "(names, sizes, times, attributes, hashes, method, dictionary, encryption, links, owner), stored "
-                   "members converted as children (RAR 5 AES with --password, encrypted headers too); compressed data "
-                   "listed, kept raw.")
+                   "members converted as children, RAR 5 compressed members decompressed (AES with --password, encrypted "
+                   "headers too); RAR 4 compressed data listed, kept raw.")
 
     def sniff(self, head, path):
         return 0.95 if head[:7] == SIG4 or head[:8] == SIG5 else 0.0
+
+    @staticmethod
+    def _unpack5(f, e, raw, pws, unp, rep):
+        """RAR 5 compressed member -> (body or None, note, decoder state for the next solid member)."""
+        from .. import budget
+        from ..rar5unpack import Rar5Error, Rar5Unpacker
+        if f.get("format_version") != "RAR 5.0":
+            return None, f"compressed with {f.get('format_version')} (not supported)", None
+        if f.get("solid") and unp is None:
+            return None, "solid member whose preceding members could not be decoded", None
+        size = f.get("size")
+        if size is None:
+            return None, "unpacked size unknown", None
+        cap = budget.inflate_cap(floor=size)
+        if size > cap:
+            budget.note(rep, "decompressed bytes per stream / per conversion", cap, member=f["name"], kept="packed bytes")
+            return None, "decompression budget exceeded", None
+        if "encryption" in f:
+            plain, st = _decrypt5_stored(f, raw, pws)
+            e["password"] = st
+            if plain is None:
+                return None, f"encrypted (password {st})", None
+            raw = plain
+        if not f.get("solid"):
+            unp = Rar5Unpacker(f.get("dictionary_size") or (4 << 20))
+        try:
+            body = unp.unpack(raw, size)
+        except (Rar5Error, IndexError, ValueError) as ex:
+            return None, f"RAR 5 data does not decode: {ex}", None
+        budget.charge(len(body))
+        return body, None, unp
 
     def convert(self, data, path, opts) -> Report:
         rep = Report(self.id, self.name)
@@ -609,6 +654,7 @@ class RarConverter:
         crc_bad = 0
         n_child = 0
         undecoded = 0
+        unp = None  # RAR 5 decoder state (carries over between solid members)
         for f in info["files"]:
             raw = data[f["data_offset"]:f["data_offset"] + f["packed_size"]]
             e = {k: v for k, v in f.items() if not k.startswith("_") and k != "encryption"}
@@ -627,8 +673,11 @@ class RarConverter:
                 note = "split across volumes"
             elif f.get("encrypted") and fmt != "RAR 5":
                 note = "encrypted (RAR 3.x AES-128 not attempted)"
+            elif not f["stored"] and fmt != "RAR 5":
+                note = f"compressed ({f['method']}); RAR 1.5 - 4.x decompression is not implemented"
+                unp = None
             elif not f["stored"]:
-                note = f"compressed ({f['method']}); RAR decompression is not implemented"
+                body, note, unp = self._unpack5(f, e, raw, pws, unp, rep)
             elif "encryption" in f:
                 plain, st = _decrypt5_stored(f, raw, pws)
                 e["password"] = st
@@ -638,8 +687,10 @@ class RarConverter:
                     body = plain[:f["size"]] if f.get("size") is not None else plain
             else:
                 body = bytes(raw[:f["size"]]) if f.get("size") is not None else bytes(raw)
-            if body is not None and f.get("size") is not None and len(body) != f["size"] and not e.get("truncated") \
-                    and not (f.get("symlink") and f["host_os"] == "Unix"):
+            if body is not None and not f["stored"]:
+                e["decompressed"] = True
+            if body is not None and f["stored"] and f.get("size") is not None and len(body) != f["size"] \
+                    and not e.get("truncated") and not (f.get("symlink") and f["host_os"] == "Unix"):
                 rep.warn(f"{f['name']}: stored size {len(body)} != unpacked size {f['size']}")
             if body is not None and "_crc" in f:
                 c = zlib.crc32(body)
@@ -649,6 +700,14 @@ class RarConverter:
                     e["crc_is_mac"] = True
                 e["crc_ok"] = c == f["_crc"]
                 if not e["crc_ok"]:
+                    crc_bad += 1
+            if body is not None and (f.get("hash") or {}).get("type") == "BLAKE2sp" and f["hash"].get("hex"):
+                dg = blake2sp(body)
+                enc = f.get("encryption") or {}
+                if enc.get("uses_mac_checksums") and enc.get("_hash_key"):
+                    dg = hmac.new(enc["_hash_key"], dg, hashlib.sha256).digest()
+                e["hash_ok"] = dg.hex() == f["hash"]["hex"]
+                if not e["hash_ok"]:
                     crc_bad += 1
             if body is not None and f.get("service"):
                 e["service_data"] = Blob(body, f["data_offset"], f"service {f['name']}")
@@ -682,7 +741,7 @@ class RarConverter:
                 not (info.get("header_encryption") and info["header_encryption"]["password"] != "ok"):
             rep.warn("no end-of-archive block (truncated archive or a volume)")
         if crc_bad:
-            rep.warn(f"{crc_bad} member(s) fail their CRC32")
+            rep.warn(f"{crc_bad} member(s) fail their CRC32 / BLAKE2sp check")
         if undecoded:
             rep.warn(f"{undecoded} member(s) not decoded (compressed / encrypted / split); packed bytes kept raw")
         if he and he["password"] != "ok":
