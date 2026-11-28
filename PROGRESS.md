@@ -21,7 +21,7 @@ Last updated: 2026-11-28 21:40 MSK (latest: **RAR 1.5 / 2.0 decompression + ciph
   under DOSBox, tools/gen_rar15_samples.py: -m1 / -m3 / -m5, a 92 KB file across the 64 KB window, solid, -p stored +
   solid, -z comment) and two rarfile fixtures (ISC; RAR 2.0 cipher + file comments, RAR 1.5 comments), all decoded
   members identical to the originals (sha256) and to `unrar x` 7.12 (`crosscheck_rar.py --unrar`). Not committed,
-  checked by hand: RAR 2.90 stress archives (11 files, 2.5 MB: random, zeros, mixed, 1 / 2 / 3 / 4-channel audio, -mm /
+  checked by hand: RAR 2.90 stress archives (11 files, 2.5 MB: random, zeros, mixed, mono / stereo / 3- / 4-channel audio - the decoder saw audio blocks with 1, 3 and 4 channels; 2 not produced -, -mm /
   -mmf, -md256 / -md4096, solid, -p solid + audio) and RAR 1.55 -m2 / -m5 archives of the same files: every member CRC ok,
   identical to unrar; the 21-member solid RAR 1.5 archive inside rar155.exe (the RAR 1.55 distribution SFX) decodes with
   every CRC ok and its 16 KB v15 comment CRC ok. Mutation fuzz (bit flips / overwrites / truncation of the samples,
