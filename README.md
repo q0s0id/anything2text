@@ -9,7 +9,7 @@ first and the details after it. Files that contain other files (archives, disc i
 embedded fonts, …) are unpacked and each part is converted in turn. It is written in plain Python with no required
 dependencies, and everything runs locally.
 
-> Status: early (v0.1.0). Many decoders are checked against reference tools, but several have only been tested on
+> Status: early (v0.1.1). Many decoders are checked against reference tools, but several have only been tested on
 > files generated for the test suite; see [Known limits](#known-limits).
 
 ## The lossless principle

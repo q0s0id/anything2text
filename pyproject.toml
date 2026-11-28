@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "anything2text"
-version = "0.1.0"
+version = "0.1.1"
 description = "Convert files (q0idmation .q0s/.q1s, MIDI, FL Studio .flp, Adobe Animate .fla, and more) into complete, AI-readable JSON and Markdown."
 requires-python = ">=3.10"
 license = { text = "MIT" }
