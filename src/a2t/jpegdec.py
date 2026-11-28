@@ -12,6 +12,8 @@ ZZ = [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40
       28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61,
       54, 47, 55, 62, 63] + [63] * 16  # natural order, padded like libjpeg's for corrupt runs
 MAX_PIXELS = 2_100_000  # pure Python, ~1 s per megapixel: up to 1920x1080 by default
+MAX_DC_PIXELS = 16_000_000  # 1/8-scale DC preview of bigger sequential JPEGs (entropy decode only, ~0.2 – 0.45 s / MP)
+MAX_DC_PROGRESSIVE_PIXELS = 120_000_000  # progressive: only the DC scans are read
 
 
 class JpegError(ValueError):
@@ -204,7 +206,11 @@ class _Comp:
 
 
 class Decoder:
-    def __init__(self, data: bytes, tables: bytes | None = None, max_pixels: int = MAX_PIXELS):
+    def __init__(self, data: bytes, tables: bytes | None = None, max_pixels: int = MAX_PIXELS, dc_only: bool = False):
+        """dc_only: a 1/8-scale image from the DC coefficients alone (each 8x8 block -> one sample, libjpeg's 1x1
+        IDCT; chroma box-upsampled). Sequential scans are still entropy-decoded in full (that is the only way through
+        them), progressive AC scans are skipped, and no coefficient blocks are kept: the cheap preview for big photos."""
+        self.dc_only = dc_only
         self.d = data
         self.qt = {}
         self.ht = {}
@@ -301,7 +307,7 @@ class Decoder:
             raise JpegError(f"{prec}-bit samples not decoded")
         if not w or not h:
             raise JpegError("zero width / height (DNL) not decoded")
-        if w * h > self.max_pixels:
+        if w * h > self.max_pixels * (64 if self.dc_only else 1):
             raise JpegError(f"{w}x{h} exceeds the pure-Python decode budget ({self.max_pixels} pixels)")
         if nc not in (1, 3, 4) or len(b) < 6 + 3 * nc:
             raise JpegError(f"{nc} components not decoded")
@@ -342,29 +348,32 @@ class Decoder:
         for c in sc:
             c.pred = 0
         self.eobrun = 0
+        if self.dc_only and self.progressive and ss > 0:
+            return end  # AC bands do not change the DC preview
         if ns == 1:
             c = sc[0]
             bx, by = -(-c.w // 8), -(-c.hgt // 8)
-            units = [[(c, (y * c.bw + x))] for y in range(by) for x in range(bx)]
+            nunits = bx * by
+
+            def unit(i, c=c, bx=bx):
+                return ((c, (i // bx) * c.bw + i % bx),)
         else:
-            units = []
-            for my in range(self.mcuy):
-                for mx in range(self.mcux):
-                    u = []
-                    for c in sc:
-                        for v in range(c.v):
-                            for hh in range(c.h):
-                                u.append((c, (my * c.v + v) * c.bw + mx * c.h + hh))
-                    units.append(u)
+            nunits = self.mcux * self.mcuy
+            offs = [(c, v * c.bw + hh) for c in sc for v in range(c.v) for hh in range(c.h)]
+
+            def unit(i, offs=offs, mcux=self.mcux):
+                my, mx = divmod(i, mcux)
+                return [(c, my * c.v * c.bw + mx * c.h + o) for c, o in offs]
         if not self.progressive:
             fn = self._block_seq
         elif ss == 0:
             fn = self._block_dc_first if ah == 0 else self._block_dc_refine
         else:
             fn = self._block_ac_first if ah == 0 else self._block_ac_refine
-        per = self.restart or len(units)
+        per = self.restart or nunits
         si = 0
-        for start in range(0, len(units), per or 1):
+        scratch = [0] * 64 if self.dc_only and not self.progressive else None
+        for start in range(0, nunits, per or 1):
             if si >= len(segs):
                 self.notes.append("entropy data ends before the last restart interval")
                 break
@@ -374,11 +383,15 @@ class Decoder:
                 c.pred = 0
             self.eobrun = 0
             try:
-                for u in units[start:start + per]:
-                    for c, bi in u:
+                for ui in range(start, min(start + per, nunits)):
+                    for c, bi in unit(ui):
+                        if scratch is not None:  # sequential, DC only: decode into a scratch block, keep the DC
+                            fn(br, c, scratch, ss, se, ah, al)
+                            c.coefs[bi] = scratch[0]
+                            continue
                         blk = c.coefs[bi]
                         if blk is None:
-                            blk = c.coefs[bi] = [0] * 64
+                            blk = c.coefs[bi] = [0] * (1 if self.dc_only else 64)
                         fn(br, c, blk, ss, se, ah, al)
                     if br.over:
                         break
@@ -543,13 +556,34 @@ class Decoder:
                 out.extend([rr] * fv)
         return b"".join(r[:w] for r in out[:h])
 
+    def _dc_plane(self, c):
+        """dc_only: one sample per block (jpeg_idct_1x1: DESCALE(dc * q0, 3) + 128, clamped) -> (stride, plane)."""
+        q = self.qt.get(c.tq)
+        if q is None:
+            raise JpegError(f"missing quantization table {c.tq}")
+        q0, cl = q[0], _CLAMP
+        vals = []
+        for v in c.coefs:
+            dc = v if isinstance(v, int) else v[0] if v else 0
+            vals.append(cl[((dc * q0 + 4) >> 3) & 1023])
+        return c.bw, bytes(vals)
+
     def decode(self, colorspace: str | None = None):
         """-> (width, height, mode, bytes): mode 'L' (1 byte / pixel), 'RGB' or 'CMYK' (Adobe inversion undone).
         colorspace forces the stored colour space ("YCbCr" / "RGB" / "CMYK"), as TIFF does from its photometric
         (TIFF-JPEG streams carry no JFIF / Adobe marker)."""
         self._markers(self.d)
         _m, w, h, comps = self.frame
-        planes = [self._upsample(c, *self._plane(c), w, h) for c in comps]
+        if self.dc_only:
+            w, h = -(-w // 8), -(-h // 8)
+            planes = []
+            for c in comps:
+                stride, pl = self._dc_plane(c)
+                fh, fv = self.hmax // c.h, self.vmax // c.v
+                rows = [bytes(x for x in pl[y * stride:(y + 1) * stride] for _ in range(fh)) for y in range(c.bh)]
+                planes.append(b"".join(r[:w] for r in rows for _ in range(fv))[:w * h].ljust(w * h, b"\x80"))
+        else:
+            planes = [self._upsample(c, *self._plane(c), w, h) for c in comps]
         if len(comps) == 1:
             return w, h, "L", planes[0]
         if len(comps) == 3:

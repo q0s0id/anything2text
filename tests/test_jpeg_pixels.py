@@ -69,3 +69,24 @@ def test_budget_and_unsupported_notes():
         jpegdec.Decoder(arith).decode()
     rep = convert_bytes(arith, "x.jpg", Options())
     assert "arithmetic" in rep.data["image"]["note"] and not rep.warnings
+
+
+@pytest.mark.parametrize("name", ["baseline_444_q100.jpg", "progressive_optimized_444.jpg", "gray.jpg", "gray_progressive.jpg"])
+def test_dc_only_matches_libjpeg_eighth_scale(name):
+    p = os.path.join(D, name)
+    w, h, mode, px = jpegdec.Decoder(open(p, "rb").read(), dc_only=True).decode()
+    ref = PIL.open(p)
+    ref.draft(ref.mode, (ref.width // 8, ref.height // 8))  # libjpeg scale 1/8 (1x1 IDCT); exact without subsampling
+    assert (w, h) == ref.size and px == ref.tobytes()
+
+
+def test_big_jpeg_gets_dc_preview():
+    import io
+    im = PIL.open(os.path.join(D, "baseline_420.jpg")).convert("RGB").resize((1600, 1400))
+    for prog in (False, True):
+        b = io.BytesIO()
+        im.save(b, "JPEG", quality=80, progressive=prog)
+        rep = convert_bytes(b.getvalue(), "big.jpg", Options())
+        img = rep.data["image"]
+        assert img["scale"].startswith("1/8 (200x175)") and img["ascii_preview"] and not rep.warnings
+        assert "scale 1/8" in render(rep, Options())

@@ -1203,7 +1203,8 @@ class JpegConverter:
         if exif:
             rep.markdown_sections.append(("Exif", table([{"tag": k, "value": v} for k, v in exif.items()], opts)))
         if image.get("ascii_preview"):
-            rep.markdown_sections.append(("Preview", f"Decoded as {image['decoded_as']}. Top colours: "
+            rep.markdown_sections.append(("Preview", f"Decoded as {image['decoded_as']}"
+                                          + (f", scale {image['scale'].split(':')[0]}" if image.get("scale") else "") + ". Top colours: "
                                           + ", ".join(f"{c['rgba']} ({c['share']:.0%})" for c in image["top_colors"][:6])
                                           + f"\n\n```text\n{image['ascii_preview']}\n```"))
         elif image.get("note"):
@@ -1219,11 +1220,14 @@ def _jpeg_pixels(data: bytes, frame, rep) -> dict:
     if not frame:
         return {"note": "no frame header: pixels not decoded"}
     w, h = frame["width"], frame["height"]
-    if w * h > jpegdec.MAX_PIXELS:
-        return {"note": f"pixel preview skipped: {w}x{h} is over the pure-Python JPEG decode budget "
-                        f"({jpegdec.MAX_PIXELS} pixels)"}
+    dc_only = w * h > jpegdec.MAX_PIXELS
+    if dc_only:
+        cap = jpegdec.MAX_DC_PROGRESSIVE_PIXELS if frame["process"].startswith("SOF2") else jpegdec.MAX_DC_PIXELS
+        if w * h > cap:
+            return {"note": f"pixel preview skipped: {w}x{h} is over the pure-Python JPEG decode budget "
+                            f"({jpegdec.MAX_PIXELS} pixels full size, {cap} pixels for the 1/8-scale DC preview)"}
     try:
-        dec = jpegdec.Decoder(data)
+        dec = jpegdec.Decoder(data, max_pixels=max(jpegdec.MAX_PIXELS, w * h), dc_only=dc_only)
         w, h, mode, px = dec.decode()
     except jpegdec.JpegError as ex:
         return {"note": f"pixels not decoded: {ex}"}
@@ -1233,6 +1237,9 @@ def _jpeg_pixels(data: bytes, frame, rep) -> dict:
     for n in dict.fromkeys(dec.notes):
         rep.warn(f"JPEG pixels: {n}")
     image = {"decoded_as": {"L": "grayscale", "RGB": "RGB", "CMYK": "CMYK (shown as RGB without ICC)"}[mode]}
+    if dc_only:
+        image["scale"] = (f"1/8 ({w}x{h}): DC coefficients only, one sample per 8x8 block (the full-size decode is over "
+                          f"the {jpegdec.MAX_PIXELS}-pixel pure-Python budget); subsampled chroma box-upsampled")
     image.update(stats_and_preview(w, h, jpegdec.to_rgba(w, h, mode, px)))
     return image
 
