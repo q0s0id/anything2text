@@ -735,6 +735,26 @@ def _wix_burn(data, secs, out, rep, path, opts, cov) -> int:
     return end
 
 
+def _nsis(data, start, out, rep, path, opts, cov) -> int:
+    """NSIS installer data block after the PE image: decoded (header, script, strings, languages), installed files
+    + uninstaller as children. Returns the end offset of the data block (0 when there is none)."""
+    from . import nsis as N
+    hit = N.find_firstheader(data, start)
+    if hit is None:
+        return 0
+    off, aligned = hit
+    try:
+        info, end = N.decode(data, off, path, opts, rep, cov)
+    except Exception as ex:  # noqa: BLE001  an undecodable data block stays overlay
+        rep.warn(f"NSIS firstheader at {off} but the data block was not decoded: {type(ex).__name__}: {ex}")
+        return 0
+    if not aligned:
+        rep.warn(f"NSIS firstheader at {off} is not on a 512-byte boundary (exehead would not find it)")
+    out["nsis"] = info
+    N.markdown(info, opts, rep)
+    return end
+
+
 def convert_pe(data: bytes, path: str, opts, rep: Report) -> None:
     cov = Coverage(len(data))
     out: dict = {}
@@ -898,6 +918,9 @@ def convert_pe(data: bytes, path: str, opts, rep: Report) -> None:
     burn_end = _wix_burn(data, secs, out, rep, path, opts, cov)
     if burn_end:
         overlay_start = max(overlay_start, burn_end)
+    nsis_end = 0 if burn_end else _nsis(data, end_img, out, rep, path, opts, cov)
+    if nsis_end:
+        overlay_start = max(overlay_start, nsis_end)
     if has("SECURITY"):  # only zero padding + the certificate table left: no overlay
         co, cs = dd["SECURITY"]["rva"], dd["SECURITY"]["size"]
         if overlay_start <= co and co + cs >= len(data) and not data[overlay_start:co].strip(b"\0"):
@@ -933,6 +956,12 @@ def convert_pe(data: bytes, path: str, opts, rep: Report) -> None:
         "rich_header": bool(rich and rich.get("entries")), "overlay_bytes": len(data) - overlay_start if overlay_start < len(data) else 0,
         "checksum_ok": opt["checksum"] in (0, opt["checksum_computed"]), "valid_pe": True,
     }
+    ns = out.get("nsis")
+    if ns:
+        rep.summary["nsis_installer"] = {"kind": ns["installer_kind"], "version": ns["version_guess"],
+                                         "compression": ns["compression"]["method"] + (" solid" if ns["compression"]["solid"] else ""),
+                                         "install_dir": ns["header"].get("install_directory"), "sections": len(ns["sections"]),
+                                         "files": len(ns["files"]), "uninstallers": len(ns["uninstallers"])}
     wb = out.get("wix_burn")
     if wb:
         arp = (wb.get("manifest") or {}).get("arp", {})
@@ -972,7 +1001,7 @@ class PeConverter:
     id = "pe"
     name = "PE/COFF executable (Windows EXE/DLL)"
     extensions = (".exe", ".dll", ".sys", ".ocx", ".scr", ".cpl", ".efi", ".mui")
-    description = "MZ/PE32/PE32+: DOS header+stub, Rich header, COFF + optional header, data directories, sections, imports, exports, resources (VS_VERSION_INFO, manifest), debug (PDB/GUID), relocations, overlay as child."
+    description = "MZ/PE32/PE32+: DOS header+stub, Rich header, COFF + optional header, data directories, sections, imports, exports, resources (VS_VERSION_INFO, manifest), debug (PDB/GUID), relocations, overlay as child; WiX Burn bundles; NSIS installers (header, script listing, strings, languages, installed files + uninstaller as children)."
 
     def sniff(self, head, path):
         if head[:2] != b"MZ":
