@@ -56,6 +56,7 @@ FORMAT_MODULES = [
     "a2t.formats.fbx",
     "a2t.formats.mesh3d",
     "a2t.formats.fonts",
+    "a2t.formats.fonts_afm",
     "a2t.formats.containers",
     "a2t.formats.audio",
     "a2t.formats.video",

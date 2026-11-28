@@ -71,6 +71,8 @@ binds to localhost by default, limits uploads (`--max-bytes`, default 64 MiB) an
 | 3ds | .3ds | 3D Studio: chunk tree, meshes (vertices/faces/uvs/face materials), materials + maps, lights, cameras, keyframer tracks |
 | font | .ttf .otf .ttc .otc .woff .woff2 .dfont .cff | TrueType/OpenType/collections/WOFF/WOFF2 (pure-Python Brotli, glyf/hmtx transforms reversed) and bare CFF: table directory + checksums, name/OS/2/head/hhea/maxp/post/cmap/kern, per-glyph metrics + outlines (TrueType quadratic, CFF Type 2 cubic incl. CID-keyed; lossless point lists + SVG paths) |
 | font_type1 | .pfb .pfa .t1 | Adobe Type 1: PFB segments / PFA (hex or binary eexec), FontInfo / font dict / Encoding, decrypted Private dict (blues, stems, lenIV, Subrs), Type 1 charstrings interpreted (flex, hint replacement, seac, div, sbw) -> per-glyph cubic outlines, widths, side bearings, encoding codes, Unicode guesses |
+| font_afm | .afm .amfm .acfm | Adobe Font Metrics (AFM text, TN #5004): header keys (unknown kept), comments, direction metrics, per-glyph codes / widths (WX W0X W1X WY W VV) / names / bboxes / ligatures + Unicode guesses, track kerning, kern pairs (KP KPX KPY KPH, sets 0/1), composites (CC/PCC); AMFM / ACFM blocks kept generically; malformed lines -> warnings |
+| font_pfm | .pfm | Windows Printer Font Metrics: PFMHEADER, width table, PFMEXTENSION, device / face names, EXTTEXTMETRIC, extent table (per-code widths), pair + track kerning, PostScript font name; unexplained bytes kept raw |
 | generic | anything | magic sniffing, entropy, text decoding, strings, full content blob |
 
 ## Layout

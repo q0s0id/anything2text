@@ -1,0 +1,75 @@
+StartFontMetrics 4.1
+Comment a2t synthetic AFM covering every TN #5004 keyword
+Comment second comment line
+FontName A2TMetricsTiny
+FullName a2t Metrics Tiny
+FamilyName a2t Metrics
+Weight Medium
+FontBBox -50 -250 1050 900
+Version 001.002
+Notice a2t test metrics (synthetic, public domain)
+EncodingScheme FontSpecific
+MappingScheme 2
+EscChar 255
+CharacterSet ExtendedRoman
+Characters 9
+IsBaseFont true
+VVector 500 880
+IsFixedV false
+IsCIDFont false
+CapHeight 700
+XHeight 480
+Ascender 750
+Descender -220
+StdHW 40
+StdVW 85.5
+MetricsSets 2
+XA2TVendorKey kept verbatim
+StartDirection 0
+UnderlinePosition -100
+UnderlineThickness 50
+ItalicAngle -12.5
+CharWidth 600 0
+IsFixedPitch false
+EndDirection
+StartDirection 1
+UnderlinePosition -90
+UnderlineThickness 40
+ItalicAngle 0
+CharWidth 0 -1000
+IsFixedPitch true
+EndDirection
+StartCharMetrics 9
+C 32 ; WX 250 ; N space ; B 0 0 0 0 ;
+C 65 ; WX 700 ; N A ; B 10 0 690 700 ; L A Adieresis ;
+C 70 ; W0X 520 ; W1X 0 ; N f ; B 20 0 560 720 ; L i fi ; L l fl ;
+C 73 ; W 300 0 ; N I ; B 40 0 260 700 ;
+C 86 ; WX 640 ; W1Y -1000 ; VV 320 880 ; N V ; B 5 0 635 700 ;
+CH <5A> ; WX 610 ; WY 0 ; N Z ; B 30 0 580 700 ;
+C -1 ; W0 750 0 ; W1 0 -1000 ; W0Y 0 ; N fi ; B 20 0 730 720 ;
+C -1 ; WX 760 ; N fl ; B 20 0 740 720 ;
+C 196 ; WX 700 ; N Adieresis ; B 10 0 690 880 ;
+EndCharMetrics
+StartKernData
+StartTrackKern 2
+TrackKern -1 6 0.1 72 -2.5
+TrackKern -2 8 -0.5 48 -4
+EndTrackKern
+StartKernPairs 4
+KPX A V -80
+KP V A -75 0
+KPY A Z 5
+KPH <41> <5A> -20 0
+EndKernPairs
+StartKernPairs0 1
+KPX f i -15
+EndKernPairs
+StartKernPairs1 1
+KPY V V -30
+EndKernPairs
+EndKernData
+StartComposites 2
+CC Adieresis 2 ; PCC A 0 0 ; PCC dieresis 160 180 ;
+CC Aring 3 ; PCC A 0 0 ; PCC ring 200 190 ; PCC dotaccent 220 300.5 ;
+EndComposites
+EndFontMetrics

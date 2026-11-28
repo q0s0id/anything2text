@@ -1,0 +1,40 @@
+StartMasterFontMetrics 4.0
+Comment a2t synthetic multiple-master metrics
+FontName A2TMM
+FullName a2t MM
+FamilyName a2t MM
+Version 001.000
+Notice synthetic
+EncodingScheme AdobeStandardEncoding
+Masters 2
+Axes 1
+WeightVector [0.5 0.5]
+BlendDesignPositions [[0] [1]]
+BlendDesignMap [[[200 0][900 1]]]
+BlendAxisTypes [/Weight]
+StartAxis
+AxisType Weight
+AxisLabel Weight
+EndAxis
+StartMaster
+FontName A2TMM-Light
+FullName a2t MM Light
+FamilyName a2t MM
+Version 001.000
+WeightVector [1 0]
+EndMaster
+StartMaster
+FontName A2TMM-Black
+FullName a2t MM Black
+FamilyName a2t MM
+Version 001.000
+WeightVector [0 1]
+EndMaster
+StartPrimaryFonts 2
+PC 200 ; PL (Light) ; PN A2TMM_200 LT ;
+PC 900 ; PL (Black) ; PN A2TMM_900 BL ;
+EndPrimaryFonts
+StartConversionPrograms 1 1
+[{200 sub 700 div}]
+EndConversionPrograms
+EndMasterFontMetrics
