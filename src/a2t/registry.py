@@ -76,6 +76,7 @@ FORMAT_MODULES = [
     "a2t.formats.bmpico",
     "a2t.formats.lzop",
     "a2t.formats.wim",
+    "a2t.formats.sevenzip",
     "a2t.formats.ifps",
     "a2t.formats.generic",
 ]
