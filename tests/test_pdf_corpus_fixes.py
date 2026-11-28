@@ -245,6 +245,7 @@ def test_wrong_xref_offsets_and_root_recovered_by_scanning():
     assert rep.data["pages"][0]["text"] == "Recovered"
     assert any("found by scanning" in w for w in rep.warnings)
     assert any("not a catalog" in w for w in rep.warnings)
+    assert rep.data["xref"]["entries_repaired_by_scan"] >= 4
     # an xref entry pointing at another object: the scanned object with the right number wins
     tail2 = good[i:]
     o1 = re.findall(rb"(\d{10}) 00000 n", tail2)
@@ -275,3 +276,19 @@ def test_xref_chain_continues_after_shared_prev():
     rep = convert_bytes(bytes(out), "t.pdf", Options())
     assert len(rep.data["xref"]["sections"]) == 4
     assert rep.data["pages"][0]["text"] == "Chain" and rep.data["info"]["Producer"] == "update 1"
+
+
+def test_many_wrong_xref_entries_warn_once_each_up_to_20():
+    out = bytearray(b"%PDF-1.7\n")
+    objs = {1: b"<< /Type /Catalog /Pages 2 0 R >>", 2: b"<< /Type /Pages /Kids [] /Count 0 >>"}
+    objs.update({k: b"<< /N %d >>" % k for k in range(3, 60)})
+    for k, v in objs.items():
+        out += b"%d 0 obj\n" % k + v + b"\nendobj\n"
+    x = len(out)
+    out += b"xref\n0 60\n0000000000 65535 f \n" + b"0000000003 00000 n \n" * 59
+    out += b"trailer\n<< /Size 60 /Root 1 0 R /Extra [%s] >>\nstartxref\n%d\n%%%%EOF\n" % (
+        b" ".join(b"%d 0 R" % k for k in range(3, 60)), x)
+    rep = convert_bytes(bytes(out), "t.pdf", Options())
+    fixed = [w for w in rep.warnings if "found by scanning" in w]
+    assert len(fixed) == 20 and any("more xref entries" in w for w in rep.warnings)
+    assert rep.data["xref"]["entries_repaired_by_scan"] == 59

@@ -973,6 +973,7 @@ class Doc:
         self.stream_info: dict = {}
         self.resolving: set = set()
         self._scan_index = None  # num -> offset of the last "num gen obj" (built when an xref entry is wrong)
+        self.scan_fixes = 0      # xref entries repaired through the scan index
         self.decoded_total = 0
         self.superseded = []    # (num, offset, section index) of older revisions
         self.opts = None
@@ -1227,14 +1228,14 @@ class Doc:
                         alt = self._scanned_offset(num)
                         if alt is None or alt == off:
                             raise
-                        self.rep.warn(f"object {num}: xref offset {off} wrong ({ex}); object found by scanning at {alt}")
+                        self._scan_fix_warn(f"object {num}: xref offset {off} wrong ({ex}); object found by scanning at {alt}")
                         off = alt
                         n2, gen, obj, end = self.parse_indirect(off)
                     if n2 != num:
                         alt = self._scanned_offset(num)
                         if alt is not None and alt != off:
-                            self.rep.warn(f"xref for object {num} points at object {n2} (offset {off}); "
-                                          f"object {num} found by scanning at {alt}")
+                            self._scan_fix_warn(f"xref for object {num} points at object {n2} (offset {off}); "
+                                                f"object {num} found by scanning at {alt}")
                             off = alt
                             n2, gen, obj, end = self.parse_indirect(off)
                         else:
@@ -1261,6 +1262,14 @@ class Doc:
             if isinstance(o, dict) and o.get("Type") == "Catalog" and o.get("Pages") is not None:
                 return Ref(n, self.xref.get(n, ("n", 0, 0))[2] if self.xref.get(n, ("",))[0] == "n" else 0)
         return None
+
+    def _scan_fix_warn(self, msg: str):
+        """Warn about an xref entry repaired by the scan index — the first 20 listed, the rest only counted."""
+        self.scan_fixes += 1
+        if self.scan_fixes <= 20:
+            self.rep.warn(msg)
+        elif self.scan_fixes == 21:
+            self.rep.warn("more xref entries were wrong and repaired by scanning (count in xref.entries_repaired_by_scan)")
 
     def _scanned_offset(self, num: int):
         """Offset of the last 'num gen obj' in the file (index built on first use) — the fallback when an xref entry
@@ -2960,6 +2969,8 @@ class PdfConverter:
                 rep.summary[k] = None
         rep.stats["objects"] = len(objs)
         rep.stats["covered_bytes"] = cov.covered_bytes()
+        if doc.scan_fixes:
+            rep.data["xref"]["entries_repaired_by_scan"] = doc.scan_fixes
         rep.markdown_sections.append(("PDF", self._md(rep, opts)))
         return rep
 
