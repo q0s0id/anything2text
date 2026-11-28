@@ -407,7 +407,7 @@ class UImageConverter:
             parts.append(("data", 0, body))
         out = []
         for nm, off, b in parts:
-            ext = {"gzip": ".gz", "bzip2": ".bz2", "lzma": ".lzma", "zstd": ".zst", "lz4": ".lz4"}.get(h["compression"], "")
+            ext = {"gzip": ".gz", "bzip2": ".bz2", "lzma": ".lzma", "zstd": ".zst", "lz4": ".lz4", "lzo": ".lzo"}.get(h["compression"], "")
             ch = convert_child(b, f"{path}!/{nm}{ext}", opts)
             out.append({"name": nm, "offset": 64 + off, "size": len(b), "child": len(rep.children), "detected": ch.format_id})
             rep.children.append(ch)

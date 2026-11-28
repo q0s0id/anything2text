@@ -245,3 +245,16 @@ def test_crosscheck_liblzo_lzop():
     p = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "crosscheck_lzo.py"), "--quick", "--n", "60"],
                        capture_output=True, text=True, timeout=600)
     assert p.returncode == 0 and " 0 mismatches" in p.stdout, p.stdout[-2000:] + p.stderr[-2000:]
+
+
+def test_uimage_lzo_payload_is_decoded():
+    # U-Boot mkimage -C lzo wraps an lzop file; the payload child must be the lzop converter with the text inside
+    body = open(os.path.join(D, "notes.txt.lzo"), "rb").read()
+    hdr = bytearray(struct.pack(">IIIIIIIBBBB", 0x27051956, 0, 1700000000, len(body), 0x80008000, 0x80008000,
+                                zlib.crc32(body), 5, 2, 2, 4) + b"q0s lzo kernel".ljust(32, b"\0"))
+    hdr[4:8] = struct.pack(">I", zlib.crc32(bytes(hdr)))
+    r = convert_bytes(bytes(hdr) + body, "kernel.uimg")
+    assert r.format_id == "uimage" and r.summary["compression"] == "lzo" and not r.warnings
+    ch = r.children[0]
+    assert ch.format_id == "lzop" and ch.source["path"].endswith("!/data.lzo")
+    assert ch.data["payload_sha256"] == hashlib.sha256(TEXT).hexdigest()
