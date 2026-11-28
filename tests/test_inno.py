@@ -390,3 +390,41 @@ def test_arc4_vectors(monkeypatch):
         assert c.crypt(bytes(8)).hex() + c.crypt(bytes(8)).hex() == "b2396305f03dc027ccc3524a0a1118a8"
         c.discard(1008 - 16)
         assert c.crypt(bytes(16)).hex() == "45129048e6a0ed0b56b490338f078da5"
+
+
+@pytest.mark.parametrize("stem,slices,sig", [("inno_span_643", ["-1a.bin", "-1b.bin"], "idska32"),
+                                             ("inno_span_711", ["-1.bin", "-2.bin"], "idskb32")])
+def test_inno_disk_spanning_slices(stem, slices, sig, tmp_path):
+    """DiskSpanning=yes: setup-1 lives in <setup>-N[x].bin next to the exe; the solid chunk crosses into slice 2."""
+    import shutil
+    from a2t.core import Options
+    exe = os.path.join(SAMPLES, "exe", stem + ".exe")
+    data = open(exe, "rb").read()
+    r = convert_bytes(data, exe, Options())
+    n = r.data["inno_setup"]
+    assert not r.warnings, r.warnings
+    assert [d["file"] for d in n["disk_slices"]] == [stem + s for s in slices]
+    assert all(d["signature"] == sig for d in n["disk_slices"])
+    assert any(e["first_slice"] == 0 and e["last_slice"] == 1 for e in n["data_entries"])
+    assert all(e["checksum_ok"] for e in n["data_entries"]) and r.summary["overlay_bytes"] == 0
+    got = {c.source["inno_destination"] for c in r.children if c.source.get("inno_destination")}
+    assert got == {r"{app}\small.txt", r"{app}\big.bin"}  # again.txt shares small.txt's location
+    user = [f for f in n["files"] if f["file_type"] == "user_file"]
+    assert {f["destination"] for f in user} == got | {r"{app}\copy\again.txt"} and all(f["checksum_ok"] for f in user)
+    # renamed setup without its slices: one clear warning, records still decoded
+    lone = tmp_path / "renamed.exe"
+    lone.write_bytes(data)
+    r = convert_bytes(data, str(lone), Options())
+    assert len(r.warnings) == 1 and "DiskSpanning" in r.warnings[0] and "renamed" + slices[0] in r.warnings[0]
+    assert len(r.data["inno_setup"]["files"]) == 4
+    # slices found under the header's BaseFilename (6.4.3) or the exe's own name, case-insensitively
+    shutil.copyfile(exe, tmp_path / "Setup.EXE")
+    for s in slices:
+        shutil.copyfile(os.path.join(SAMPLES, "exe", stem + s), tmp_path / ("SETUP" + s.upper()))
+    r = convert_bytes(data, str(tmp_path / "Setup.EXE"), Options())
+    assert not r.warnings and all(e["checksum_ok"] for e in r.data["inno_setup"]["data_entries"])
+
+
+def test_inno_slice_names():
+    assert I.slice_filename("setup", 0, 1) == "setup-1.bin" and I.slice_filename("setup", 4, 1) == "setup-5.bin"
+    assert [I.slice_filename("s", i, 3) for i in range(4)] == ["s-1a.bin", "s-1b.bin", "s-1c.bin", "s-2a.bin"]

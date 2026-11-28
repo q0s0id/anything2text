@@ -27,6 +27,11 @@ against innoextract with tools/crosscheck_inno.py.
 
 * inno_iscc_643_files_encrypted.exe (XChaCha20, KDF in the 6.4 setup header), inno_iscc_553_arc4.exe (ANSI),
   inno_iscc_558u_arc4.exe, inno_iscc_622_arc4.exe (ARC4 + SHA-1 password hash): Password=a2t-test, Encryption=yes.
+
+    python3 tools/gen_inno_samples.py --iscc-span ~/.wine-inno/drive_c [WORKDIR]
+
+* inno_span_643.exe + inno_span_643-1a.bin / -1b.bin, inno_span_711.exe + inno_span_711-1.bin / -2.bin: DiskSpanning
+  setups whose solid chunk crosses from the first slice file into the second.
 """
 from __future__ import annotations
 
@@ -569,9 +574,57 @@ def main_iscc_encrypted(argv):
         print("sample", sample, len(b))
 
 
+# DiskSpanning=yes: (folder, data version, sample stem, DiskSliceSize, SlicesPerDisk). The slice size is the release's
+# bare setup.exe size + ~20 KB so the 40 KB random payload spans two slice files (setup.exe counts against disk 1).
+ISCC_SPAN = [("is643", "6.4.3", "inno_span_643", 1879600, 2), ("is711", "7.1.1", "inno_span_711", 2173500, 1)]
+
+
+def main_iscc_span(argv):
+    """--iscc-span DRIVE_C [WORKDIR]: DiskSpanning setups -> tests/samples/exe/inno_span_<v>.exe (rewrapped, no setup-1
+    inside) + the real slice files renamed to the sample's stem (inno_span_643-1a.bin / -1b.bin: 'idska32', 2 slices
+    per disk; inno_span_711-1.bin / -2.bin: 'idskb32')."""
+    import random
+    import shutil
+    import subprocess
+    drive_c = argv[0]
+    work = argv[1] if len(argv) > 1 else "/tmp/a2t-inno-iscc/span"
+    os.makedirs(os.path.join(work, "src"), exist_ok=True)
+    rnd = random.Random(7)
+    with open(os.path.join(work, "src", "big.bin"), "wb") as f:
+        f.write(bytes(rnd.getrandbits(8) for _ in range(40000)))
+    with open(os.path.join(work, "src", "small.txt"), "wb") as f:
+        f.write(b"q0s disk spanning sample\r\n" * 10)
+    for folder, dv, stem, size, per_disk in ISCC_SPAN:
+        if not os.path.exists(os.path.join(drive_c, folder, "ISCC.exe")):
+            print(f"skip {folder}: no ISCC.exe")
+            continue
+        base = f"span_{folder}"
+        S = ["[Setup]", "AppName=A2T Span", "AppVersion=1.0", r"DefaultDirName={autopf}\A2TSpan", "OutputDir=out",
+             f"OutputBaseFilename={base}", "DiskSpanning=yes", f"DiskSliceSize={size}", f"SlicesPerDisk={per_disk}",
+             "Compression=lzma2", "SolidCompression=yes", "PrivilegesRequired=lowest", "", "[Files]",
+             r'Source: "src\small.txt"; DestDir: "{app}"', r'Source: "src\big.bin"; DestDir: "{app}"',
+             r'Source: "src\small.txt"; DestDir: "{app}\copy"; DestName: "again.txt"; Flags: nocompression', ""]
+        with open(os.path.join(work, base + ".iss"), "w", encoding="utf-8-sig", newline="") as f:
+            f.write("\r\n".join(S))
+        env = dict(os.environ, WINEARCH="win32", WINEDEBUG="-all")
+        env.setdefault("WINEPREFIX", os.path.dirname(os.path.abspath(drive_c)))
+        subprocess.run(["wine", f"C:\\{folder}\\ISCC.exe", "/Q", base + ".iss"], cwd=work, env=env,
+                       check=True, capture_output=True, timeout=600)
+        out = os.path.join(work, "out")
+        with open(os.path.join(OUT, stem + ".exe"), "wb") as f:
+            f.write(rewrap(open(os.path.join(out, base + ".exe"), "rb").read(), dv))
+        for n in sorted(os.listdir(out)):
+            if n.startswith(base + "-") and n.endswith(".bin"):
+                shutil.copyfile(os.path.join(out, n), os.path.join(OUT, stem + n[len(base):]))
+                print("slice", stem + n[len(base):])
+        print("sample", stem + ".exe")
+
+
 def main(argv):
     if argv[:1] == ["--iscc"]:
         return main_iscc(argv[1:])
+    if argv[:1] == ["--iscc-span"]:
+        return main_iscc_span(argv[1:])
     if argv[:1] == ["--iscc-encrypted"]:
         return main_iscc_encrypted(argv[1:])
     out = argv[0] if argv else OUT

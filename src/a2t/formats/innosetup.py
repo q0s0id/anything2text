@@ -749,14 +749,85 @@ def _find_key(kdf: dict, opts, rep, what: str):
     return None, len(pws)
 
 
+def slice_filename(base: str, index: int, per_disk: int) -> str:
+    """0-based slice number -> Inno's setup-1.bin / setup-1a.bin name (letters when SlicesPerDisk > 1)."""
+    per_disk = max(per_disk, 1)
+    if per_disk == 1:
+        return f"{base}-{index + 1}.bin"
+    return f"{base}-{index // per_disk + 1}{chr(97 + index % per_disk)}.bin"
+
+
+class _Slices:
+    """DiskSpanning=yes: setup-1 data in <base>-N[x].bin files next to the setup. Each starts with 'idska32'#26 +
+    UInt32 size (up to 6.5.1) or 'idskb32'#26 + Int64 size (6.5.2+); file locations address (slice, offset from the
+    start of that file); a chunk that reaches a slice's size continues after the next slice's header."""
+    MAX = 1 << 31
+
+    def __init__(self, path: str, bases: list, per_disk: int, rep):
+        import os
+        self.dir = os.path.dirname(os.path.abspath(path)) if path else ""
+        self.bases = [b for b in dict.fromkeys(bases) if b]
+        self.per_disk, self.rep = max(per_disk, 1), rep
+        self.cache: dict = {}
+        self.files: list = []
+        try:
+            self.listing = {n.lower(): n for n in os.listdir(self.dir)} if self.dir else {}
+        except OSError:
+            self.listing = {}
+
+    def get(self, i: int):
+        """-> (bytes, header size, valid size) or raises InnoError."""
+        import os
+        if i in self.cache:
+            return self.cache[i]
+        for b in self.bases:
+            n = self.listing.get(slice_filename(b, i, self.per_disk).lower())
+            if not n:
+                continue
+            fp = os.path.join(self.dir, n)
+            if os.path.getsize(fp) > self.MAX:
+                raise InnoError(f"slice {n} too big")
+            with open(fp, "rb") as fh:
+                d = fh.read()
+            if d[:8] == b"idskb32\x1a" and len(d) >= 16:
+                hl, size = 16, struct.unpack_from("<q", d, 8)[0]
+            elif d[:8] in (b"idska32\x1a", b"idska16\x1a") and len(d) >= 12:
+                hl, size = 12, struct.unpack_from("<I", d, 8)[0]
+            else:
+                raise InnoError(f"{n}: bad slice signature {d[:8]!r}")
+            if not hl <= size <= len(d):
+                self.rep.warn(f"Inno slice {n}: size field {size} outside the file ({len(d)} bytes)")
+                size = max(hl, min(size, len(d)))
+            self.cache[i] = (d, hl, size)
+            self.files.append({"slice": i, "file": n, "bytes": len(d), "size_field": size, "signature": d[:7].decode("latin-1")})
+            return self.cache[i]
+        raise InnoError("slice file " + " / ".join(slice_filename(b, i, self.per_disk) for b in self.bases) + " not found next to the setup")
+
+    def read(self, i: int, off: int, n: int) -> bytes:
+        out = bytearray()
+        d, hl, size = self.get(i)
+        if off < hl or off > size:
+            raise InnoError(f"offset {off} outside slice {i}")
+        while len(out) < n:
+            take = min(n - len(out), size - off)
+            out += d[off:off + take]
+            if len(out) < n:
+                i += 1
+                d, hl, size = self.get(i)
+                off = hl
+            else:
+                break
+        return bytes(out)
+
+
 class _Chunks:
     """setup-1 chunk reader. Solid chunks are decoded incrementally: one streaming decompressor per chunk is kept and
     only extended as far as the file locations need (locations come in chunk order), so a big solid chunk is decoded
     once instead of once per file and only what is referenced is charged to the decompression budget."""
     STEP = 8 << 20
 
-    def __init__(self, data, base, method, rep):
-        self.data, self.base, self.method, self.rep = data, base, method, rep
+    def __init__(self, data, base, method, rep, slices=None):
+        self.data, self.base, self.method, self.rep, self.slices = data, base, method, rep, slices
         self.key, self.state = None, None  # state: [decoder | None, output bytearray, done, pending input]
         self.crypt_key = self.base_nonce = None  # XChaCha20 (6.4+) when the password is known
         self.arc4 = None  # (hash name, password bytes): ARC4 (4.2 - 6.3) when the password is known
@@ -787,16 +858,26 @@ class _Chunks:
         raise InnoError(f"unknown compression {m}")
 
     def get(self, off: int, csize: int, need: int, compressed: bool, encrypted: bool, first_slice: int = 0):
-        key = (off, compressed)
+        key = (first_slice, off, compressed)
         st = self.state if self.key == key else None
         if st is None:
-            p = self.base + off
-            if bytes(self.data[p:p + 4]) != b"zlb\x1a":
-                raise InnoError(f"no zlb chunk magic at {p}")
             salt = None
-            if encrypted and self.arc4 is not None:  # 8-byte per-chunk salt after the magic, outside the chunk size
-                salt, p = bytes(self.data[p + 4:p + 12]), p + 8
-            raw = self.data[p + 4:p + 4 + csize]
+            if self.slices is not None:  # DiskSpanning: the chunk may continue in the following slice files
+                sl = 8 if encrypted and self.arc4 is not None else 0
+                blob = self.slices.read(first_slice, off, 4 + sl + csize)
+                if blob[:4] != b"zlb\x1a":
+                    raise InnoError(f"no zlb chunk magic at slice {first_slice} offset {off}")
+                if sl:
+                    salt = blob[4:12]
+                raw = blob[4 + sl:]
+                p = off
+            else:
+                p = self.base + off
+                if bytes(self.data[p:p + 4]) != b"zlb\x1a":
+                    raise InnoError(f"no zlb chunk magic at {p}")
+                if encrypted and self.arc4 is not None:  # 8-byte per-chunk salt after the magic, outside the chunk size
+                    salt, p = bytes(self.data[p + 4:p + 12]), p + 8
+                raw = self.data[p + 4:p + 4 + csize]
             if len(raw) < csize:
                 raise InnoError(f"chunk at {p} truncated ({len(raw)} of {csize} bytes)")
             if encrypted:
@@ -1217,11 +1298,16 @@ def _files(data, info, de, L, ldr, path, opts, rep, cov, ends, crypt=None):
     from .containers import convert_child
     H = info["header"]
     base = ldr.get("setup1_offset") or 0
+    slices = None
     if not base:
-        if de:
-            rep.warn("Inno setup-1 data is external (DiskSpanning / setup-1.bin): file contents not available")
-        return
-    chunks = _Chunks(data, base, H["compression"], rep)
+        if not de:
+            return
+        import os
+        stem = os.path.splitext(os.path.basename(path.split("!/")[0]))[0] if path else ""
+        slices = _Slices(path.split("!/")[0] if path and "!/" not in path else "", [stem, H.get("base_filename"), "setup"],
+                         H.get("slices_per_disk") or 1, rep)
+        info["disk_slices"] = slices.files
+    chunks = _Chunks(data, base, H["compression"], rep, slices)
     if crypt and crypt[0] == "arc4":
         chunks.arc4 = crypt[1:]
     elif crypt:
@@ -1231,6 +1317,7 @@ def _files(data, info, de, L, ldr, path, opts, rep, cov, ends, crypt=None):
         by_loc.setdefault(f["location"], []).append(f)
     done = {}
     seen_chunks = {}
+    missing_slices: dict = {}
     enc = 0
     for e in de:
         compressed = "ChunkCompressed" in e["flags"]
@@ -1240,7 +1327,7 @@ def _files(data, info, de, L, ldr, path, opts, rep, cov, ends, crypt=None):
         seen_chunks[e["chunk_offset"]] = max(seen_chunks.get(e["chunk_offset"], 0), e["chunk_compressed_size"] + arc4_salt)
         targets = by_loc.get(e["index"], [])
         name = targets[0]["destination"] if targets else f"$inno_data/location_{e['index']}"
-        if e["first_slice"] or e["last_slice"]:
+        if (e["first_slice"] or e["last_slice"]) and slices is None:
             rep.warn(f"Inno file location {e['index']} is in disk slice {e['first_slice']}..{e['last_slice']}: not read")
             continue
         if "ChunkEncrypted" in e["flags"] and crypt:
@@ -1255,6 +1342,9 @@ def _files(data, info, de, L, ldr, path, opts, rep, cov, ends, crypt=None):
             ck = chunks.get(e["chunk_offset"], e["chunk_compressed_size"], e["offset_in_chunk"] + e["size"],
                             compressed, "ChunkEncrypted" in e["flags"], e["first_slice"])
         except (InnoError, lzma.LZMAError, zlib.error, OSError, EOFError) as ex:
+            if slices is not None and "not found next to the setup" in str(ex):
+                missing_slices.setdefault(str(ex), []).append(e["index"])
+                continue
             rep.warn(f"Inno {name!r}: chunk not decoded: {type(ex).__name__}: {ex}")
             continue
         b = bytes(ck[e["offset_in_chunk"]:e["offset_in_chunk"] + e["size"]])
@@ -1283,10 +1373,12 @@ def _files(data, info, de, L, ldr, path, opts, rep, cov, ends, crypt=None):
         why = "none of the given passwords passed the password test" if pw == "wrong" else \
             "password needed, use --password" if pw == "not given" else "not decrypted"
         rep.warn(f"Inno: {enc} file location(s) are in encrypted chunks ({why}): contents not extracted")
+    for msg, locs in missing_slices.items():
+        rep.warn(f"Inno setup-1 data is external (DiskSpanning): {len(locs)} file location(s) not read: {msg}")
     end1 = base
     for o, cs in seen_chunks.items():
         end1 = max(end1, base + o + 4 + cs)
-    if seen_chunks:
+    if seen_chunks and slices is None:
         ends.append(end1)
         if cov is not None:
             cov.mark(base, end1 - base, "Inno setup-1 file data chunks (decoded)")

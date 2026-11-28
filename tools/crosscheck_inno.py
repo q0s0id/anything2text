@@ -55,7 +55,7 @@ PASSWORDS: tuple = ()
 
 def ours(path):
     data = open(path, "rb").read()
-    rep = convert_bytes(data, os.path.basename(path), Options(passwords=PASSWORDS))
+    rep = convert_bytes(data, path, Options(passwords=PASSWORDS))  # full path: DiskSpanning slices are found next to it
     ino = rep.data.get("inno_setup") if isinstance(rep.data, dict) else None
     if ino and (ino.get("encryption_header") or {}).get("use") == "full" and "files" not in ino:
         return (ino, None, None), rep

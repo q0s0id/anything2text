@@ -1,9 +1,19 @@
 # anything2text — progress log
 
-Last updated: 2026-11-28 15:55 MSK (latest: **Inno Setup [Code] disassembled (new `ifps` Pascal Script bytecode converter)**, before that **Inno Setup password-protected installers decrypted (ARC4 4.2 – 6.3 and XChaCha20 6.4 – 7.2, `--password`)**, before that **Inno Setup solid chunks decoded incrementally (Git for Windows: >12 min -> 36 s; Git / KeePass / WinSCP identical to innoextract)**, before that **Inno Setup 6.5 – 7.2 setup data fully decoded (setup data 6.5.0, 6.5.2, 6.6.0, 6.6.1, 6.7.0, 7.0.0.1, 7.0.0.3, 7.1.1, 7.2.0: encryption header, ISSigKeys, per-entry Bitness, zstd; 9 ISCC releases under Wine, field-by-field identical to innoextract PR #210 for 6.5.0 – 7.0.0.3)**, then Inno Setup 5.5.0 – 6.4.x and NSIS installers; suite see the Inno 6.5+ entry)
+Last updated: 2026-11-28 16:04 MSK (latest: **Inno Setup DiskSpanning slices read**, before that **Inno Setup [Code] disassembled (new `ifps` Pascal Script bytecode converter)**, before that **Inno Setup password-protected installers decrypted (ARC4 4.2 – 6.3 and XChaCha20 6.4 – 7.2, `--password`)**, before that **Inno Setup solid chunks decoded incrementally (Git for Windows: >12 min -> 36 s; Git / KeePass / WinSCP identical to innoextract)**, before that **Inno Setup 6.5 – 7.2 setup data fully decoded (setup data 6.5.0, 6.5.2, 6.6.0, 6.6.1, 6.7.0, 7.0.0.1, 7.0.0.3, 7.1.1, 7.2.0: encryption header, ISSigKeys, per-entry Bitness, zstd; 9 ISCC releases under Wine, field-by-field identical to innoextract PR #210 for 6.5.0 – 7.0.0.3)**, then Inno Setup 5.5.0 – 6.4.x and NSIS installers; suite see the Inno 6.5+ entry)
 
 ## Done
 
+- Inno Setup DiskSpanning (2026-11-28 15:56–16:04 MSK; suite 1239 passed, 5 skipped): setups whose setup-1 data lives in
+  slice files are now read: `<setup>-N.bin` / `<setup>-Na.bin` (SlicesPerDisk > 1) found next to the exe
+  (case-insensitive; the exe's own name, the header's BaseFilename, then "setup"), 'idska32'#26 + UInt32 size
+  (<= 6.5.1) and 'idskb32'#26 + Int64 size (6.5.2+) headers checked, file locations addressed by (first slice, offset
+  in that file), chunks that reach a slice's size continue after the next slice's header; `disk_slices` lists the
+  files used. A setup without its slices gets one warning naming the missing file (records still decoded). Same
+  path lookup precedent as Unity .resS / PSP PARAM.SFO; a child inside another container has no siblings. Samples
+  from real ISCC builds (`gen_inno_samples.py --iscc-span`): 6.4.3 with 2 slices per disk (-1a / -1b) and 7.1.1
+  (-1 / -2), a solid chunk crossing slices; inno_span_643 + the full-size 6.4.3 build identical to innoextract PR #210,
+  7.1.1 self-checked. `crosscheck_inno.py` now passes the full path. tests/test_inno.py +3.
 - Pascal Script bytecode / Inno Setup [Code] (2026-11-28 15:50–15:55 MSK; suite 1236 passed, 5 skipped): new `ifps`
   converter (113 converters) for RemObjects Pascal Script compiled code, clean-room from the loader / interpreter
   semantics of uPSRuntime.pas: header (build 12 – 23+), types (export names, records, arrays, static arrays, sets,
@@ -1270,11 +1280,11 @@ glTF only count-checked (keyframe values not compared); no real ODF, OBJ/MTL or 
 ## Prioritized TODO (next sessions)
 - (Inno Setup, 2026-11-28 13:15 MSK) next: re-check 7.2.0 when it leaves preview (new tag -> diff Shared.Struct.pas,
   add the ID to NEW_DECODED, `gen_inno_samples.py --iscc`); cross-check 7.1.1+ field by field once an innoextract
-  reads them; (XChaCha20 6.4+ decryption with --password DONE 15:38 MSK, ARC4 4.2 – 6.3 DONE 15:45 MSK); (ROPS / IFPS disassembly of the compiled [Code] DONE 15:55 MSK: `ifps` converter; next: reconstruct structured Pascal (if / while / case) from the jump patterns, name locals from Inno's debug info when present); setup-1.bin / disk slices next to the exe; pre-5.5 layouts (innoextract has them);
+  reads them; (XChaCha20 6.4+ decryption with --password DONE 15:38 MSK, ARC4 4.2 – 6.3 DONE 15:45 MSK); (ROPS / IFPS disassembly of the compiled [Code] DONE 15:55 MSK: `ifps` converter; next: reconstruct structured Pascal (if / while / case) from the jump patterns, name locals from Inno's debug info when present); (setup-1.bin / disk slices next to the exe DONE 16:04 MSK); pre-5.5 layouts (innoextract has them);
   more third-party Inno installers in the cross-check (Git for Windows, KeePass, WinSCP done 15:10 MSK).
 - (NSIS, 2026-11-28 11:35 MSK) next: an LZMA+BCJ and an NSIS 2 Unicode sample (needs those makensis builds), EW_LOG
   opcode remap, NSIS 2 SetBrandingImage layout, follow jumps for $OUTDIR, more real installers (Firefox/7-Zip/Python
-  launchers), plug-in DLL names in the listing, faster bzip2; then Inno Setup and InstallShield.
+  launchers), (plug-in calls already listed as `System::Call` etc. — checked 16:00 MSK), faster bzip2; then Inno Setup and InstallShield.
 - (MSI + BMP/ICO, 2026-11-28 09:35 MSK; transforms, .ani, ICO carving, PE icons done 10:08–10:40 MSK) next: MS-PATCH
   LZX DELTA payloads in .msp cabinets (a2t.lzx already has the 2^25 window; needs reference-data seeding); CMYK / RLE24 /
   Huffman-1D bitmaps; real-world BMP/ICO corpus run; WiX Burn: more real bundles (WiX 4/5, VC++ redist, dotnet
