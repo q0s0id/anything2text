@@ -107,6 +107,11 @@ def _load() -> None:
         try:
             for mod in FORMAT_MODULES:
                 importlib.import_module(mod)
+            # sniff ties go to the earlier converter, so the order must not depend on which module happened to be
+            # imported first (a test or plugin importing a2t.formats.containers early used to put "zip" ahead of
+            # "office"): restore FORMAT_MODULES order, keeping registration order inside each module
+            rank = {m: i for i, m in enumerate(FORMAT_MODULES)}
+            _REGISTRY.sort(key=lambda c: rank.get(type(c).__module__, len(rank)))
             _LOADED = True
         finally:
             _LOADING_THREAD = None
