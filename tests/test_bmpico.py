@@ -297,3 +297,27 @@ def test_ani_beats_generic_riff_and_handles_damage():
         r = convert_bytes(b[:cut], "t.ani", Options())  # never raises
         if r.format_id == "ani" and cut > 12:
             assert r.warnings or r.errors or cut >= len(b)
+
+
+def test_carving_finds_icons_and_cursors_and_rejects_lookalikes():
+    import random
+    from a2t.formats.binscan import carve
+    rnd = random.Random(5)
+    multi = open(os.path.join(D, "multi.ico"), "rb").read()
+    png = open(os.path.join(D, "png256.ico"), "rb").read()
+    ani = open(os.path.join(D, "spin.ani"), "rb").read()
+    i = ani.index(b"icon") + 8
+    cur = ani[i:i + struct.unpack_from("<I", ani, i - 4)[0]]
+    fake = b"\0\0\1\0\2\0" + bytes(32) + rnd.randbytes(100)            # directory pointing at nothing valid
+    lies = bytearray(multi)
+    struct.pack_into("<B", lies, 6, 17)                                  # entry width disagrees with its DIB header
+    parts = [rnd.randbytes(301), multi, bytes(77), png, b"\xff" * 9, cur, rnd.randbytes(50), fake, bytes(64), bytes(lies), b"\x11" * 40]
+    blob = b"".join(parts)
+    offs = [sum(map(len, parts[:k])) for k in range(len(parts))]
+    hits, _ = carve(blob)
+    got = [(h["offset"], h["length"], h["extension"]) for h in hits if h["extension"] in ("ico", "cur")]
+    assert got == [(offs[1], len(multi), "ico"), (offs[3], len(png), "ico"), (offs[5], len(cur), "cur")]
+    r = convert_bytes(blob, "dump.bin")
+    c = [e for e in r.data["carved"] if e["kind"].startswith("Windows ")]
+    assert [e["detected"] for e in c] == ["ico", "ico", "ico"]
+    assert r.children[c[2]["child"]].data["type"] == "cursor"

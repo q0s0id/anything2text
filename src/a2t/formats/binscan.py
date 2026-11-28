@@ -6,7 +6,8 @@
   zstd frame/block walk, 7z start header, ELF/PE headers, RIFF size, Ogg page walk, ID3+MPEG frame
   walk, SQLite page count, CSO index, ISO 9660 volume size, SWF header length, SquashFS bytes_used, cpio walk to
   TRAILER!!!, CAB cbCabinet, lzma-alone by decompressing, LZ4 frame block walk, LZ4 legacy block walk + first block decoded, FDT totalsize, lzop header
-  checksum + block walk, CHM (ITSF) file size from header section 0 + ITSP directory check, ...). Formats whose
+  checksum + block walk, CHM (ITSF) file size from header section 0 + ITSP directory check, ICO/CUR directory with
+  every entry's PNG / DIB header checked (end of the last image), ...). Formats whose
   end cannot be computed run to the next accepted hit / end of file (``length_source: "to-next"``).
   Budgets: candidates per signature, accepted hits, decompressed bytes per probe. Scans are
   ``bytes.find`` loops (linear, C speed).
@@ -635,7 +636,33 @@ def _v_chm(d, o, p):
     return {"length": size, "info": {"version": h["version"], "language_id": h["language_id"]}}
 
 
-# (magic, extension, description, validator, magic offset inside the payload [only for documentation])
+def _v_ico(d, o, p):
+    """ICONDIR / CURSORDIR: up to 64 entries, every image must start inside the file with a PNG signature or a
+    BITMAPINFOHEADER whose width equals the entry's and whose height is twice it (XOR bitmap + AND mask)."""
+    typ, n = struct.unpack_from("<HH", d, o + 2)
+    if not 0 < n <= 64 or len(d) < o + 6 + 16 * n:
+        return None
+    end, sizes = 0, []
+    for i in range(n):
+        w, h, _cc, res, _a, _b, size, off = struct.unpack_from("<BBBBHHII", d, o + 6 + 16 * i)
+        if res not in (0, 255) or not 40 <= size < (1 << 24) or off < 6 + 16 * n or o + off + 40 > len(d):
+            return None
+        img = d[o + off:o + off + 24]
+        w, h = w or 256, h or 256
+        if img[:8] == b"\x89PNG\r\n\x1a\n":
+            if img[12:16] != b"IHDR":
+                return None
+        else:
+            hs, iw, ih, planes = struct.unpack_from("<IiiH", img)
+            if hs != 40 or iw != w or ih != 2 * h or planes not in (0, 1):
+                return None
+        end = max(end, off + size)
+        sizes.append(f"{w}x{h}")
+    return {"length": end, "info": {"type": "cursor" if typ == 2 else "icon", "images": n, "sizes": sizes}}
+
+
+# (magic, extension, description, validator, magic offset inside the payload [only for documentation]);
+# a compiled regex instead of a bytes magic is scanned with finditer (one pass for a family of magics)
 SIGNATURES = [
     (b"PK\x03\x04", "zip", "ZIP archive", _v_zip),
     (b"\x89PNG\r\n\x1a\n", "png", "PNG image", _v_png),
@@ -678,6 +705,8 @@ SIGNATURES = [
     (b"\x02\x21\x4c\x18", "lz4", "LZ4 legacy frame", _v_lz4_legacy),
     (b"\xd0\x0d\xfe\xed", "dtb", "Flattened device tree", _v_dtb),
     (b"\x89LZO\x00\r\n\x1a\n", "lzo", "lzop file", _v_lzop),
+    (re.compile(rb"\0\0\x01\0[\x01-\x40]\0"), "ico", "Windows icon (ICO)", _v_ico),
+    (re.compile(rb"\0\0\x02\0[\x01-\x40]\0"), "cur", "Windows cursor (CUR)", _v_ico),
     (b"ITSF\x03\0\0\0", "chm", "Compiled HTML Help (CHM)", _v_chm), (b"ITSF\x02\0\0\0", "chm", "Compiled HTML Help (CHM)", _v_chm),
 ]
 
@@ -691,8 +720,9 @@ def carve(data: bytes, skip_whole: bool = True):
     stats = {"candidates": 0, "rejected": 0, "capped_signatures": []}
     for magic, ext, desc, fn in SIGNATURES:
         pos, k = 0, 0
+        it = (m.start() for m in magic.finditer(data)) if isinstance(magic, re.Pattern) else None
         while True:
-            i = data.find(magic, pos)
+            i = next(it, -1) if it is not None else data.find(magic, pos)
             if i < 0:
                 break
             k += 1
@@ -730,7 +760,7 @@ def carve(data: bytes, skip_whole: bool = True):
         if ln is not None:
             covered_to = start + ln
         else:
-            covered_to = start + len(magic)
+            covered_to = start + (len(magic) if isinstance(magic, bytes) else 6)
     # resolve "to-next" lengths
     for j, h in enumerate(hits):
         if h["length"] is None:
