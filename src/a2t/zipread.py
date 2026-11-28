@@ -48,6 +48,10 @@ class ZipEntry:
     data_offset: int | None = None
     warnings: list = field(default_factory=list)
     budget_hit: dict | None = None  # set by read() when the decompression budget stopped inflation
+    dos_time_raw: int = 0  # DOS time word (ZipCrypto check byte when sizes are in a data descriptor)
+    encryption: str | None = None  # set by read(passwords=...): ZipCrypto / WinZip AES-n (AE-x) / strong
+    password: str | None = None  # "ok" / "wrong" / "not given" (never the password itself)
+    aes_auth_ok: bool | None = None
 
     @property
     def is_dir(self):
@@ -65,6 +69,12 @@ class ZipEntry:
             d["directory"] = True
         if self.encrypted:
             d["encrypted"] = True
+            if self.encryption:
+                d["encryption"] = self.encryption
+            if self.password:
+                d["password"] = self.password
+            if self.aes_auth_ok is not None:
+                d["aes_auth_ok"] = self.aes_auth_ok
         if self.comment:
             d["comment"] = self.comment
         if self.extra:
@@ -132,6 +142,7 @@ class ZipArchive:
             if 0xFFFFFFFF in (cs, us, lho):
                 cs, us, lho = self._zip64(extra, cs, us, lho)
             e = ZipEntry(name, m, fl, crc, cs, us, lho + self.prefix_bytes, dos_time(t, dt), extra, comment, ea, vm >> 8, vm & 0xFF, vn)
+            e.dos_time_raw = t
             self.entries.append(e)
             real += 46 + nl + el + cl
             pos += 46 + nl + el + cl
@@ -167,6 +178,7 @@ class ZipArchive:
             name = d[pos + 30:pos + 30 + nl].decode("utf-8" if fl & 0x800 else "cp437", "replace")
             e = ZipEntry(name, m, fl, crc, cs, us, pos, dos_time(t, dt), d[pos + 30 + nl:pos + 30 + nl + el],
                          version_needed=vn, from_central=False)
+            e.dos_time_raw = t
             if fl & 8 and cs == 0:  # sizes in data descriptor: find next signature
                 start = pos + 30 + nl + el
                 nxt = min([x for x in (d.find(LOCAL, start), d.find(CENTRAL, start)) if x >= 0] or [len(d)])
@@ -188,32 +200,98 @@ class ZipArchive:
         e.data_offset = p + 30 + nl + el
         return d[e.data_offset:e.data_offset + e.csize]
 
-    def read(self, e: ZipEntry) -> bytes | None:
+    def read(self, e: ZipEntry, passwords=None) -> bytes | None:
         """Decompressed bytes, or None when the method is unsupported / data is encrypted / the
-        decompression budget (a2t.budget) stopped inflation (then ``e.budget_hit`` says so)."""
-        from . import budget
+        decompression budget (a2t.budget) stopped inflation (then ``e.budget_hit`` says so).
+        ``passwords``: None = encrypted entries are not attempted (old behaviour); a sequence = try them
+        (ZipCrypto, WinZip AES) and record ``e.encryption`` / ``e.password`` ("ok" / "wrong" / "not given")."""
         raw = self.raw(e)
+        method = e.method
+        check_crc = True
         if e.encrypted:
-            e.warnings.append("encrypted entry; raw bytes kept")
+            if passwords is None:
+                e.warnings.append("encrypted entry; raw bytes kept")
+                return None
+            from . import zipcrypt
+            pws = [p for p in passwords if p]
+            if e.flags & 0x40:
+                e.encryption = "PKWARE strong encryption"
+                e.warnings.append("PKWARE strong encryption is not supported; raw bytes kept")
+                return None
+            if method == 99:
+                ax = zipcrypt.aes_extra(e.extra)
+                if ax is None:
+                    e.encryption = "WinZip AES (extra field 0x9901 missing)"
+                    e.warnings.append("AES entry without its 0x9901 extra field; raw bytes kept")
+                    return None
+                e.encryption = f"WinZip AES-{ax['key_bits']} ({ax['vendor_version']})"
+                if not pws:
+                    e.password = "not given"
+                    e.warnings.append(f"encrypted entry ({e.encryption}); give the password with --password; raw bytes kept")
+                    return None
+                plain, pw, auth = zipcrypt.winzip_aes_decrypt(raw, pws, ax["strength"])
+                if plain is None:
+                    e.password = "wrong"
+                    e.warnings.append(f"none of the given passwords opens this entry ({e.encryption}); raw bytes kept")
+                    return None
+                e.password, e.aes_auth_ok = "ok", auth
+                if not auth:
+                    e.warnings.append("WinZip AES authentication code mismatch (data damaged)")
+                raw, method = plain, ax["method"]
+                check_crc = ax["vendor_version"] != "AE-2"  # AE-2 stores CRC 0 by design
+            else:
+                e.encryption = "ZipCrypto"
+                if not pws:
+                    e.password = "not given"
+                    e.warnings.append("encrypted entry (ZipCrypto); give the password with --password; raw bytes kept")
+                    return None
+                by_crc, by_time = e.crc >> 24, (e.dos_time_raw >> 8) & 0xFF
+                first, alt = (by_time, by_crc) if e.flags & 8 else (by_crc, by_time)
+                plain, pw = zipcrypt.zipcrypto_decrypt(raw, pws, first, alt)
+                if plain is None:
+                    e.password = "wrong"
+                    e.warnings.append("none of the given passwords passes the ZipCrypto check byte; raw bytes kept")
+                    return None
+                e.password = "ok"
+                raw = plain
+        out = self._decompress(e, raw, method)
+        if out is None:
+            if e.encrypted and e.password == "ok" and e.encryption == "ZipCrypto":
+                e.warnings.append("the check byte matched but the data does not decode: probably a wrong password (1 in 256 pass the check)")
+                e.password = "wrong"
             return None
+        out = bytes(out)
+        if len(out) != e.usize:
+            e.warnings.append(f"size mismatch: header {e.usize}, got {len(out)}")
+        if check_crc and (zlib.crc32(out) & 0xFFFFFFFF) != e.crc:
+            e.warnings.append("CRC-32 mismatch")
+            if e.encryption == "ZipCrypto" and e.password == "ok":
+                e.warnings.append("probably a wrong password (the ZipCrypto check byte matches 1 in 256 wrong passwords)")
+                e.password = "wrong"
+        return out
+
+    def _decompress(self, e: ZipEntry, raw: bytes, method: int):
+        from . import budget
         try:
-            if e.method == 0:
+            if method == 0:
                 out = raw
-            elif e.method == 8:
+            elif method == 8:
                 out = budget.inflate(raw, -15)
-            elif e.method == 12:
+            elif method == 12:
                 out = budget.decompress_bz2(raw)
-            elif e.method == 14:
+            elif method == 14:
                 import lzma
                 # zip LZMA: u16 version, u16 props size, props, stream
                 ps = struct.unpack_from("<H", raw, 2)[0]
                 props = raw[4:4 + ps]
                 filt = lzma._decode_filter_properties(lzma.FILTER_LZMA1, props)
                 out = budget.decompress_lzma(raw[4 + ps:], fmt=lzma.FORMAT_RAW, filters=[filt])
-            elif e.method == 93:
+            elif method == 93:
                 out = budget.decompress_zstd(raw, max_out=e.usize if e.usize else None)
+            elif method == 95:
+                out = budget.decompress_lzma(raw)
             else:
-                e.warnings.append(f"unsupported compression {METHODS.get(e.method, e.method)}")
+                e.warnings.append(f"unsupported compression {METHODS.get(method, method)}")
                 return None
         except Exception as ex:
             e.warnings.append(f"decompression failed: {ex}")
@@ -223,11 +301,6 @@ class ZipArchive:
                             "entry": e.name, "declared_size": e.usize, "kept": "compressed bytes (raw)"}
             e.warnings.append(f"budget exceeded: stopped inflating after {len(out)} bytes (declared {e.usize}); compressed bytes kept raw")
             return None
-        out = bytes(out)
-        if len(out) != e.usize:
-            e.warnings.append(f"size mismatch: header {e.usize}, got {len(out)}")
-        if (zlib.crc32(out) & 0xFFFFFFFF) != e.crc:
-            e.warnings.append("CRC-32 mismatch")
         return out
 
     def get(self, name: str) -> ZipEntry | None:

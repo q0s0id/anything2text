@@ -39,7 +39,7 @@ There are **114 converters** (`python3 -m a2t --list-formats`). By family:
 - **Documents and mail**: PDF (encrypted ones too), DOCX/XLSX/PPTX/XLSB, ODF, legacy DOC/XLS/PPT (encrypted too), RTF,
   EPUB, HTML, CHM help files, EML/MBOX/MSG, TNEF (`winmail.dat`)
 - **Fonts**: TrueType/OpenType/WOFF/WOFF2, CFF, Type 1, AFM/PFM metrics, with glyph outlines as SVG paths
-- **Archives and data**: ZIP, 7-Zip `.7z` (incl. BCJ2 and password-protected), tar, gzip/bzip2/xz/zstd/brotli/LZ4/lzop, CAB (incl. LZX), cpio, SquashFS, OLE2, SQLite, JSON, CSV, XML, INI,
+- **Archives and data**: ZIP (password-protected too), 7-Zip `.7z` (incl. BCJ2 and password-protected), tar, gzip/bzip2/xz/zstd/brotli/LZ4/lzop, CAB (incl. LZX), cpio, SquashFS, OLE2, SQLite, JSON, CSV, XML, INI,
   TOML, YAML, Windows registry hives, browser caches, Android boot images, U-Boot images
 - **Anything else** (`.bin`, `.dat`, …): files hidden inside the blob are found and converted, and you get a map of
   empty/text/compressed regions, entropy, record-size guesses and strings with offsets.
@@ -87,7 +87,7 @@ python3 -m a2t serve [--host 127.0.0.1] [--port 8765]  # local web UI
 
 Options: `--blob-mode base64|hex|summary` (summary is NOT lossless), `--max-blob N`, `--md-preview N`,
 `--md-max-rows N`, `--pretty`, `-c <converter-id>` (force), `--no-bridge` (don't call q0dump),
-`--password PW` (password-protected Office 2007+ and 97–2003 files, PDFs (tried as user and owner password), 7-Zip archives (7zAES, encrypted headers too) and Inno Setup installers (ARC4 4.2 – 6.3, XChaCha20 6.4+); the
+`--password PW` (password-protected Office 2007+ and 97–2003 files, PDFs (tried as user and owner password), 7-Zip archives (7zAES, encrypted headers too), ZIP entries (ZipCrypto, WinZip AES-128/192/256) and Inno Setup installers (ARC4 4.2 – 6.3, XChaCha20 6.4+); the
 password is never written into the output; the web UI has a password field sent as an `X-A2T-Password` header, not in
 the URL). AES is pure Python (`src/a2t/aes.py`); if the optional `cryptography` package is installed it is used for speed.
 `--progress` (per-file progress on stderr; automatic when stderr is a TTY). Exit codes: 0 ok, 1 some file
@@ -104,7 +104,7 @@ binds to localhost by default, limits uploads (`--max-bytes`, default 64 MiB) an
 | fla | .fla .xfl (+ unpacked XFL folders) | XFL zip/folder: full DOM (timelines, layers, frames, elements, shapes with decoded edges, text, symbols, media, fonts, filters, tweens), ActionScript, settings, XMP, bin/*.dat bitmaps decoded (ASCII preview). Legacy OLE2 binary FLA: own CFB reader, streams, MFC object trees (vendored fla-decoder), library, publish settings, all strings & scripts |
 | q0v | .q0v .qvs | q0idmation video/audio container (.qvs is its early name): header, frame index with shared payloads, decoded frame PNGs (colours, changes, ASCII previews), PCM/deflate/source audio with levels, full q0video validation |
 | swf | .swf | Flash movies: every tag, shapes as SVG, text, fonts (DefineFont4 CFF data as font children), bitmaps, sounds, buttons, filters, AVM1 + AVM2 disassembly, per-frame display list |
-| zip, compressed, tar, cfb, png, gif, jpeg, riff | archives & media | recursive archive members, image chunks/pixels/previews, WAV levels; RIFF also names ATRAC3 / ATRAC3plus (`.at3`) |
+| zip, compressed, tar, cfb, png, gif, jpeg, riff | archives & media | recursive archive members (ZIP: stored / Deflate / BZip2 / LZMA / zstd / xz; ZipCrypto and WinZip AES entries decrypted with `--password`), image chunks/pixels/previews, WAV levels; RIFF also names ATRAC3 / ATRAC3plus (`.at3`) |
 | qlik | .qlik (and text .qvs that is clearly Qlik) | fallback Qlik load script: tabs, every statement classified, LOAD fields/sources/clauses, SQL tables, variables, subs/calls, includes, connections, tables & lineage, full numbered text |
 | sqlite | .sqlite .sqlite3 .db .db3 .s3db .sl3 | SQLite 3: full 100-byte header, own page walk (b-tree types, cell counts, freelist, overflow), schema, every table's columns + rows (cap `Options.max_table_rows`, default 100000), BLOBs as base64 or child reports (≥4 KiB), indexes, views, triggers, quick_check; WAL/journal side files noted; header + page walk fallback for corrupt files |
 | elf | .so .o .elf .ko (any `\x7fELF`) | ELF 32/64 LE/BE: header, program headers, interpreter, sections (offset/size/sha256), .symtab/.dynsym, dynamic (NEEDED/SONAME/RPATH/RUNPATH), notes (build-id, ABI tag), .comment |

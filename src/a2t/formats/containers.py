@@ -65,6 +65,7 @@ class ZipConverter:
         z = ZipArchive(data)
         for w in z.warnings:
             rep.warn(w)
+        pws = tuple(p for p in (getattr(opts, "passwords", ()) or ()) if p)
         entries = []
         by_local: dict = {}  # local header offset -> first entry using it (overlapping entries = zip-bomb pattern)
         overlaps = 0
@@ -80,9 +81,12 @@ class ZipConverter:
                 entries.append(info)
                 continue
             if not e.is_dir:
-                b = z.read(e)
+                b = z.read(e, passwords=pws)
+                info = e.info()
                 if b is None:
-                    info["raw"] = Blob(z.raw(e), e.data_offset, e.name, "could not decompress" if not e.budget_hit else "decompression budget exceeded")
+                    info["raw"] = Blob(z.raw(e), e.data_offset, e.name,
+                                       "decompression budget exceeded" if e.budget_hit else
+                                       "encrypted, not decrypted" if e.encrypted and e.password != "ok" else "could not decompress")
                     if e.budget_hit:
                         bh = dict(e.budget_hit)
                         budget.note(rep, bh.pop("what"), bh.pop("limit"), **bh)
@@ -114,7 +118,14 @@ class ZipConverter:
         rep.data = {"archive_comment": z.comment, "entries": entries}
         rep.summary = {"kind": kind, "entries": len(z.entries), "files": sum(1 for e in z.entries if not e.is_dir),
                        "uncompressed_bytes": sum(e.usize for e in z.entries), "compressed_bytes": sum(e.csize for e in z.entries)}
-        rows = [{k: e.get(k) for k in ("name", "method", "size", "compressed_size", "crc32", "modified", "detected") if k in e} for e in entries]
+        enc = [e for e in z.entries[:MAX_MEMBERS] if e.encrypted and not e.is_dir]
+        if enc:
+            states = {e.password for e in enc if e.password}
+            rep.summary["encrypted_entries"] = len(enc)
+            rep.summary["encryption"] = sorted({e.encryption for e in enc if e.encryption})
+            rep.summary["password"] = ("ok" if states == {"ok"} else "partly ok" if "ok" in states else
+                                       "wrong" if "wrong" in states else "not given" if states else None)
+        rows = [{k: e.get(k) for k in ("name", "method", "size", "compressed_size", "crc32", "modified", "encryption", "password", "detected") if k in e} for e in entries]
         rep.markdown_sections.append(("Entries", table(rows, opts)))
         rep._md_skip_full = True
         return rep
