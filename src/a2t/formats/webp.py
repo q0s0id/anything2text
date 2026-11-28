@@ -1,5 +1,6 @@
-"""WebP: RIFF WEBP chunk structure, VP8X / ICCP / EXIF / XMP / ANIM / ANMF / ALPH, VP8 (lossy) frame header and a
-pure-Python VP8L (lossless) decoder (transforms, colour cache, meta Huffman codes) -> pixel stats, ASCII preview, PNG child."""
+"""WebP: RIFF WEBP chunk structure, VP8X / ICCP / EXIF / XMP / ANIM / ANMF / ALPH, pure-Python VP8 (lossy, a2t.vp8)
+and VP8L (lossless: transforms, colour cache, meta Huffman codes) decoders plus ALPH alpha planes (raw / VP8L,
+unfiltered) -> pixel stats, ASCII preview, PNG child; pixel-exact with libwebp's default RGBA output."""
 from __future__ import annotations
 
 import struct
@@ -285,6 +286,13 @@ def decode_vp8l(data: bytes) -> tuple[int, int, bool, list[int], dict]:
     w, h, alpha, ver = br.read(14) + 1, br.read(14) + 1, br.read(1), br.read(3)
     if ver != 0:
         raise VP8LError(f"VP8L version {ver} != 0")
+    px, info = _vp8l_stream(br, w, h)
+    info["version"] = ver
+    return w, h, bool(alpha), px, info
+
+
+def _vp8l_stream(br: _Bits, w: int, h: int) -> tuple[list[int], dict]:
+    """Transforms + entropy-coded image of a VP8L stream after its header (also the ALPH lossless payload)."""
     if w * h > MAX_VP8L_DECODE_PIXELS:
         raise VP8LError(f"{w}x{h} exceeds the pure-Python decode budget ({MAX_VP8L_DECODE_PIXELS} pixels)")
     xs = w
@@ -361,8 +369,48 @@ def decode_vp8l(data: bytes) -> tuple[int, int, bool, list[int], dict]:
                         idx = ((row[x >> wb] >> 8) >> ((x & (per - 1)) * bpp)) & mask
                         out.append(pal[idx] if idx < np_ else 0)
                 px = out
-    info["version"] = ver
-    return w, h, bool(alpha), px, info
+    return px, info
+
+
+
+ALPH_FILTERS = ("none", "horizontal", "vertical", "gradient")
+
+
+def decode_alpha(body: bytes, w: int, h: int) -> tuple[bytes, dict]:
+    """ALPH chunk -> w*h alpha bytes (raw or headerless VP8L green channel, then libwebp's unfiltering)."""
+    if not body:
+        raise VP8LError("empty ALPH chunk")
+    comp, filt = body[0] & 3, (body[0] >> 2) & 3
+    info: dict = {}
+    if comp == 0:
+        a = bytearray(body[1:1 + w * h])
+        if len(a) < w * h:
+            raise VP8LError(f"raw alpha plane has {len(a)} of {w * h} bytes")
+    elif comp == 1:
+        px, info = _vp8l_stream(_Bits(body, 1), w, h)
+        a = bytearray((v >> 8) & 255 for v in px)
+    else:
+        raise VP8LError(f"reserved alpha compression {comp}")
+    if filt:
+        prev = None
+        for y in range(h):
+            o = y * w
+            if prev is None or filt == 1:
+                pred = 0 if prev is None else a[prev]
+                for i in range(o, o + w):
+                    pred = a[i] = (a[i] + pred) & 255
+            elif filt == 2:
+                for i in range(w):
+                    a[o + i] = (a[o + i] + a[prev + i]) & 255
+            else:
+                left = top_left = a[prev]
+                for i in range(w):
+                    top = a[prev + i]
+                    g = left + top - top_left
+                    left = a[o + i] = (a[o + i] + (g if 0 <= g <= 255 else 0 if g < 0 else 255)) & 255
+                    top_left = top
+            prev = o
+    return bytes(a), info
 
 
 def argb_to_rgba(px: list[int]) -> bytes:
@@ -383,8 +431,6 @@ def vp8_header(b: bytes) -> dict:
         w, h = struct.unpack_from("<HH", b, 6)
         d.update({"width": w & 0x3FFF, "horizontal_scale": w >> 14, "height": h & 0x3FFF, "vertical_scale": h >> 14})
     d["pixels_decoded"] = False
-    d["pixels_note"] = ("VP8 lossy (DCT/WHT + boolean-entropy coded macroblocks) pixel decode is not implemented in pure "
-                        "Python; frame header and data offsets only")
     return d
 
 
@@ -415,8 +461,8 @@ class WebPConverter:
     id = "webp"
     name = "WebP image"
     extensions = (".webp",)
-    description = ("RIFF WEBP: VP8X flags/canvas, ICCP, EXIF (TIFF IFDs), XMP text, ANIM/ANMF animation timeline, ALPH header, "
-                   "VP8 lossy frame header, VP8L lossless pure-Python pixel decode -> stats, ASCII preview, PNG child.")
+    description = ("RIFF WEBP: VP8X flags/canvas, ICCP, EXIF (TIFF IFDs), XMP text, ANIM/ANMF animation timeline, "
+                   "pure-Python VP8 lossy + VP8L lossless + ALPH alpha decode -> stats, ASCII preview, PNG child.")
 
     def sniff(self, head, path):
         return 0.95 if head[:4] == b"RIFF" and head[8:12] == b"WEBP" else 0.0
@@ -435,10 +481,42 @@ class WebPConverter:
             rep.unparsed.append(Blob(data[p:end], p, f"{where}: trailing bytes"))
         return out
 
-    def _bitstream(self, cid, off, body, rep, path, opts, label, decode=True):
+    def _bitstream(self, cid, off, body, rep, path, opts, label, decode=True, alph=None):
         c = {"id": cid, "offset": off, "length": len(body)}
         if cid == "VP8 ":
             c["vp8"] = vp8_header(body)
+            if decode and "error" not in c["vp8"]:
+                from ..vp8 import VP8Error, decode_vp8
+                try:
+                    w, h, rgb, info = decode_vp8(body)
+                    alpha = None
+                    if alph is not None:
+                        try:
+                            alpha, ainfo = decode_alpha(alph, w, h)
+                            c["alpha_decoded"] = True
+                            if ainfo.get("transforms") is not None:
+                                c["alpha_vp8l"] = ainfo
+                        except Exception as e:  # keep the colour planes
+                            c["alpha_decoded"] = False
+                            rep.warn(f"{label}: ALPH decode failed ({type(e).__name__}: {e}); image left opaque")
+                    rgba = bytearray(4 * w * h)
+                    rgba[0::4], rgba[1::4], rgba[2::4] = rgb[0::3], rgb[1::3], rgb[2::3]
+                    rgba[3::4] = alpha if alpha is not None else b"\xff" * (w * h)
+                    rgba = bytes(rgba)
+                    c["vp8"].update(info)
+                    c["vp8"]["pixels_decoded"] = True
+                    c["vp8"].pop("pixels_note", None)
+                    if info.get("truncated"):
+                        rep.warn(f"{label}: VP8 partition data ran out (truncated stream; libwebp refuses it)")
+                    c["image"] = stats_and_preview(w, h, rgba)
+                    c["image"]["png_child"] = len(rep.children)
+                    rep.children.append(convert_child(encode_png_rgba(w, h, rgba), f"{path}!/{label}.png", opts))
+                except VP8Error as e:
+                    c["vp8"]["pixels_note"] = f"VP8 decode failed: {e}"
+                    rep.warn(f"{label}: VP8 decode failed: {e}")
+                except Exception as e:  # malformed input must not kill the report
+                    c["vp8"]["pixels_note"] = f"VP8 decode failed ({type(e).__name__}: {e})"
+                    rep.warn(f"{label}: VP8 decode failed ({type(e).__name__}: {e})")
         elif cid == "VP8L":
             c["vp8l"] = vp8l_header(body)
             if decode:
@@ -474,8 +552,9 @@ class WebPConverter:
             if 8 + size < len(data) and data[8 + size:].strip(b"\0"):
                 rep.unparsed.append(Blob(data[8 + size:], 8 + size, "bytes after the RIFF chunk"))
         chunks, vp8x, anim, frames, exif, xmp, icc, image = [], None, None, [], None, None, None, None
-        kind = None
+        kind, pend = None, None
         for cid, off, body in self._chunks(data, 12, end, rep, "RIFF WEBP"):
+            alph, pend = pend, (body if cid == "ALPH" else None)  # ALPH precedes its VP8 chunk
             if cid == "VP8X":
                 c = {"id": cid, "offset": off, "length": len(body)}
                 if len(body) >= 10:
@@ -537,17 +616,18 @@ class WebPConverter:
                      "width": 1 + _u24(body, 6), "height": 1 + _u24(body, 9), "duration_ms": _u24(body, 12),
                      "blend": "no_blend" if fl & 2 else "alpha_blend", "dispose": "background" if fl & 1 else "none",
                      "reserved_bits": fl >> 2}
-                subs = []
+                subs, alph = [], None
                 for sid, soff, sb in self._chunks(data, off + 24, off + 8 + len(body), rep, f"ANMF {len(frames)}"):
                     subs.append(self._bitstream(sid, soff, sb, rep, path, opts, f"frame{len(frames)}",
-                                                decode=len(frames) < 64))
+                                                decode=len(frames) < 64, alph=alph))
+                    alph = sb if sid == "ALPH" else None
                     if sid in ("VP8 ", "VP8L"):
                         f["codec"] = "lossy" if sid == "VP8 " else "lossless"
                 f["chunks"] = subs
                 frames.append(f)
                 chunks.append({"id": cid, "offset": off, "length": len(body), "frame": f["index"]})
             elif cid in ("VP8 ", "VP8L", "ALPH"):
-                c = self._bitstream(cid, off, body, rep, path, opts, "image")
+                c = self._bitstream(cid, off, body, rep, path, opts, "image", decode=image is None, alph=alph)
                 if cid != "ALPH":
                     kind = kind or ("lossy" if cid == "VP8 " else "lossless")
                     image = image or c
@@ -570,7 +650,7 @@ class WebPConverter:
         rep.summary = {"variant": variant, "size": f"{w}x{h}" if w else None,
                        "alpha": bool((vp8x and "alpha" in vp8x["flag_names"]) or any(c["id"] == "ALPH" for c in chunks)
                                      or (image or {}).get("vp8l", {}).get("alpha_is_used")),
-                       "pixels_decoded": bool((image or {}).get("vp8l", {}).get("pixels_decoded"))}
+                       "pixels_decoded": bool((image or {}).get("vp8l", (image or {}).get("vp8", {})).get("pixels_decoded"))}
         if frames:
             rep.summary.update({"frames": len(frames), "duration_ms": sum(f["duration_ms"] for f in frames),
                                 "loop_count": (anim or {}).get("loop_count")})

@@ -51,7 +51,81 @@ def test_lossy_header():
     v = next(c for c in r.data["chunks"] if c["id"] == "VP8 ")["vp8"]
     assert r.summary["variant"] == "simple lossy" and r.summary["size"] == "48x32"
     assert v["keyframe"] and v["start_code_ok"] and v["width"] == 48 and v["height"] == 32 and v["horizontal_scale"] == 0
-    assert v["pixels_decoded"] is False and "not implemented" in v["pixels_note"]
+    assert v["pixels_decoded"] is True and r.summary["pixels_decoded"] and "pixels_note" not in v
+
+
+def _lossy_rgba(r):
+    from a2t.formats.webp import decode_alpha
+    from a2t.vp8 import decode_vp8
+    ch = r.data["chunks"]
+    body = next(c for c in ch if c["id"] == "VP8 ")["data"].data
+    w, h, rgb, info = decode_vp8(body)
+    alph = next((c for c in ch if c["id"] == "ALPH"), None)
+    a = decode_alpha(alph["data"].data, w, h)[0] if alph else b"\xff" * (w * h)
+    out = bytearray(4 * w * h)
+    out[0::4], out[1::4], out[2::4], out[3::4] = rgb[0::3], rgb[1::3], rgb[2::3], a
+    return w, h, bytes(out), info
+
+
+@pytest.mark.parametrize("name,filt,parts", [("lossy.webp", "normal", 1), ("meta.webp", "normal", 1),
+                                             ("lossy_odd.webp", "normal", 1), ("lossy_alpha.webp", "normal", 1),
+                                             ("lossy_simple_filter.webp", "simple", 1),
+                                             ("lossy_alpha_raw.webp", "normal", 1),
+                                             ("lossy_partitions.webp", "normal", 8)])
+def test_vp8_decode_pixel_exact_vs_libwebp(name, filt, parts):
+    r, md = conv(name)
+    assert r.format_id == "webp" and not r.warnings, r.warnings
+    assert r.summary["pixels_decoded"]
+    w, h, rgba, info = _lossy_rgba(r)
+    im = Image.open(os.path.join(D, name)).convert("RGBA")
+    assert (w, h) == im.size and rgba == im.tobytes()
+    assert info["filter"] == filt and info["token_partitions"] == parts
+    assert r.children and r.children[0].format_id == "png"
+    v = next(c for c in r.data["chunks"] if c["id"] == "VP8 ")
+    assert v["image"]["png_child"] == 0 and v["vp8"]["macroblocks"]["columns"] == (w + 15) // 16
+
+
+def test_vp8_features_exercised():
+    seen = set()
+    for n in ("lossy_alpha.webp", "lossy_simple_filter.webp", "lossy_alpha_raw.webp", "lossy_partitions.webp",
+              "lossy_odd.webp"):
+        r, _ = conv(n)
+        ch = r.data["chunks"]
+        v = next(c for c in ch if c["id"] == "VP8 ")["vp8"]
+        mb = v["macroblocks"]
+        seen |= {"i16"} if mb["intra16x16"] else set()
+        seen |= {"i4"} if mb["intra4x4"] else set()
+        seen |= {"skip"} if mb["skipped"] else set()
+        seen |= {"segments"} if v["segmentation"] else set()
+        seen |= {"sharpness"} if v["sharpness"] else set()
+        seen |= set(v["modes"]["luma4"]) | {"uv" + m for m in v["modes"]["chroma"]}
+        a = next((c for c in ch if c["id"] == "ALPH"), None)
+        if a:
+            assert next(c for c in ch if c["id"] == "VP8 ")["alpha_decoded"]
+            seen.add("alpha " + a["alph"]["compression"] + " " + a["alph"]["filtering"])
+    assert {"i16", "i4", "skip", "segments", "sharpness", "uvDC", "uvTM", "alpha none vertical",
+            "alpha lossless (VP8L) gradient"} <= seen, seen
+    assert {"DC", "TM", "VE", "HE", "RD", "VR", "LD", "VL", "HD", "HU"} <= seen
+
+
+def test_vp8_animation_frames_decoded():
+    r, _ = conv("lossy_anim.webp")
+    assert r.summary["frames"] == 3 and not r.warnings
+    assert all(f["codec"] == "lossy" for f in r.data["frames"])
+    assert len([c for c in r.children if c.format_id == "png"]) == 3
+
+
+def test_vp8_truncated_and_garbage():
+    data = open(os.path.join(D, "lossy_odd.webp"), "rb").read()
+    r = convert_bytes(data[:len(data) - 60], "cut.webp")
+    json.dumps(r.to_json())
+    assert r.format_id == "webp" and r.warnings
+    bad = bytearray(data)
+    for i in range(40, len(bad), 7):
+        bad[i] ^= 0x5A
+    r = convert_bytes(bytes(bad), "bad.webp")
+    json.dumps(r.to_json())
+    assert r.format_id == "webp"
 
 
 def test_extended_metadata():
