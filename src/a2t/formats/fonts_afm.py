@@ -188,6 +188,7 @@ def parse_afm(text: str) -> dict:
                 if name == "Direction":
                     cur_dir = {"direction": declared[name], "line": no}
                     out["directions"].append(cur_dir)
+                    ctx["dir"] = cur_dir
                 if name.startswith("KernPairs"):
                     ctx["set"] = 1 if name == "KernPairs1" else 0
                     ctx["n"] = 0
@@ -219,8 +220,8 @@ def parse_afm(text: str) -> dict:
                 got = ctx.get("n", 0)
                 if got != declared[nm]:
                     P.append(f"Start{nm} declares {declared[nm]} entries, {got} found")
-            if nm == "Direction":
-                cur_dir = None
+            # the innermost Direction block still open (a nested / unclosed StartDirection keeps its own metrics)
+            cur_dir = next((c.get("dir") for n, c in reversed(stack) if n == "Direction"), None)
             if nm in TOPS and not stack:
                 ended = True
             continue
@@ -317,7 +318,7 @@ def parse_afm(text: str) -> dict:
             bad(no, raw, "line outside StartFontMetrics ... EndFontMetrics")
             continue
         # header key (global, or direction metrics)
-        target = cur_dir if (top == "Direction") else header
+        target = cur_dir if (top == "Direction" and cur_dir is not None) else header
         if top == "Direction" and key not in DIRECTION_KEYS:
             P.append(f"line {no}: {key} inside StartDirection (kept there)")
         try:

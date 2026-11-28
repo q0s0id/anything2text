@@ -223,3 +223,15 @@ def test_crosscheck_tool():
     assert "'glyphs': 394, 'width_same': 394" in out.stdout and "'identical_or_controlbox': 394" in out.stdout
     if "FONTTOOLS not installed" not in out.stdout:
         assert "FONTTOOLS 2 AFM files, 394 glyphs" in out.stdout
+
+
+def test_nested_direction_blocks_keep_their_metrics():
+    # fuzz find (afm_tiny.afm bit flip): a StartDirection inside another one; closing the inner block left the outer
+    # block without a target dict -> TypeError -> generic fallback. Each block now keeps its own metrics.
+    d = ("StartFontMetrics 4.1\nFontName X\nStartDirection 0\nUnderlinePosition -100\nStartDirection 1\n"
+         "UnderlinePosition -50\nEndDirection\nItalicAngle 0\nEndDirection\nStartCharMetrics 1\nC 32 ; WX 250 ; N space ;\n"
+         "EndCharMetrics\nEndFontMetrics\n")
+    a = A.parse_afm(d)
+    assert a["directions"] == [{"direction": 0, "line": 3, "UnderlinePosition": -100, "ItalicAngle": 0},
+                               {"direction": 1, "line": 5, "UnderlinePosition": -50}]
+    assert convert_bytes(d.encode(), "t.afm", Options()).format_id == "font_afm"
