@@ -4,7 +4,7 @@ Last updated: 2026-11-28 00:04 MSK (latest: **JPEG 1/8-scale DC preview for big 
 
 ## Done
 
-- JPEG 1/8-scale DC preview for big photos (2026-11-28 23:58–00:04 MSK, commit DCPREV; suite 1521 passed, 13 skipped):
+- JPEG 1/8-scale DC preview for big photos (2026-11-28 23:58–00:04 MSK, commit 7a2363e; suite 1521 passed, 13 skipped):
   JPEGs over the 2.1 MP full-decode budget (most camera / phone photos) used to get no preview. `jpegdec.Decoder(...,
   dc_only=True)` builds a 1/8-scale image from the DC coefficients (libjpeg's 1x1 IDCT: DESCALE(dc * q0, 3) + 128):
   sequential scans are still entropy-decoded (scratch block, only the DC kept, no coefficient lists), progressive AC
