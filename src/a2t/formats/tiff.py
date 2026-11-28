@@ -9,7 +9,7 @@ from array import array
 
 from .. import ccitt, jpegdec, zstd
 from ..core import Blob, Report
-from ..imaging import encode_png_rgba, stats_and_preview
+from ..imaging import ORIENTATION, apply_orientation, encode_png_rgba, stats_and_preview
 from ..registry import register
 from .containers import convert_child
 
@@ -454,7 +454,15 @@ class TiffConverter:
                 ifd["image"] = info
                 try:
                     w, h, rgba, notes = decode_image(t, raw)
-                    info["pixels"] = stats_and_preview(w, h, rgba)
+                    o = _ints(raw[274][2])[0] if 274 in raw and _ints(raw[274][2]) else 1
+                    if o in (2, 3, 4, 5, 6, 7, 8):
+                        pw, ph, prgba = apply_orientation(w, h, rgba, o)
+                        info["pixels"] = stats_and_preview(pw, ph, prgba)
+                        info["pixels"]["orientation"] = (f"Orientation {o} ({ORIENTATION[o]}) applied: the preview is "
+                                                         f"upright as viewers show it ({pw}x{ph}); the PNG child keeps "
+                                                         f"the stored pixel order")
+                    else:
+                        info["pixels"] = stats_and_preview(w, h, rgba)
                     if notes:
                         info["decode_notes"] = notes
                     for pr in notes.get("problems", []):

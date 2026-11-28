@@ -82,3 +82,24 @@ def test_tiled():
         im = PIL.open(p)
         assert im.mode == mode and im.size == size
         assert tiff.decode_image(t, raw)[2] == im.convert("RGBA").tobytes()
+
+
+@pytest.mark.parametrize("orientation", range(1, 9))
+def test_orientation_applied_to_preview(orientation):
+    """Orientation (tag 274) turns the ASCII preview / stats upright like Pillow's exif_transpose; the PNG child keeps
+    the stored pixel order."""
+    import io
+    from PIL import ImageOps
+    from a2t.imaging import stats_and_preview
+    im = PIL.new("RGB", (37, 21))
+    im.putdata([((x * 7) % 256, (y * 11) % 256, (x * y) % 256) for y in range(21) for x in range(37)])
+    b = io.BytesIO()
+    im.save(b, "TIFF", tiffinfo={274: orientation})
+    data = b.getvalue()
+    ref = ImageOps.exif_transpose(PIL.open(io.BytesIO(data))).convert("RGBA")
+    rep = convert_bytes(data, "o.tif", Options())
+    px = rep.data["ifds"][0]["image"]["pixels"]
+    assert px["ascii_preview"] == stats_and_preview(*ref.size, ref.tobytes())["ascii_preview"]
+    assert px["top_colors"] == stats_and_preview(*ref.size, ref.tobytes())["top_colors"]
+    assert ("orientation" in px) == (orientation != 1)
+    assert rep.children[0].summary["size"] == "37×21"

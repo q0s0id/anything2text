@@ -90,3 +90,23 @@ def test_big_jpeg_gets_dc_preview():
         img = rep.data["image"]
         assert img["scale"].startswith("1/8 (200x175)") and img["ascii_preview"] and not rep.warnings
         assert "scale 1/8" in render(rep, Options())
+
+
+@pytest.mark.parametrize("orientation", range(1, 9))
+def test_exif_orientation_applied_to_preview(orientation):
+    import io
+    from PIL import ImageOps
+    from a2t.imaging import apply_orientation
+    im = PIL.open(os.path.join(D, "baseline_444_q100.jpg"))
+    exif = PIL.Exif()
+    exif[0x0112] = orientation
+    b = io.BytesIO()
+    im.save(b, "JPEG", quality=100, subsampling=0, exif=exif.tobytes())
+    data = b.getvalue()
+    ref = ImageOps.exif_transpose(PIL.open(io.BytesIO(data))).convert("RGBA")
+    w, h, rgba = apply_orientation(*jpegdec.Decoder(data).decode()[:2], jpegdec.to_rgba(*jpegdec.Decoder(data).decode()),
+                                   orientation)
+    assert (w, h) == ref.size and rgba == ref.tobytes()
+    rep = convert_bytes(data, "o.jpg", Options())
+    assert rep.data["exif"].get("Orientation") == orientation
+    assert ("orientation" in rep.data["image"]) == (orientation != 1)

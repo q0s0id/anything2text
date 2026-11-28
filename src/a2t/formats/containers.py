@@ -1192,7 +1192,7 @@ class JpegConverter:
                 p = q
         if p < len(data):
             rep.unparsed.append(Blob(data[p:], p, "bytes after EOI"))
-        image = _jpeg_pixels(data, frame, rep)
+        image = _jpeg_pixels(data, frame, rep, exif.get("Orientation"))
         rep.data = {"frame": frame, "segments": segs, "exif": exif, "comments": comments, "image": image,
                     "raw": Blob(data, 0, "whole file")}
         rep.summary = {"size": f"{frame['width']}×{frame['height']}" if frame else None, "process": frame and frame["process"],
@@ -1204,7 +1204,8 @@ class JpegConverter:
             rep.markdown_sections.append(("Exif", table([{"tag": k, "value": v} for k, v in exif.items()], opts)))
         if image.get("ascii_preview"):
             rep.markdown_sections.append(("Preview", f"Decoded as {image['decoded_as']}"
-                                          + (f", scale {image['scale'].split(':')[0]}" if image.get("scale") else "") + ". Top colours: "
+                                          + (f", scale {image['scale'].split(':')[0]}" if image.get("scale") else "")
+                                          + (", upright per Exif Orientation" if image.get("orientation") else "") + ". Top colours: "
                                           + ", ".join(f"{c['rgba']} ({c['share']:.0%})" for c in image["top_colors"][:6])
                                           + f"\n\n```text\n{image['ascii_preview']}\n```"))
         elif image.get("note"):
@@ -1213,7 +1214,7 @@ class JpegConverter:
         return rep
 
 
-def _jpeg_pixels(data: bytes, frame, rep) -> dict:
+def _jpeg_pixels(data: bytes, frame, rep, orientation=None) -> dict:
     """Pixel stats + ASCII preview through the pure-Python decoder (a2t.jpegdec, identical to libjpeg-turbo's output);
     images over its budget or in undecoded processes get a note instead (the file stays raw in `raw` either way)."""
     from .. import jpegdec
@@ -1240,7 +1241,15 @@ def _jpeg_pixels(data: bytes, frame, rep) -> dict:
     if dc_only:
         image["scale"] = (f"1/8 ({w}x{h}): DC coefficients only, one sample per 8x8 block (the full-size decode is over "
                           f"the {jpegdec.MAX_PIXELS}-pixel pure-Python budget); subsampled chroma box-upsampled")
-    image.update(stats_and_preview(w, h, jpegdec.to_rgba(w, h, mode, px)))
+    rgba = jpegdec.to_rgba(w, h, mode, px)
+    if isinstance(orientation, list):
+        orientation = orientation[0] if orientation else None
+    if orientation in (2, 3, 4, 5, 6, 7, 8):
+        from ..imaging import ORIENTATION, apply_orientation
+        w, h, rgba = apply_orientation(w, h, rgba, orientation)
+        image["orientation"] = (f"Exif Orientation {orientation} ({ORIENTATION[orientation]}) applied: the preview is "
+                                f"upright as viewers show it ({w}x{h}); the stored pixels are not rotated")
+    image.update(stats_and_preview(w, h, rgba))
     return image
 
 

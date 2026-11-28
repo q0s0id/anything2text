@@ -49,3 +49,35 @@ def encode_png_rgba(w: int, h: int, rgba: bytes) -> bytes:
         return _st.pack(">I", len(d)) + t + d + _st.pack(">I", _z.crc32(t + d) & 0xFFFFFFFF)
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", _st.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
             + chunk(b"IDAT", _z.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
+ORIENTATION = {1: "normal", 2: "mirrored left-right", 3: "rotated 180°", 4: "mirrored top-bottom",
+               5: "transposed (mirrored + rotated 90° counter-clockwise)", 6: "rotated 90° clockwise",
+               7: "transversed (mirrored + rotated 90° clockwise)", 8: "rotated 90° counter-clockwise"}
+
+
+def apply_orientation(w: int, h: int, rgba: bytes, orientation: int) -> tuple[int, int, bytes]:
+    """Exif / TIFF Orientation 2 – 8 applied to an RGBA buffer the way viewers (and Pillow's exif_transpose) show it;
+    1 or an unknown value returns the input. Row / column shuffles over 4-byte pixels, so it runs at C speed."""
+    if orientation not in (2, 3, 4, 5, 6, 7, 8) or w <= 0 or h <= 0:
+        return w, h, rgba
+    px = [rgba[i:i + 4] for i in range(0, w * h * 4, 4)]
+    rows = [px[y * w:(y + 1) * w] for y in range(h)]
+    if orientation == 2:
+        rows = [r[::-1] for r in rows]
+    elif orientation == 3:
+        rows = [r[::-1] for r in rows[::-1]]
+    elif orientation == 4:
+        rows = rows[::-1]
+    else:
+        cols = [list(c) for c in zip(*rows)]  # transpose: cols[x][y]
+        if orientation == 6:  # rotate 90° clockwise: new row x = old column x read bottom-up
+            rows = [c[::-1] for c in cols]
+        elif orientation == 8:  # rotate 90° counter-clockwise
+            rows = cols[::-1]
+        elif orientation == 7:  # transverse
+            rows = [c[::-1] for c in cols[::-1]]
+        else:  # 5: transpose
+            rows = cols
+        w, h = h, w
+    return w, h, b"".join(b"".join(r) for r in rows)
