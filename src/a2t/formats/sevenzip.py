@@ -8,7 +8,7 @@ Copy, LZMA, LZMA2, BCJ x86 / PPC / IA64 / ARM / ARMT / SPARC, Delta (liblzma via
 alone is run through liblzma by feeding it an uncompressed LZMA2 container), ARM64 (pure Python), BCJ2 (pure
 Python, 4-stream x86 branch converter), Deflate (zlib), BZip2 (bz2), zstd / Brotli (7-Zip ZS method IDs, a2t's own
 decoders) and 7zAES (AES-256-CBC, key = SHA-256 iterated 2^N over salt + UTF-16LE password + counter) with the
-user's --password; Deflate64 by a2t.inflate64. PPMd is reported but not decoded (folder kept raw)."""
+user's --password; Deflate64 by a2t.inflate64, PPMd (variant H) by a2t.ppmd7."""
 from __future__ import annotations
 
 import bz2
@@ -639,6 +639,18 @@ def _run_coder(c: dict, inputs: list, size: int, ctx: dict) -> bytes:
         if len(out) != size:
             raise SevenZipError(f"Deflate64 decoded {len(out)} of {size} bytes")
         return out
+    if mid == "030401":
+        from ..ppmd7 import PpmdError, decode_7z
+        pr = c.get("props") or b""
+        if len(pr) < 5:
+            raise SevenZipError("PPMd coder properties too short")
+        order, mem = pr[0], struct.unpack_from("<I", pr, 1)[0]
+        if mem > 256 << 20:
+            raise Unsupported(f"PPMd model memory {mem >> 20} MB refused (limit 256 MB)")
+        try:
+            return decode_7z(data, order, mem, size)
+        except (PpmdError, IndexError, ZeroDivisionError, struct.error) as ex:
+            raise SevenZipError(f"PPMd data error: {ex}") from None
     if mid == "040202":
         out = bytearray()
         rest = data
@@ -839,7 +851,7 @@ class SevenZipConverter:
     name = "7-Zip archive (.7z)"
     extensions = (".7z",)
     description = ("Signature header with CRCs, plain / packed / encrypted header, folders with coder graphs (LZMA, "
-                   "LZMA2, BCJ, BCJ2, ARM64, Delta, Deflate, Deflate64, BZip2, zstd, Brotli, 7zAES with --password), every file "
+                   "LZMA2, BCJ, BCJ2, ARM64, Delta, Deflate, Deflate64, PPMd, BZip2, zstd, Brotli, 7zAES with --password), every file "
                    "record (name, size, times, attributes) and a fully converted child per file with its CRC32 checked.")
 
     def sniff(self, head, path):

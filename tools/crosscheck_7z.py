@@ -3,7 +3,7 @@
 
     python3 tools/crosscheck_7z.py ARCHIVE.7z [...] [--password PW]
     python3 tools/crosscheck_7z.py --build DIR [...]   build archives of DIR with several 7z settings into a temp
-                                                       dir (mx1/5/9, solid/non-solid, BCJ2, PPMd excluded) and check them
+                                                       dir (mx1/5/9, solid/non-solid, BCJ2, PPMd, ...) and check them
 """
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ BUILD = {
     "mx1": ["-mx1"], "mx5": ["-mx5"], "mx9": ["-mx9"], "mx9_nonsolid": ["-mx9", "-ms=off"],
     "bcj2": ["-mx9", "-m0=BCJ2", "-m1=LZMA:d24", "-m2=LZMA:d20", "-m3=LZMA:d20", "-mb0:1", "-mb0s1:2", "-mb0s2:3"],
     "deflate": ["-m0=Deflate"], "bzip2_mt": ["-m0=BZip2", "-mmt=4"], "lzma2_mt": ["-mx7", "-mmt=4", "-ms=4m"],
-    "aes_he": ["-mx5", "-pXcheck", "-mhe=on"],
+    "aes_he": ["-mx5", "-pXcheck", "-mhe=on"], "ppmd": ["-m0=PPMd:o=8:mem=8m"],
 }
 
 

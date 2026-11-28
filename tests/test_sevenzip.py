@@ -34,7 +34,7 @@ def listing(rep):
     return sorted(out)
 
 
-@pytest.mark.parametrize("name", sorted(n for n in EXPECTED if n != "ppmd.7z"))
+@pytest.mark.parametrize("name", sorted(EXPECTED))
 def test_sample_matches_7z_extraction(name):
     rep = conv(name)
     assert rep.format_id == "7z"
@@ -76,11 +76,22 @@ def test_times_and_attributes():
     assert "DIRECTORY" in d["attributes"]["flags"]
 
 
-def test_ppmd_reported_not_decoded():
+def test_ppmd_decoded():
     rep = conv("ppmd.7z")
     assert rep.data["folders"][0]["coders"][0]["method"] == "PPMD"
-    assert "not supported" in rep.data["folders"][0]["error"]
-    assert any("PPMD not supported" in w for w in rep.warnings)
+    assert "error" not in rep.data["folders"][0]
+    ok = [e["crc_ok"] for e in rep.data["files"] if "crc_ok" in e]
+    assert len(ok) == 6 and all(ok)
+
+
+def test_folder_that_fails_keeps_packed_bytes(monkeypatch):
+    import a2t.ppmd7
+
+    def broken(*a, **k):
+        raise a2t.ppmd7.PpmdError("simulated")
+    monkeypatch.setattr(a2t.ppmd7, "decode_7z", broken)
+    rep = conv("ppmd.7z")
+    assert "PPMd data error" in rep.data["folders"][0]["error"]
     undecoded = [e for e in rep.data["files"] if e.get("decoded") is False]
     assert len(undecoded) == 6
     assert any("not decoded" in (b.label or "") for b in rep.unparsed)
