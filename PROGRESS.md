@@ -1,8 +1,40 @@
 # anything2text — progress log
 
-Last updated: 2026-11-28 08:06 MSK (latest: **SquashFS 4 full decoding — inode / directory / id / fragment / export / xattr tables, file tree with modes / owners / times / symlinks / devices / xattrs / hard links, file data (blocks, sparse, fragments) converted as children; gzip / xz / lzma / lz4 / zstd; unsquashfs + PySquashfsImage cross-check**; suite 1057 passed, 2 skipped)
+Last updated: 2026-11-28 08:40 MSK (latest: **clean-room pure-Python LZO1X decoder (a2t.lzo) — SquashFS LZO images fully decoded, new lzop (.lzo/.tzo) converter with checksums, lzop carving; liblzo2 / lzop cross-check 0 mismatches**; suite 1087 passed, 2 skipped)
 
 ## Done
+
+- LZO1X + lzop (2026-11-28 08:10–08:40 MSK session; suite 1087 passed, 2 skipped), commit 775bf1b:
+  `src/a2t/lzo.py` (new, stdlib, clean-room — written from the documented LZO1X stream format in the Linux kernel's
+  Documentation/staging/lzo.rst + observed behaviour; no liblzo2/lzop/kernel code ported): first-byte literal runs,
+  state-dependent 0000xxxx (long literal run / 2-byte match ≤1 KB / 3-byte match 2049+), M2/M3/M4 matches with
+  zero-byte length extensions, end marker (M4 distance 16384); every read bounds-checked, look-behind before the
+  output start, output past `max_out` (LzoOutputLimit carries the partial output) and a missing end marker raise
+  LzoError (ValueError); `decompress_exact` also rejects trailing input / size mismatch; ~3–4 MB/s. lzo-rle (kernel
+  zram "17 + version" prefix) not handled. **SquashFS**: LZO tables + data blocks now decoded (bytes after a block's
+  end marker → problem, not failure); the "compressor lzo is not supported" path no longer triggers.
+  **lzop converter** `src/a2t/formats/lzop.py` (.lzo/.tzo/.lzop, magic sniff 0.95): header (version, lib_version,
+  version_needed, method LZO1X-1 / LZO1X-1(15) / LZO1X-999 / NRV / zlib names, level, flags with names, OS, charset,
+  filter (warned: not reversed), mode, 64-bit mtime + UTC, name, adler32/crc32 header checksum verified, extra field +
+  checksum), every block (sizes, stored flag, adler32/crc32 of uncompressed + compressed data verified → warnings),
+  concatenated members, 64 MiB block-size limit, budget (budget.inflate_cap; partial payload + raw rest), damaged block →
+  error + raw rest, trailing bytes → warning + unparsed; payload converted as a child (name from the header; .tzo →
+  .tar); "Blocks" Markdown table. **Carving**: lzop magic in binscan.SIGNATURES (`_v_lzop`: header checksum must match,
+  structural block walk → exact length; carved region goes through the lzop converter).
+  Samples `tests/samples/lzop/` from `tools/gen_lzop_samples.py` (lzop 1.04 from the Debian .deb unpacked into
+  /workspace/sqfs-tools/lzop-root; -9 text, -1 --crc32 3-block 600 KB, -3 .tzo (tar → png), -7 from stdin (no name;
+  only this one is not reproducible: lzop stores the run time), + pure-Python stored-block writer: extra field +
+  adler32 + crc32, two concatenated members); `tests/samples/squashfs/small_lzo999.squashfs` (lzo1x_999 level 9)
+  added to gen_squashfs_samples.py (other images unchanged, reproducible). `tools/crosscheck_lzo.py`: liblzo2 via
+  ctypes (only called) compressing random buffers (0 B–1 MiB; random / text / runs / zeros / repeats) with lzo1x_1,
+  1_11, 1_12, 1_15, 999 levels 1–9 + truncations, python-lzo when importable (does not build here), lzop CLI files
+  (-1/-3/-7/-9, --crc32, mode/mtime/name) through the registry: 500 streams / 178 MB OK, 0 mismatches, 2459
+  truncations rejected; 50 lzop files OK. `tools/crosscheck_squashfs.py` now compresses LZO images normally (random
+  -Xalgorithm / level) with a ctypes liblzo2 shim for PySquashfsImage: 8 samples + 400 random images, 48 036 files,
+  0 mismatches. Tests: `tests/test_lzo.py` (25: hand-made streams for every instruction kind, error cases, 3000 random
+  garbage inputs, zero-run length bomb capped, every lzop sample, checksum mismatch warnings, damaged block, budget,
+  truncation + bit-flip fuzz per sample, carving + bad-checksum rejection, optional cross-check run when liblzo2 is
+  installed); test_squashfs: LZO compressor cases + exact bytes + damaged LZO metadata block (25).
 
 - SquashFS 4 full support (2026-11-28 07:55–08:06 MSK session; suite 1057 passed, 2 skipped), commit 2b29e8a:
   `src/a2t/formats/squashfs_fs.py` (new, stdlib) + `SquashfsConverter` in firmware.py. Metadata blocks (cached, read across
@@ -749,7 +781,8 @@ Last updated: 2026-11-28 08:06 MSK (latest: **SquashFS 4 full decoding — inode
 | psp: sfo / pbp / psp-prx / psar / cso (+ UMD summary in iso9660) | src/a2t/formats/psp.py. PARAM.SFO: header (version, table offsets), index entries (key offset, fmt utf8/utf8-S/int32, len, max_len, data offset), keys, values, padding (zero count or kept blob), key-table padding, sort/alignment/overlap/bounds checks, known keys explained (CATEGORY, DISC_ID product code -> media/licensing/region/kind, PSP_SYSTEM_VER, REGION, PARENTAL_LEVEL, ATTRIBUTE bits with PS3-wiki names, TITLE_n languages, savedata keys). PBP: header + 8 section offsets (monotonic/bounds checks with field offsets), each section a child (SFO, PNG, ELF, ~PSP, PSAR), plain-ELF DATA.PSP sceModuleInfo. ~PSP: all 0x150 header fields (PPSSPP PSP_Header layout), payload kept raw. DATA.PSAR: PSISOIMG/PSTITLEIMG disc ids, 32-byte block index, stored/deflate 0x9300 blocks inflated, raw 2352 disc image -> iso9660 child, STARTDAT PNG; NPUMDIMG recognised. CSO v0/v1/v2 + ZSO: header, index (shift, flag bit, v2 rules, monotonic, bounds, trailing bytes), per-block deflate/LZ4 (lz4 module or pure-Python decoder), alignment padding accounted, decompressed sha256, ISO child (temp file + mmap above 256 MiB, not decompressed above 8 GiB). UMD: detected by system id PSP GAME / UMD_DATA.BIN / PSP_GAME/; summary (title, disc id, version, category, region, firmware, parental level), UMD_DATA.BIN fields, SFO vs UMD id check, PSP layout with roles (BOOT.BIN zero-filled flag) | tests/test_psp.py (14) on tools/gen_psp_samples.py output: pycdlib PSP ISO; CSO v1 (shift 0 and 2), CSO v2 (deflate + LZ4), ZSO written by our own writers following maxcso's README_CSO.md, LZ4 compressor cross-checked with the lz4 module; decompressed == original ISO for all four (both lz4-module and pure-Python paths); homebrew / NPUMDIMG / PS1-classic PBPs (PS1 built on the fly from tests/samples/iso/plain.iso as MODE2 raw sectors); damaged variants (truncation, bad offsets, corrupt blocks, v2 rule violations) reported with offsets; ~300-variant fuzz (SFO 150, CSO/ZSO 75, PBP 80): 0 crashes |
 
 | cpio / CAB / DTB / SquashFS / LZ4 frame | new 2026-11-26 14:36 MSK: cpio newc/crc/odc/binary members + children; CAB stored + MSZIP → children (LZX/Quantum listed); DTB tree + DTS; SquashFS 4 superblock (full SquashFS row below); LZ4 frames decompressed (pure Python) | synthetic samples; cabarchive / fdt / python-lz4 cross-checks; no real firmware image, no cpio reference tool on the box |
-| SquashFS 4 (.squashfs/.sqsh/.sfs/.snap + carved) | updated 2026-11-28 08:06 MSK (src/a2t/formats/squashfs_fs.py): all tables (inode — 14 basic/extended types, directory + indexes, id, fragment, export, xattr, compressor options), full file tree (path, mode, uid/gid, mtime, size, symlink target, devices, nlink, hard links, xattrs) and file data (blocks, sparse, fragments) → children; gzip / xz / lzma / lz4 / zstd decoded; LZO only uncompressed images (warning) | mksquashfs 4.6.1 samples (all compressors) + 120 random images vs unsquashfs (listing + extraction) and PySquashfsImage: 0 mismatches / 13 114 files; truncation + bit-flip fuzz: 0 crashes; no real firmware image yet |
+| SquashFS 4 (.squashfs/.sqsh/.sfs/.snap + carved) | updated 2026-11-28 08:40 MSK (src/a2t/formats/squashfs_fs.py): all tables (inode — 14 basic/extended types, directory + indexes, id, fragment, export, xattr, compressor options), full file tree (path, mode, uid/gid, mtime, size, symlink target, devices, nlink, hard links, xattrs) and file data (blocks, sparse, fragments) → children; gzip / xz / lzma / lz4 / zstd / lzo decoded (LZO via the clean-room a2t.lzo) | mksquashfs 4.6.1 samples (all compressors incl. lzo1x_999) + 400 random images (LZO included) vs unsquashfs (listing + extraction) and PySquashfsImage: 0 mismatches / 48 036 files; truncation + bit-flip fuzz: 0 crashes; no real firmware image yet |
+| lzop (.lzo/.tzo + carved) | new 2026-11-28 08:40 MSK (src/a2t/formats/lzop.py + src/a2t/lzo.py): header (version, method, level, flags, OS, mode, mtime, name, header/extra-field checksums), blocks (stored / LZO1X, adler32 + crc32 verified), concatenated members, payload → child; carving signature | lzop 1.04 samples + stored-block writer; crosscheck_lzo.py vs liblzo2 (ctypes, all lzo1x_1* + 999 levels) 500 streams / 178 MB and 50 lzop CLI files: 0 mismatches; truncation + bit-flip fuzz |
 
 ## Where the q0/q1/qv formats came from
 
@@ -836,10 +869,13 @@ glTF only count-checked (keyframe values not compared); no real ODF, OBJ/MTL or 
 - WOFF2 / glyphs / carving 2 (2026-11-26 14:36 MSK): WOFF2 collections (TTC flavour, collection directory) not parsed; (CFF outlines decoded since 2026-11-26 15:24 MSK)
   CFF2 (variable, blend/vsindex) outlines not decoded; gvar variations / hinting bytecode not disassembled (instruction byte count
   only, bytes in raw glyf); glyph records for huge fonts are not capped (outline strings dropped past 20 M points). SquashFS:
-  (4.x tables + file extraction done 2026-11-28 08:06 MSK) LZO-compressed images not decoded (no pure-Python LZO1X decoder —
-  ~100 lines, would unlock OpenWrt-era LZO images); big-endian v4 (`sqsh`) handled by the code but untested (no tool makes
+  (4.x tables + file extraction done 2026-11-28 08:06 MSK; LZO images decoded since 2026-11-28 08:40 MSK); big-endian v4 (`sqsh`) handled by the code but untested (no tool makes
   it); xattrs of hard-linked files repeated per path; tree order is BFS (unsquashfs lists depth-first); no real firmware
-  image tested; SquashFS 1–3 and cramfs / JFFS2 / UBI not decoded/carved. CAB: LZX and Quantum folders not decompressed (raw), checksums not verified, multi-cabinet spanning files not joined.
+  image tested; SquashFS 1–3 and cramfs / JFFS2 / UBI not decoded/carved. LZO / lzop (2026-11-28 08:40 MSK): lzo-rle (zram) and
+  LZO1/LZO1A/LZO2A/LZO1Z… variants not decoded; lzop NRV / zlib methods and the F_H_FILTER filter not reversed (warned); no
+  real-world .lzo corpus, python-lzo did not build in the dev venv (liblzo2 via ctypes + lzop CLI used instead); decoder
+  is pure Python (~3–4 MB/s), so a 128 MiB lzop payload takes ~40 s; u-boot uImage LZO payloads and UBIFS/JFFS2 LZO not
+  wired to the decoder yet. CAB: LZX and Quantum folders not decompressed (raw), checksums not verified, multi-cabinet spanning files not joined.
   cpio: no reference tool here (only own samples); hard links not resolved. lzma-alone carving only for default properties
   (0x5D) and power-of-two dictionaries 64 KB–64 MB; LZ4 legacy frames (0x184C2102) not carved/decoded. No real firmware corpus.
 
@@ -999,7 +1035,9 @@ glTF only count-checked (keyframe values not compared); no real ODF, OBJ/MTL or 
 - (WOFF2 glyf/loca + carving 2, 2026-11-26 14:36 MSK; WOFF2 glyf/loca/hmtx reversal, TrueType glyphs, SquashFS/cpio/CAB/lzma-alone/LZ4/DTB
   carving + converters DONE — commits ccbb4cf, 6991f9b) next: (CFF charstring outlines done 2026-11-26 15:24 MSK, commit e622303; CFF2 open)
   WOFF2 collections, gvar deltas + TrueType bytecode disassembly; (SquashFS 4 directory/inode tables + file extraction
-  (gzip/xz/lzma/lz4/zstd) DONE 2026-11-28 08:06 MSK, commit 2b29e8a; remaining: pure-Python LZO1X for LZO images, SquashFS 1–3), cramfs / UBI / JFFS2; CAB LZX decompressor (+ Quantum), CAB checksums; real
+  (gzip/xz/lzma/lz4/zstd) DONE 2026-11-28 08:06 MSK, commit 2b29e8a; pure-Python LZO1X + lzop converter DONE 2026-11-28 08:40 MSK, commit
+  775bf1b; remaining: SquashFS 1–3; next LZO uses: u-boot uImage comp=lzo payloads, lzo-rle, Linux kernel lzo-compressed
+  bzImage/initramfs), cramfs / UBI / JFFS2; CAB LZX decompressor (+ Quantum), CAB checksums; real
   firmware corpus (OpenWrt sysupgrade, initramfs cpio.gz, Android vendor_boot / dtbo.img); LZ4 legacy frames.
 - (Unity follow-ups 2, 2026-11-26 13:45 MSK; BC6H / ATC / PVRTC, Sprite crop + SpriteAtlas, skinned Mesh DONE — commits 0223b22, 8362ff2, 1a51b99)
   next: a real Unity corpus with BC6H / ATC / PVRTC / ASTC / crunched textures, skinned meshes and tight-packed atlases; ASTC HDR
