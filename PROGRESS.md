@@ -1,9 +1,27 @@
 # anything2text — progress log
 
-Last updated: 2026-11-28 15:45 MSK (latest: **Inno Setup password-protected installers decrypted (ARC4 4.2 – 6.3 and XChaCha20 6.4 – 7.2, `--password`)**, before that **Inno Setup solid chunks decoded incrementally (Git for Windows: >12 min -> 36 s; Git / KeePass / WinSCP identical to innoextract)**, before that **Inno Setup 6.5 – 7.2 setup data fully decoded (setup data 6.5.0, 6.5.2, 6.6.0, 6.6.1, 6.7.0, 7.0.0.1, 7.0.0.3, 7.1.1, 7.2.0: encryption header, ISSigKeys, per-entry Bitness, zstd; 9 ISCC releases under Wine, field-by-field identical to innoextract PR #210 for 6.5.0 – 7.0.0.3)**, then Inno Setup 5.5.0 – 6.4.x and NSIS installers; suite see the Inno 6.5+ entry)
+Last updated: 2026-11-28 15:55 MSK (latest: **Inno Setup [Code] disassembled (new `ifps` Pascal Script bytecode converter)**, before that **Inno Setup password-protected installers decrypted (ARC4 4.2 – 6.3 and XChaCha20 6.4 – 7.2, `--password`)**, before that **Inno Setup solid chunks decoded incrementally (Git for Windows: >12 min -> 36 s; Git / KeePass / WinSCP identical to innoextract)**, before that **Inno Setup 6.5 – 7.2 setup data fully decoded (setup data 6.5.0, 6.5.2, 6.6.0, 6.6.1, 6.7.0, 7.0.0.1, 7.0.0.3, 7.1.1, 7.2.0: encryption header, ISSigKeys, per-entry Bitness, zstd; 9 ISCC releases under Wine, field-by-field identical to innoextract PR #210 for 6.5.0 – 7.0.0.3)**, then Inno Setup 5.5.0 – 6.4.x and NSIS installers; suite see the Inno 6.5+ entry)
 
 ## Done
 
+- Pascal Script bytecode / Inno Setup [Code] (2026-11-28 15:50–15:55 MSK; suite 1236 passed, 5 skipped): new `ifps`
+  converter (113 converters) for RemObjects Pascal Script compiled code, clean-room from the loader / interpreter
+  semantics of uPSRuntime.pas: header (build 12 – 23+), types (export names, records, arrays, static arrays, sets,
+  classes, proc pointers, interfaces, attributes), procedures (externals by name; Inno's `class:` property / method stubs
+  and `dll:` imports -> DLL, function, calling convention), exported internal procedures with their declarations decoded
+  (result + parameter modes / types), globals, and every body disassembled (all 27 opcodes + nop, the 4 operand kinds,
+  typed constants incl. Extended / Currency / sets / Ansi + Unicode strings) into a pseudo-Pascal listing with names
+  (Result / ArgN / VarN / GlobalN, record fields `.fN`), labelled jumps and try / except / finally frames; all string
+  constants collected; self-checks: each body decodes to its exact end, jump targets on instruction boundaries,
+  uncovered bytes kept as blobs. Inno Setup's CompiledCode.bin child is now detected as `ifps` automatically. Samples:
+  one [Code] script (records, sets, Int64 / Extended, dynamic arrays, var params, try / except, while / repeat / case,
+  wizard pages, class property writes) compiled by ISCC 6.4.3 (Unicode, build 23) and 5.5.3 (ANSI, build 22)
+  (`tools/gen_ifps_samples.py`); listings checked against the source by hand (e.g. `Twice`: `Arg2 := Arg1 * 2`,
+  `Result := Arg2 + 1`; mbError / HKCU constants; the case / loop structure). Real installers (not committed): the
+  [Code] of Git for Windows 2.56.1 (120 procedures, 220 imports, 23500 instructions, 745 strings, DLL imports from
+  kernel32 / psapi / rstrtmgr / version / crypt32), WinSCP (53 / 8701), KeePass and HeidiSQL all decode completely —
+  no warnings, every byte covered. No reference disassembler was available (IFPSTools needs .NET; RemObjects ships none),
+  so correctness rests on the source comparison + structural checks. tests/test_ifps.py (5) + an `ifps` fuzz group.
 - Inno Setup ARC4 decryption (2026-11-28 15:38–15:45 MSK; suite 1230 passed, 5 skipped): password-protected setups
   from Inno Setup 4.2 – 6.3 now decrypt with `--password`: the header's SHA-1 (5.3.9+) / MD5
   `HASH("PasswordCheckHash" + salt + password)` is checked first (password bytes UTF-16LE for Unicode setups, common
@@ -1252,7 +1270,7 @@ glTF only count-checked (keyframe values not compared); no real ODF, OBJ/MTL or 
 ## Prioritized TODO (next sessions)
 - (Inno Setup, 2026-11-28 13:15 MSK) next: re-check 7.2.0 when it leaves preview (new tag -> diff Shared.Struct.pas,
   add the ID to NEW_DECODED, `gen_inno_samples.py --iscc`); cross-check 7.1.1+ field by field once an innoextract
-  reads them; (XChaCha20 6.4+ decryption with --password DONE 15:38 MSK, ARC4 4.2 – 6.3 DONE 15:45 MSK); ROPS disassembly of the compiled [Code] (function names, strings); setup-1.bin / disk slices next to the exe; pre-5.5 layouts (innoextract has them);
+  reads them; (XChaCha20 6.4+ decryption with --password DONE 15:38 MSK, ARC4 4.2 – 6.3 DONE 15:45 MSK); (ROPS / IFPS disassembly of the compiled [Code] DONE 15:55 MSK: `ifps` converter; next: reconstruct structured Pascal (if / while / case) from the jump patterns, name locals from Inno's debug info when present); setup-1.bin / disk slices next to the exe; pre-5.5 layouts (innoextract has them);
   more third-party Inno installers in the cross-check (Git for Windows, KeePass, WinSCP done 15:10 MSK).
 - (NSIS, 2026-11-28 11:35 MSK) next: an LZMA+BCJ and an NSIS 2 Unicode sample (needs those makensis builds), EW_LOG
   opcode remap, NSIS 2 SetBrandingImage layout, follow jumps for $OUTDIR, more real installers (Firefox/7-Zip/Python

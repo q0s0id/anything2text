@@ -22,7 +22,7 @@ Markdown output can be capped with `--max-md-bytes`; the JSON stays complete.
 
 ## What it reads
 
-There are **112 converters** (`python3 -m a2t --list-formats`). By family:
+There are **113 converters** (`python3 -m a2t --list-formats`). By family:
 
 - **q0idmation and related**: `.q0s`, `.q1s`, `.q0v`/`.qvs`, QVM bytecode and `.qir` bundles, `.q7s`, `.q0build`
 - **Music, animation, Flash**: MIDI, FL Studio (`.flp`), Adobe Animate/Flash `.fla` (XFL and legacy binary), `.swf`
@@ -32,7 +32,7 @@ There are **112 converters** (`python3 -m a2t --list-formats`). By family:
 - **Art and 3D**: PSD/PSB, Aseprite, Blender, glTF/GLB/VRM, FBX, OBJ, STL, PLY, COLLADA, 3DS
 - **Executables and apps**: PE (`.exe`/`.dll`, …), ELF, Mach-O, Android APK (manifest, resources, DEX), iOS IPA,
   Windows Installer `.msi`/`.msm`/`.mst`/`.msp` (every table, install paths, embedded cabinets, transforms), NSIS, Inno Setup
-  (incl. password-protected) and WiX Burn installers (installed files extracted), WIM images (`.wim`/`.esd`)
+  (incl. password-protected) and WiX Burn installers (installed files extracted, Inno [Code] disassembled), Pascal Script bytecode, WIM images (`.wim`/`.esd`)
 - **Discs and consoles**: ISO 9660/UDF, raw CD `.bin`, PSP UMD/CSO/ZSO, `PARAM.SFO`, `EBOOT`/`PBP`, savedata
 - **Game data**: Unity bundles and assets (textures to PNG, audio to WAV, meshes to OBJ, sprites), RPG Maker archives,
   Ren'Py `.rpa`, Godot `.pck`, GameMaker `data.win`, FMOD `.fsb`
@@ -131,6 +131,7 @@ binds to localhost by default, limits uploads (`--max-bytes`, default 64 MiB) an
 | ico | .ico .cur | Icon / cursor directory (sizes, bit counts, hotspots); every image as a lossless PNG child (DIB XOR bitmap + AND mask / 32-bpp alpha decoded, PNG entries passed through) |
 | ani | .ani | Animated cursors / icons (RIFF ACON): anih header, INFO title/author, `rate` + `seq ` -> per-step timeline (frame, jiffies, ms), every frame (.cur/.ico or raw DIB) as a child; cross-checked against win2xcur + Pillow (tools/crosscheck_ani.py) |
 | wim | .wim .swm .esd | Windows Imaging Format: header (version, flags, chunk size, GUID, parts, boot index), XML image info, blob table (refcounts, SHA-1), per-image metadata (security descriptors with owner / group SIDs and ACE counts, full directory tree with names, short names, attributes, times, hard links, reparse points + symlink / junction targets, named data streams), integrity table verified; stored / XPRESS / LZX chunked and solid resources decompressed and SHA-1 checked, one child per unique file blob; LZMS resources listed, not decoded |
+| ifps | .ifps .psb (any `IFPS` + build 12–40; Inno Setup's CompiledCode.bin) | RemObjects Pascal Script bytecode (Inno Setup [Code]): header, types (export names, records, arrays, sets, classes, proc pointers, attributes), imports (Inno `class:` property / method stubs and `dll:` imports with DLL, function, calling convention), exported procedures with signatures (parameter modes / types, result), globals, every procedure disassembled to a pseudo-Pascal listing (assignments, arithmetic, comparisons, calls by name, labelled jumps, try / except / finally frames, typed constants), all string constants; self-checks: each body decodes to its exact end, jump targets on instruction boundaries |
 | chm | .chm .chw .chi .its | Microsoft Compiled HTML Help: headers + full directory, LZX-compressed section decoded (clean-room LZX, damaged reset spans isolated), title/default topic/compiler from #SYSTEM, topic table, contents tree (.hhc) and keyword index (.hhk); every page converted as a child in table-of-contents order |
 | html | .html .htm .xhtml | HTML pages as Markdown + title/meta/links/images/tables/scripts/forms, charset detection, data: URIs as children |
 | gltf / obj / mtl | .gltf .glb .vrm .obj .mtl | glTF 2.0 scenes (node tree, meshes, materials, skins, animations with keyframe values, cameras, lights, embedded images as children); OBJ groups/counts/faces/bounds; MTL materials |
