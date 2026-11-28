@@ -1,8 +1,77 @@
 # anything2text — progress log
 
-Last updated: 2026-11-28 17:11 MSK (latest: **Release v0.1.2**, before that **Inno Setup 4.2 – 5.4 setups decoded (pre-5.5 layouts; old CALL filter bug fixed)**, before that **Inno Setup DiskSpanning slices read**, before that **Inno Setup [Code] disassembled (new `ifps` Pascal Script bytecode converter)**, before that **Inno Setup password-protected installers decrypted (ARC4 4.2 – 6.3 and XChaCha20 6.4 – 7.2, `--password`)**, before that **Inno Setup solid chunks decoded incrementally (Git for Windows: >12 min -> 36 s; Git / KeePass / WinSCP identical to innoextract)**, before that **Inno Setup 6.5 – 7.2 setup data fully decoded (setup data 6.5.0, 6.5.2, 6.6.0, 6.6.1, 6.7.0, 7.0.0.1, 7.0.0.3, 7.1.1, 7.2.0: encryption header, ISSigKeys, per-entry Bitness, zstd; 9 ISCC releases under Wine, field-by-field identical to innoextract PR #210 for 6.5.0 – 7.0.0.3)**, then Inno Setup 5.5.0 – 6.4.x and NSIS installers; suite see the Inno 6.5+ entry)
+Last updated: 2026-11-28 17:58 MSK (latest: **RAR archives (new `rar` converter: RAR 1.5 – 4.x + RAR 5 listing, pure-Python RAR 5 decompression, multi-volume sets)**, before that **password-protected ZIP entries (ZipCrypto, WinZip AES)**, before that **7-Zip archives (new `7z` converter)**, before that **Release v0.1.2**, before that **Inno Setup 4.2 – 5.4 setups decoded (pre-5.5 layouts; old CALL filter bug fixed)**, before that **Inno Setup DiskSpanning slices read**, before that **Inno Setup [Code] disassembled (new `ifps` Pascal Script bytecode converter)**, before that **Inno Setup password-protected installers decrypted (ARC4 4.2 – 6.3 and XChaCha20 6.4 – 7.2, `--password`)**, before that **Inno Setup solid chunks decoded incrementally (Git for Windows: >12 min -> 36 s; Git / KeePass / WinSCP identical to innoextract)**, before that **Inno Setup 6.5 – 7.2 setup data fully decoded (setup data 6.5.0, 6.5.2, 6.6.0, 6.6.1, 6.7.0, 7.0.0.1, 7.0.0.3, 7.1.1, 7.2.0: encryption header, ISSigKeys, per-entry Bitness, zstd; 9 ISCC releases under Wine, field-by-field identical to innoextract PR #210 for 6.5.0 – 7.0.0.3)**, then Inno Setup 5.5.0 – 6.4.x and NSIS installers; suite see the Inno 6.5+ entry)
 
 ## Done
+
+- Session choice (2026-11-28 17:12 MSK): the last sessions went deep on installers (Inno / NSIS / MSI); this one went to
+  broad-value archive formats instead. `.7z` and `.rar` — two of the most common archive types people hand to an AI —
+  fell to the generic converter (strings + hex), and password-protected ZIPs kept every entry raw.
+- RAR multi-volume sets (2026-11-28 17:48–17:53 MSK, commit f83aeae; suite 1320 passed, 5 skipped): opening the first
+  volume (`name.partN.rar` with the same digit width, or old-style `name.rar` + `name.r00`, `.r01`, …; RAR 5 main header
+  without a volume number, RAR 4 first-volume flag or a non-partN>1 name) reads the following volumes from the same
+  directory; split members (split_after → split_before chain, same name, service records skipped) are joined, checksum
+  taken from the last part, `volumes` list per member + archive volume table. libarchive fixtures: the 8-volume RAR 5
+  set (two ELF binaries of 144 / 366 KB, compressed, split over 3 and 6 volumes) decodes with CRC32 ok; the 3-volume
+  RAR 4 stored set ok (tests/samples/rar/volumes, 11 files).
+- RAR 5 decompression (2026-11-28 17:40–17:48 MSK, commit 321ed6a; suite 1318 passed, 5 skipped): new pure-Python
+  `a2t.rar5unpack` (written from the published format behaviour, unrar's Unpack5 as the reference, no code taken):
+  block headers with their checksum byte, bit-length code + 430-entry table set (main / distance / low-distance /
+  repeat-length), canonical Huffman with a 10-bit quick table, LZ matches (length bonus for distances > 0x100 / 0x2000 /
+  0x40000), 4 repeat distances + repeat-last slot, filters DELTA / E8 / E8E9 / ARM applied on the output while matches use
+  the unfiltered history, solid streams across members, AES-256 members decrypted first. RAR 5 hashes: BLAKE2sp
+  implemented on hashlib.blake2s tree parameters (empty-input vector dd0e8917… matches), HMAC'd CRC32 / BLAKE2sp of
+  encrypted members ("use MAC for checksums") verified. Verification: 54 compressed members across the libarchive RAR 5
+  fixtures (ARM filter ELF, solid sets, encrypted, window grow / shrink) decode with CRC32 / BLAKE2sp ok; the
+  deliberately broken fixtures (bad tables, loop bug, window leak) are rejected, as `7z t` also rejects them. The local 7z
+  (25.01) has no RAR codec ("Unsupported Method"), so byte-for-byte comparison with 7z was not possible for compressed
+  members — the archive checksums are the evidence; `crosscheck_rar.py` now says so instead of reporting a diff.
+- RAR archives (2026-11-28 17:31–17:40 MSK, commit 93349e1; suite 1313 passed, 5 skipped): new `rar` converter (115
+  converters), `src/a2t/formats/rar.py`. RAR 1.5 – 4.x: marker / archive / file / service / end blocks with header CRC16,
+  archive flags (volume, comment, lock, solid, recovery, encrypted headers, first volume), file records (64-bit sizes,
+  host OS, DOS time + extended-time fractions for mtime / ctime / atime / arctime, attributes, version, method, dictionary,
+  split / solid / encrypted / salt, Unicode names via the FHD_UNICODE encoding). RAR 5: vint headers with CRC32, main
+  header (volume number, solid, locked, recovery, quick-open / recovery locators, original name / time), file + service
+  records (compression info: algorithm version, solid, method, dictionary incl. RAR 7 fractions; host OS, attributes,
+  Unix / FILETIME times with ns, CRC32, BLAKE2sp hash, encryption record with KDF rounds / salt / IV / check value
+  verified, redirections (symlink / junction / hard link / file copy), Unix owner, file version), encryption header —
+  headers decrypted with `--password` (PBKDF2-HMAC-SHA256 key + password check value). Stored members converted as
+  children with CRC32 checked (RAR 5 AES stored members decrypted); RAR 4 compressed and RAR 4 encrypted data listed,
+  packed bytes kept raw (later commit: RAR 5 compressed decoded). Samples: 23 libarchive test fixtures (BSD-2-Clause,
+  `tests/samples/rar/NOTICE`, THIRD_PARTY_NOTICES row); `expected_7z.json` = `7z l -slt` listing (TZ=UTC, 7-Zip prints
+  RAR 5 times in local time); `tools/crosscheck_rar.py`: on all 121 libarchive RAR files 81 identical to 7z's listing,
+  the rest are multi-volume parts (7z merges volumes; handled in the later commit), RAR 4 encrypted headers (not
+  attempted) or corrupt fuzz files that 7z rejects and a2t lists. RAR SFX: the PE converter's overlay child is detected
+  as RAR (libarchive's RAR 4 / RAR 5 sfx.exe checked by hand, not committed). tests/test_rar.py.
+- Password-protected ZIP entries (2026-11-28 17:26–17:31 MSK, commit e803434; suite 1281 passed, 5 skipped): new
+  `a2t.zipcrypt`: ZipCrypto (keys from the CRC table, 12-byte header, check byte = CRC high byte or, with a data
+  descriptor, the DOS-time high byte; both accepted; password tried as UTF-8 / cp437 / cp1252 bytes) and WinZip AES
+  (extra field 0x9901 AE-1 / AE-2, strength 1–3, PBKDF2-HMAC-SHA1 1000 rounds, 2-byte verifier, AES-CTR little-endian
+  counter from 1, HMAC-SHA1 auth code checked, AE-2 CRC 0 skipped). `ZipArchive.read(e, passwords=...)`: callers that
+  pass no passwords (Office, APK, EPUB readers) keep the old behaviour; the ZIP converter passes `--password`; per
+  entry `encryption` / `password` (ok / wrong / not given) / `aes_auth_ok`, summary password status; a CRC failure
+  after a passing ZipCrypto check byte is reported as a probable wrong password. xz (method 95) entries now decoded.
+  Samples from 7-Zip 25.01 (`tools/gen_zip_encrypted_samples.py`: ZipCrypto deflate / store, AES-256 deflate / LZMA,
+  AES-128 BZip2) identical to `7z x`; a streamed (data descriptor) ZipCrypto archive and an AE-1 archive built in the
+  tests; pure-Python AES path tested. tests/test_zip_encrypted.py.
+- 7-Zip archives (2026-11-28 17:13–17:25 MSK, commit 054fb66; suite 1270 passed, 5 skipped): new `7z` converter (114
+  converters), `src/a2t/formats/sevenzip.py`, layout from 7zFormat.txt. Signature header (start-header CRC, next header
+  offset / size / CRC), header plain or encoded (packed and / or 7zAES-encrypted, CRC checked), PackInfo / UnPackInfo /
+  SubStreamsInfo, folders with full coder graphs (bind pairs, packed streams; resolved recursively), FilesInfo (UTF-16
+  names, empty stream / empty file / anti, ctime / atime / mtime, attributes incl. Unix mode in the high 16 bits,
+  start pos). Decoders: Copy, LZMA, LZMA2, BCJ x86 / PPC / IA64 / ARM / ARMT / SPARC and Delta through liblzma (a lone
+  filter is fed to liblzma inside an uncompressed-chunk LZMA2 stream), ARM64 and BCJ2 in pure Python (BCJ2 with the
+  exact IsJ(prev, b) rule, regex jump to candidates), Deflate, BZip2 (multi-stream), zstd / Brotli for the 7-Zip ZS
+  method ids (a2t's own decoders), 7zAES (SHA-256 key stretching 2^N, AES-256-CBC; every given password tried, the one
+  whose output passes the CRC wins; 2^>24 rounds refused). PPMd / Deflate64 / unknown methods: folder listed, packed
+  bytes kept raw. Every file converted as a child with CRC32 checked; multi-volume `.7z.001` + siblings joined; bytes
+  outside pack streams / header kept; budget honoured per folder. Verification: 14 samples built with 7-Zip 25.01
+  (`tools/gen_7z_samples.py`; LZMA / LZMA2 / Copy / Deflate / BZip2 / PPMd / BCJ / BCJ2 / ARM / ARM64 / Delta, solid /
+  non-solid, plain header, ctime/atime, AES data-only and AES with encrypted header) identical to `7z x`
+  (expected.json); `tools/crosscheck_7z.py --build` on a tree with real ELF binaries + Python stdlib (mx1 / mx5 / mx9
+  with 7-Zip's automatic BCJ2, BCJ2 forced, Deflate, multithreaded BZip2 + LZMA2, AES + encrypted header): 9/9
+  identical; a 39 MB tree at -mx9 (LZMA2:48m + BCJ2, 140 files) identical in 3.8 s. Carved 7z inside a .bin is now a
+  full child. tests/test_sevenzip.py (26).
 
 - **Release v0.1.2** (2026-11-28 16:47–17:10 MSK; built from 25ccfdd "Version 0.1.2", tag v0.1.2,
   https://github.com/q0s0id/anything2text/releases/tag/v0.1.2; fresh suite on the tagged source 1244 passed,
@@ -969,6 +1038,9 @@ Last updated: 2026-11-28 17:11 MSK (latest: **Release v0.1.2**, before that **In
 
 | format | status | verified by |
 |---|---|---|
+| 7-Zip (.7z, .7z.001 + volumes, carved) | new 2026-11-28 17:25 MSK (src/a2t/formats/sevenzip.py): full header (plain / packed / 7zAES), coder graphs, LZMA / LZMA2 / BCJ family / Delta / ARM64 / BCJ2 / Deflate / BZip2 / zstd / Brotli / 7zAES decoded, every file a child with CRC32; PPMd / Deflate64 listed, raw | 14 samples + 9 built archives + a 39 MB -mx9 tree identical to `7z x` (tools/crosscheck_7z.py) |
+| ZIP encryption (ZipCrypto, WinZip AES) | new 2026-11-28 17:31 MSK (src/a2t/zipcrypt.py): decrypted with --password, status per entry; strong encryption unsupported | 5 samples from 7-Zip 25.01 identical to `7z x` + hand-built streamed / AE-1 cases |
+| RAR (.rar, .rNN, .partN.rar, SFX overlay) | new 2026-11-28 17:40 MSK (src/a2t/formats/rar.py, src/a2t/rar5unpack.py): RAR 4 + RAR 5 headers fully listed; stored + RAR 5 compressed members decoded (solid, AES, volumes); RAR 4 compressed / RAR 3.x AES / RAR 7 algorithm listed, raw | listings vs `7z l` on libarchive fixtures (tools/crosscheck_rar.py); decoded data by CRC32 / BLAKE2sp (local 7z lacks the RAR codec) |
 | Brotli (.br, .tar.br; HTTP content-encoding br; WOFF2 streams) | new 2026-11-26 12:22 MSK: pure-Python RFC 7932 decoder (all meta-block kinds, context modes/maps, dictionary + 121 transforms), budgeted, trailing bytes kept, window bits reported | 16 pip-brotli vectors + 45 google/brotli reference vectors identical; 250-file random cross-check; fuzz (only BrotliError) |
 | Block-compressed textures (a2t.texdecode; Unity Texture2D) | new 2026-11-26 12:22 MSK: DXT1/DXT3/DXT5, BC4, BC5, BC7, ETC1, ETC2 RGB/RGBA1/RGBA8, EAC R11/RG11 (+signed) → RGBA → PNG child; 2026-11-26 13:11 MSK: + ASTC LDR 4x4..12x12 (void extent, all block modes); 2026-11-26 13:45 MSK: + BC6H unsigned/signed (14 modes, 8-bit clamp + HDR range), ATC RGB / RGBA explicit / interpolated, PVRTC1 2bpp/4bpp (power-of-two grids) | texture2ddecoder block-for-block (deliberate spec differences documented); real ETC2_RGBA8 2048×976 pixel-identical to UnityPy; ASTC pixel-identical to ARM astcenc (encoded + random blocks, all sizes); 2026-11-26 13:45 MSK: BC6H half-float bits identical to bcdec (6012 blocks), ATC identical to texture2ddecoder, PVRTC identical to texture2ddecoder + PowerVR PVRTDecompress; no real DXT/BC7/ASTC Unity texture in the corpus yet |
 | Crunch (.crn; Unity *Crunched textures) | new 2026-11-26 13:11 MSK: Unity/Daemon v1.04U + legacy Binomial v1.04 layouts → DXT1/DXT5/DXT5A/DXN/ETC1/ETC2A(/ETC1S/ETC2AS) blocks → PNG; layout detection; standalone .crn → every mip/face as PNG | blocks byte-identical to texture2ddecoder on 94 encoder-made .crn (both layouts, all formats); UnityPy RGBA identical on 6 synthetic crunched Texture2D; no real crunched Unity texture in the corpus yet |
@@ -1309,6 +1381,14 @@ glTF only count-checked (keyframe values not compared); no real ODF, OBJ/MTL or 
 - FLP: PyFLP can build models for only 2 box samples (FL 20.8.4.flp, multi-channel.flp); PyFLP drops plugins from insert slots it cannot attribute (a2t keeps them: 2 inserts in FL 20.8.4.flp) and normalises bool bytes (0x03 -> 0x01; a2t keeps the file byte).
 
 ## Prioritized TODO (next sessions)
+- (Archives, 2026-11-28 17:58 MSK; 7z / encrypted ZIP / RAR done this session) next: RAR 1.5 – 4.x decompression
+  (RAR 2.9 LZ + PPMd H + VM standard filters; RAR 1.5 / 2.0 older codecs) — the remaining big gap for RAR; RAR 3.x / 4.x
+  AES-128 (encrypted members + encrypted headers, SHA-1 key schedule 2^18) with --password; RAR 7 large-dictionary
+  algorithm (version 1: 80 distance codes); RAR 4 comments (compressed CMT / old comment blocks) and recovery-record
+  details; PPMd H (PPMd7) for 7z folders (and ZIP method 98 PPMd I); Deflate64 (ZIP method 9 + 7z); a big-file speed
+  check of a2t.rar5unpack (only libarchive fixtures up to 366 KB were available: no rar encoder on the box) and of BCJ2;
+  get a 7z build with the RAR codec (or unrar) for byte-for-byte RAR cross-checks; ZIP: PKWARE strong encryption stays
+  unsupported; multi-volume ZIP (.z01) not joined yet.
 - (Inno Setup, 2026-11-28 13:15 MSK) next: re-check 7.2.0 when it leaves preview (new tag -> diff Shared.Struct.pas,
   add the ID to NEW_DECODED, `gen_inno_samples.py --iscc`); cross-check 7.1.1+ field by field once an innoextract
   reads them; (XChaCha20 6.4+ decryption with --password DONE 15:38 MSK, ARC4 4.2 – 6.3 DONE 15:45 MSK); (ROPS / IFPS disassembly of the compiled [Code] DONE 15:55 MSK: `ifps` converter; next: reconstruct structured Pascal (if / while / case) from the jump patterns, name locals from Inno's debug info when present); (setup-1.bin / disk slices next to the exe DONE 16:04 MSK); (pre-5.5 layouts 4.2.2 – 5.4 DONE 16:46 MSK, 9f4deff; 1.x – 4.1 still guarded: no samples to verify);
