@@ -108,3 +108,26 @@ def test_crosscheck_glyph_maps_against_fonttools():
                        text=True, timeout=300)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "0 with differences" in r.stdout
+
+
+def test_fonts_not_used_by_text_are_swept():
+    rep, _ = conv("fonts_unused_resources.pdf")
+    assert not rep.errors and not rep.warnings
+    assert rep.data["pages"][0]["text"] == "a"
+    got = {(f["resource"], f["base_font"]): f for f in rep.data["fonts"]}
+    assert "used_in_text" not in got[("T1", None)]
+    places = {k: (f.get("used_in_text"), f.get("found_in")) for k, f in got.items() if k[0] != "T1"}
+    assert places == {("R1", "AAAAAA+Type3Inner"): (False, ["Type3 font T1 resources"]),
+                      ("U1", "BBBBBB+UnusedSym"): (False, ["page 1 resources"]),
+                      ("X1", "Courier"): (False, ["page 1 resources > Form Fm0"]),
+                      ("D1", "Helvetica"): (False, ["AcroForm /DR"]),
+                      (None, "Times-Roman"): (False, ["object only (not listed in any resource dictionary walked)"])}
+    assert rep.summary["fonts_not_used_in_text"] == 5 and rep.summary["embedded_font_programs"] == 2
+    # swept fonts get the same treatment: program children, glyph maps, width checks
+    u1 = got[("U1", "BBBBBB+UnusedSym")]
+    assert u1["code_map"]["33"]["glyph"] == "Euro" and u1["font_program"]["child"] == 1
+    assert got[("R1", "AAAAAA+Type3Inner")]["width_check"]["matching"] == 1
+    assert len(rep.children) == 2
+    # fonts used by text are not listed twice (direct and referenced font dicts)
+    rep2, fonts2 = conv("fonts_embedded.pdf")
+    assert len(rep2.data["fonts"]) == 8 and rep2.summary["fonts_not_used_in_text"] == 0

@@ -1652,6 +1652,9 @@ class Font:
                                  if k not in ("builtin_map", "report") and not k.startswith("_")}
         if self.builtin_encoding:
             d["builtin_encoding"] = self.builtin_encoding
+        if getattr(self, "found_in", None) is not None:
+            d["used_in_text"] = False
+            d["found_in"] = self.found_in
         if self.code_map:
             d["code_map"] = {str(c): v for c, v in self.code_map.items()}
         if self.cid_to_gid_desc:
@@ -2376,6 +2379,12 @@ class PdfConverter:
                     doc.streams_used.add(st.ref.num)
             img_out.append(e)
         rep.data["images"] = img_out
+        # fonts not selected by any text operator (unused resources, AcroForm /DR, Type 3 resources, stray font objects)
+        try:
+            n_unused = self._sweep_fonts(doc, pages, root, fonts_ctx)
+        except (RecursionError, Exception) as ex:  # noqa: BLE001
+            rep.warn(f"font sweep (resources not used by text) stopped: {type(ex).__name__}: {ex}")
+            n_unused = 0
         # fonts: embedded font programs (FontFile / FontFile2 / FontFile3) as children, one per distinct program
         for fp in doc.font_programs:
             if fp.get("report") is not None:
@@ -2424,7 +2433,7 @@ class PdfConverter:
                             "xref": "+".join(s["kind"] for s in doc.sections) or "scanned",
                             "incremental_updates": rep.data["incremental_updates"],
                             "text_chars": text_chars, "fonts": len(rep.data["fonts"]),
-                            "embedded_font_programs": len(doc.font_programs), "images": len(img_out),
+                            "embedded_font_programs": len(doc.font_programs), "fonts_not_used_in_text": n_unused, "images": len(img_out),
                             "outline_items": _count_outline(outl), "form_fields": len(fields), "embedded_files": len(emb_out),
                             "annotations": sum(len(p["annotations"]) for p in page_out)})
         if doc.crypt and not doc.crypt.key:
@@ -2462,6 +2471,88 @@ class PdfConverter:
                 self._walk_pages(doc, k, inh, out, depth + 1, seen)
         else:
             out.append({"dict": node, "inh": inh, "ref": ref})
+
+    def _sweep_fonts(self, doc, pages, root, fonts_ctx):
+        """Fonts no text operator selected: page / Form XObject / annotation appearance resources, AcroForm /DR, Type 3
+        font resources, then every other /Type /Font object in the file. They get the same font records (program
+        children, glyph maps, width checks) plus `found_in` (where they are listed) and `used_in_text: false`."""
+        r = doc.r
+        refs = fonts_ctx["font_refs"]
+        seen = set()
+        new = {}
+        by_dict = {id(f.d): k for k, f in refs.items()}  # direct (non-reference) font dicts already used by text
+
+        def place(key, where):
+            f = refs[key]
+            if key in new and where not in f.found_in and len(f.found_in) < 64:
+                f.found_in.append(where)
+
+        def add_fonts(fdict, where, depth):
+            fdict = r(fdict)
+            if not isinstance(fdict, dict):
+                return
+            for nm, fref in list(fdict.items())[:4096]:
+                fd = r(fref)
+                if not isinstance(fd, dict):
+                    continue
+                key = repr(fref) if isinstance(fref, Ref) else by_dict.get(id(fd), f"{where}:{nm}")
+                if key not in refs:
+                    f = Font(doc, fd, nm)
+                    f.found_in = []
+                    refs[key] = new[key] = f
+                    by_dict[id(fd)] = key
+                place(key, where)
+                if r(fd.get("Subtype")) == "Type3" and fd.get("Resources") is not None:
+                    walk(fd.get("Resources"), f"Type3 font {nm} resources", depth + 1)
+
+        def walk(res, where, depth):
+            rk = repr(res) if isinstance(res, Ref) else None
+            res = r(res)
+            if not isinstance(res, dict) or depth > 12 or len(seen) > 100_000:
+                return
+            k = rk or id(res)
+            if (k, where) in seen:
+                return
+            seen.add((k, where))
+            add_fonts(res.get("Font"), where, depth)
+            xo = r(res.get("XObject"))
+            for nm, x in list(xo.items())[:4096] if isinstance(xo, dict) else []:
+                xs = r(x)
+                if isinstance(xs, Stream) and r(xs.dict.get("Subtype")) == "Form" and xs.dict.get("Resources") is not None:
+                    walk(xs.dict.get("Resources"), f"{where} > Form {nm}", depth + 1)
+
+        for i, pg in enumerate(pages):
+            walk(pg["inh"].get("Resources"), f"page {i + 1} resources", 0)
+            an = r(pg["dict"].get("Annots"))
+            for a in an[:4096] if isinstance(an, list) else []:
+                a = r(a)
+                ap = r(a.get("AP")) if isinstance(a, dict) else None
+                for kind in ("N", "R", "D") if isinstance(ap, dict) else ():
+                    n = r(ap.get(kind))
+                    sts = [n] if isinstance(n, Stream) else [r(v) for v in n.values()][:64] if isinstance(n, dict) else []
+                    for st in sts:
+                        if isinstance(st, Stream) and st.dict.get("Resources") is not None:
+                            walk(st.dict.get("Resources"), f"page {i + 1} annotation appearance /{kind}", 1)
+        af = r(root.get("AcroForm"))
+        if isinstance(af, dict) and af.get("DR") is not None:
+            walk(af.get("DR"), "AcroForm /DR", 0)
+        # anything else typed /Font (unreferenced fonts, fonts only reachable from odd places)
+        for num in sorted(doc.xref)[:MAX_OBJECTS]:
+            e = doc.xref[num]
+            if e[0] == "f":
+                continue
+            key = f"{num} {e[2] if e[0] == 'n' else 0} R"
+            if key in refs:
+                continue
+            obj = doc.get(num)
+            if isinstance(obj, dict) and not isinstance(obj, Stream) and r(obj.get("Type")) == "Font" and \
+                    r(obj.get("Subtype")) not in ("CIDFontType0", "CIDFontType2"):
+                f = Font(doc, obj, None)
+                f.found_in = ["object only (not listed in any resource dictionary walked)"]
+                refs[key] = new[key] = f
+                if r(obj.get("Subtype")) == "Type3" and obj.get("Resources") is not None:
+                    walk(obj.get("Resources"), f"Type3 font {key} resources", 1)
+        return len(new)
 
     def _annots(self, doc, p, pageno, rep, fonts_ctx=None):
         out = []

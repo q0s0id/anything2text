@@ -17,6 +17,10 @@ fonts_cid_programs.pdf  Type 0 fonts without ToUnicode:
         FDArray FontMatrix 1/2048 applied; /W [3 [646] 537 [700]] (CID 537: 700 vs 579.1 mismatch)
     C5  CIDFontType2 with /Encoding /UniJIS-UCS2-H (predefined, no code -> CID table here) -> map recorded, text not
         guessed
+fonts_unused_resources.pdf  fonts no text operator selects (found by the resource sweep):
+    T1 used Type 3 font whose /Resources list font R1 (TrueType, embedded); U1 page resource never selected (symbolic
+    TrueType, (3,0) cmap); D1 AcroForm /DR font (Helvetica, not embedded); X1 Form XObject resource never drawn; 99 0 obj a
+    /Type /Font object nothing refers to
 """
 import os
 import struct
@@ -61,6 +65,7 @@ def tt_font(glyph_names, cmaps, post_names=True):
     fb.setupNameTable({"familyName": "A2TSym", "styleName": "Regular"})
     fb.setupOS2()
     fb.setupPost(keepGlyphNames=post_names)
+    fb.font["head"].created = fb.font["head"].modified = 3786048000  # fixed timestamps -> reproducible samples
     b = io.BytesIO()
     fb.save(b)
     return b.getvalue()
@@ -152,9 +157,37 @@ def cid():
     return pdf(objs, 1)
 
 
+def unused():
+    objs = {}
+    content = b"BT /T1 12 Tf 72 700 Td (a) Tj ET\n"
+    page_objs(objs, {"T1": 10, "U1": 20}, content)
+    objs[3] = objs[3].replace(b"/Contents 4 0 R", b"/Contents 4 0 R /Annots []").replace(
+        b">> >> /Contents", b">> /XObject << /Fm0 40 0 R >> >> /Contents")
+    objs[1] = b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [] /DR << /Font << /D1 30 0 R >> >> /DA (/D1 0 Tf 0 g) >> >>"
+    t = tt_font([".notdef", "A", "uni0416", "Euro"], {(3, 1): {0x41: "A", 0x416: "uni0416", 0x20AC: "Euro"}})
+    sym = tt_font([".notdef", "Euro", "A"], {(3, 0): {0xF021: "Euro", 0xF022: "A"}})
+    objs[10] = (b"<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] "
+                b"/CharProcs << /a 12 0 R >> /Encoding << /Type /Encoding /Differences [97 /a] >> /FirstChar 97 /LastChar 97 "
+                b"/Widths [1000] /Resources << /Font << /R1 13 0 R >> >> >>")
+    objs[12] = stream(b"", b"1000 0 d0 BT /R1 1 Tf (A) Tj ET")
+    objs[13] = simple_tt(b"AAAAAA+Type3Inner", 14, {0x41: 600}, b" /Encoding /WinAnsiEncoding")
+    objs[14] = desc(b"AAAAAA+Type3Inner", b"FontFile2", 15, 32)
+    objs[15] = stream(b"/Length1 %d" % len(t), t)
+    objs[20] = simple_tt(b"BBBBBB+UnusedSym", 21, {0x21: 600, 0x22: 600})
+    objs[21] = desc(b"BBBBBB+UnusedSym", b"FontFile2", 22, 4)
+    objs[22] = stream(b"/Length1 %d" % len(sym), sym)
+    objs[30] = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+    objs[40] = stream(b"/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /Font << /X1 41 0 R >> >>",
+                      b"BT /X1 10 Tf (x) Tj ET")
+    objs[41] = b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>"
+    objs[99] = b"<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman >>"
+    return pdf(objs, 1)
+
+
 def main():
     os.makedirs(OUT, exist_ok=True)
-    for name, fn in (("fonts_truetype_symbolic.pdf", symbolic), ("fonts_cid_programs.pdf", cid)):
+    for name, fn in (("fonts_truetype_symbolic.pdf", symbolic), ("fonts_cid_programs.pdf", cid),
+                     ("fonts_unused_resources.pdf", unused)):
         with open(os.path.join(OUT, name), "wb") as f:
             f.write(fn())
         print("wrote", name)
