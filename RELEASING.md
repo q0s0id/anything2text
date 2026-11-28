@@ -8,6 +8,10 @@ Releases are made by hand with the GitHub CLI. Version numbers follow `MAJOR.MIN
    `WINEPREFIX=... PY="wine /path/to/python.exe" packaging/windows/build.sh`, then zip the `build-win/dist/a2t` folder
    with the launchers/README from `packaging/windows` as `anything2text-X.Y.Z-windows-x64.zip`.
    Smoke-test under Wine or on Windows: `a2t.exe formats`, and convert a sample file.
+   Wine version matters: Debian's own `wine` 10.0 fails PyInstaller's resource step (`EndUpdateResourceW` error 0);
+   WineHQ's `wine-stable` 11.0 (`/opt/wine-stable/bin`, needs i386 multiarch) works, with a fresh prefix and
+   `WINEDLLOVERRIDES="mscoree,mshtml="` so the first boot does not wait on the Mono / Gecko install dialogs.
+   The Windows Python's `site-packages/a2t` must be a fresh copy of `src/a2t` from the release commit.
 4. **Build the Android APK**:
    `ANDROID_HOME=/path/to/sdk KEYS=/path/to/keys-android OUT=/path/to/releases packaging/android/build.sh`.
    Needs JDK 17+, Android SDK platform 35 / build-tools 35 and Python 3.13 on `PATH`.
