@@ -120,6 +120,7 @@ def test_cab_lzx_sample():
     assert names == ["readme.txt", "code.bin", "small.txt"]
     assert "LZX cabinet sample line 1499" in str(r.children[0].to_json(Options()))
     assert not r.unparsed
+    assert f["checksums"] == {"verified": 4, "mismatched": 0, "absent": 0}
 
 
 def test_cab_lzx_damaged_folder_kept_raw():
@@ -130,6 +131,16 @@ def test_cab_lzx_damaged_folder_kept_raw():
     r = convert_bytes(bytes(d), "x.cab")
     assert r.format_id == "cab" and any("LZX" in w for w in r.warnings)
     assert r.unparsed
+    assert r.data["folders"][0]["checksums"]["mismatched"] == 1
+    assert any("checksum mismatch" in w and "first in block 0" in w for w in r.warnings)
+
+
+def test_cab_checksum_function():
+    assert FW.cab_checksum(b"") == 0
+    assert FW.cab_checksum(b"\x01\x02\x03") == 0x010203  # tail bytes: first byte highest
+    assert FW.cab_checksum(b"\x01\0\0\0\x02") == 1 ^ 2
+    assert FW.cab_checksum(b"\x78\x56\x34\x12", 0xFFFFFFFF) == 0x12345678 ^ 0xFFFFFFFF
+    assert FW.cab_checksum(b"\x10\x20\x30\x40\x50") == E.csum(b"\x10\x20\x30\x40\x50")
 
 
 def test_cab_lzx_multiple_files_roundtrip():

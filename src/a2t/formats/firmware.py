@@ -249,6 +249,44 @@ def cab_parse(d: bytes):
     return h, folders, files, cfd
 
 
+def cab_checksum(b: bytes, seed: int = 0) -> int:
+    """CFDATA checksum (MS-CAB): XOR of little-endian 32-bit words; the 1-3 tail bytes are packed first-byte-highest."""
+    import array
+    import functools
+    import operator
+    n4 = len(b) & ~3
+    a = array.array("I", b[:n4])
+    if array.array("I", b"\x01\0\0\0")[0] != 1:
+        a.byteswap()
+    c = functools.reduce(operator.xor, a, seed)
+    ul = 0
+    for x in b[n4:]:
+        ul = (ul << 8) | x
+    return c ^ ul
+
+
+def cab_verify_checksums(d: bytes, f: dict, cfd: int) -> dict:
+    """Check every CFDATA checksum of a folder -> {"verified", "mismatched", "absent", "first_bad"}."""
+    p = f["data_offset"]
+    res = {"verified": 0, "mismatched": 0, "absent": 0}
+    for i in range(f["data_blocks"]):
+        if p + 8 > len(d):
+            break
+        csum, cb, ucb = struct.unpack_from("<IHH", d, p)
+        blk = d[p + 8 + cfd:p + 8 + cfd + cb]
+        if len(blk) < cb:
+            break
+        if not csum:
+            res["absent"] += 1
+        elif cab_checksum(d[p + 4:p + 8], cab_checksum(blk)) == csum:
+            res["verified"] += 1
+        else:
+            res["mismatched"] += 1
+            res.setdefault("first_bad", i)
+        p += 8 + cfd + cb
+    return res
+
+
 def cab_folder_data(d: bytes, f: dict, cfd: int, max_out: int):
     """Decompress a stored / MSZIP / LZX folder -> bytes (raises FwError)."""
     p = f["data_offset"]
@@ -316,7 +354,8 @@ class CabConverter:
     name = "Microsoft Cabinet"
     extensions = (".cab",)
     description = ("Cabinet header (size, version, set, chained cabinets, reserves), folders (compression, data blocks), files "
-                   "(name, size, DOS time, attributes); stored, MSZIP and LZX (clean-room decoder) folders decompressed -> "
+                   "(name, size, DOS time, attributes), data block checksums verified; stored, MSZIP and LZX (clean-room decoder) "
+                   "folders decompressed -> "
                    "converted child per file (Quantum listed, data kept raw).")
 
     def sniff(self, head, path):
@@ -337,6 +376,13 @@ class CabConverter:
         cache = {}
         kept_raw = False
         for f in folders:
+            try:
+                f["checksums"] = cab_verify_checksums(data, f, cfd)
+                if f["checksums"]["mismatched"]:
+                    rep.warn(f"folder {f['index']}: {f['checksums']['mismatched']} data block checksum mismatch(es), "
+                             f"first in block {f['checksums']['first_bad']}")
+            except struct.error:
+                pass
             try:
                 cache[f["index"]] = cab_folder_data(data, f, cfd, budget.inflate_cap())
                 budget.charge(len(cache[f["index"]]))

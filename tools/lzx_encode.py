@@ -333,6 +333,18 @@ def encode(data: bytes, window_bits: int = 16, block_size: int = FRAME, kinds=("
     return bw.getvalue(), resets, frames
 
 
+def csum(b, seed=0):
+    import struct
+    c = seed
+    n4 = len(b) & ~3
+    for i in range(0, n4, 4):
+        c ^= struct.unpack_from("<I", b, i)[0]
+    ul = 0
+    for x in b[n4:]:
+        ul = (ul << 8) | x
+    return c ^ ul
+
+
 def cab(files, window_bits=16, **kw):
     """Single-folder LZX cabinet from [(name, bytes)] -> bytes."""
     import struct
@@ -350,7 +362,7 @@ def cab(files, window_bits=16, **kw):
         off += len(b)
     coff = 36 + 8
     data_start = coff + len(ftab)
-    dblob = b"".join(struct.pack("<IHH", 0, len(c), u) + c for c, u in blocks)
+    dblob = b"".join(struct.pack("<IHH", csum(struct.pack("<HH", len(c), u), csum(c)), len(c), u) + c for c, u in blocks)
     total = data_start + len(dblob)
     h = b"MSCF" + struct.pack("<IIIIIBBHHHHH", 0, total, 0, coff, 0, 3, 1, 1, len(files), 0, 0x1234, 0)
     fol = struct.pack("<IHH", data_start, len(blocks), 3 | (window_bits << 8))
