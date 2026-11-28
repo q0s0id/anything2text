@@ -85,14 +85,65 @@ def test_rar5_records():
     assert conv("rar5_zip_in_rar.rar").data["entries"][0]["detected"] == "zip"
 
 
-def test_rar4_compressed_members_listed_and_kept_raw():
+LIB = json.load(open(os.path.join(D, "expected_libarchive.json"), encoding="utf-8"))
+
+
+@pytest.mark.parametrize("name", ["rar_compress_best.rar", "rar_compress_normal.rar", "rar_filter.rar",
+                                  "rar_multi_lzss_blocks.rar", "rar_unicode.rar", "rar3_lowdist_reset.rar",
+                                  "rar_filter_incomplete_block.rar"])
+def test_rar29_decompression(name):
+    """RAR 2.9 LZ / PPMd / filters: CRC32 ok and bytes identical to libarchive's (where libarchive decodes them:
+    it fails on lowdist_reset and returns nothing for filter_incomplete_block; there the CRC32 is the check)."""
+    rep = conv(name)
+    assert not rep.errors, rep.errors
+    files = [e for e in rep.data["entries"] if not e.get("directory") and not e.get("service")]
+    comp = [e for e in files if e.get("decompressed")]
+    assert comp and all(e["crc_ok"] for e in comp), [(e["name"], e.get("note")) for e in files]
+    assert rep.summary["not_decoded"] == 0 and "crc_failures" not in rep.summary
+    got = {e["name"]: rep.children[e["child"]].source["sha256"] for e in files if e.get("child") is not None}
+    for n, h in LIB.get(name, {}).items():
+        assert got[n] == h, n
+
+
+def test_rar29_decoder_details():
+    rep = conv("rar_filter.rar")
+    dec = rep.data["entries"][0]["decoder"]
+    assert dec["filters"] == {"E8E9": 1, "DELTA": 6} and dec["lz_blocks"] == 5
+    rep = conv("rar_compress_best.rar")
+    dec = [e for e in rep.data["entries"] if e.get("decoder")][0]["decoder"]
+    assert dec["ppm_blocks"] == 1 and dec["ppm_order"] == 8 and dec["ppm_memory_mb"] == 25
+    rep = conv("rar_filter_incomplete_block.rar")
+    dec = rep.data["entries"][0]["decoder"]
+    assert dec["ppm_blocks"] == 1 and dec["lz_blocks"] == 1 and dec["filters"] == {"DELTA": 1}
+
+
+def test_rar4_member_that_fails_keeps_packed_bytes(monkeypatch):
+    from a2t import rar3unpack
+
+    def broken(self, *a, **k):
+        raise rar3unpack.Rar3Error("simulated")
+    monkeypatch.setattr(rar3unpack.Rar3Unpacker, "unpack", broken)
     rep = conv("rar_compress_best.rar")
     comp = [e for e in rep.data["entries"] if e.get("decoded") is False]
-    assert comp and all("not implemented" in e["note"] for e in comp)
+    assert comp and all("does not decode" in e["note"] for e in comp)
     for e in comp:
         blob = [b for b in rep.unparsed if b.label and b.label.startswith(e["name"] + ":")][0]
         assert len(blob.data) == e["packed_size"]
     assert rep.summary["not_decoded"] == len(comp)
+
+
+def test_rar29_damaged_data_is_contained():
+    raw = open(os.path.join(D, "rar_filter.rar"), "rb").read()
+    rnd = random.Random(29)
+    for _ in range(12):
+        b = bytearray(raw)
+        for _ in range(3):
+            b[rnd.randrange(200, len(b) - 20)] ^= 1 << rnd.randrange(8)
+        rep = convert_bytes(bytes(b), "damaged.rar", Options())
+        e = rep.data["entries"][0]
+        assert e.get("crc_ok") is False or e.get("decoded") is False
+    rep = conv("rar_ppmd_use_after_free.rar")  # libarchive fuzz case: malformed headers + PPMd data
+    assert rep.format_id == "rar"
 
 
 @pytest.mark.parametrize("name,files", [("rar5_compressed.rar", 1), ("rar5_solid.rar", 7), ("rar5_win32.rar", 7),

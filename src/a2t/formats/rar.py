@@ -8,8 +8,9 @@ locators and the end-of-archive record.
 Data: stored members (method 0 / "m0") are converted as children with their CRC32 verified; RAR 5 stored members that
 are AES-256 encrypted are decrypted with --password (PBKDF2-HMAC-SHA256 key, password check value verified), and so
 are RAR 5 archives with encrypted headers (file names). RAR 5 compressed members (algorithm 0, solid or not, AES
-encrypted too) are decompressed by ``a2t.rar5unpack``; RAR 1.5 - 4.x compression (LZ + PPMd + VM filters) and the
-RAR 7 large-dictionary algorithm are not decoded: such members are listed with their packed bytes kept raw.
+encrypted too) are decompressed by ``a2t.rar5unpack``, RAR 2.9 / 3.x / 4.x members (LZ + PPMd + VM standard filters,
+solid too) by ``a2t.rar3unpack``; the RAR 1.5 / 2.0 algorithms and the RAR 7 large-dictionary algorithm are not
+decoded: such members are listed with their packed bytes kept raw.
 
 Layouts from RARLAB's published format descriptions ("RAR 5.0 archive format" and the RAR 1.5 - 4.x technote)."""
 from __future__ import annotations
@@ -232,7 +233,7 @@ def _file4(d, p, flags, size, typ):
         name = raw.decode("cp437" if host in (0, 2) else "utf-8", "replace") if raw.isascii() is False else raw.decode("ascii")
     hostn = HOST4.get(host, f"host {host}")
     f = {"name": name.replace("\\", "/"), "packed_size": packed, "size": unp, "host_os": hostn, "crc32": f"{fcrc:08x}",
-         "_crc": fcrc, "mtime": _dos_time(ftime), "version_needed": f"{ver // 10}.{ver % 10}",
+         "_crc": fcrc, "mtime": _dos_time(ftime), "version_needed": f"{ver // 10}.{ver % 10}", "_unp_ver": ver,
          "method": METHOD4.get(meth, f"0x{meth:02x}"), "stored": meth == 0x30, "attributes": _attrs(attr, hostn),
          "directory": (flags & 0xE0) == 0xE0 or bool(attr & 0x10 and host in (0, 2)) or
          (host == 3 and (attr & 0xF000) == 0x4000)}
@@ -671,7 +672,7 @@ class RarConverter:
     description = ("RAR 1.5 - 4.x and RAR 5 / 7: block headers with CRCs, archive flags, every file / service record "
                    "(names, sizes, times, attributes, hashes, method, dictionary, encryption, links, owner), stored "
                    "members converted as children, RAR 5 compressed members decompressed (AES with --password, encrypted "
-                   "headers too); RAR 4 compressed data listed, kept raw.")
+                   "headers too), RAR 2.9 - 4.x compressed members decompressed (LZ, PPMd, VM filters).")
 
     def sniff(self, head, path):
         return 0.95 if head[:7] == SIG4 or head[:8] == SIG5 else 0.0
@@ -707,6 +708,40 @@ class RarConverter:
         budget.charge(len(body))
         return body, None, unp
 
+    @staticmethod
+    def _unpack4(f, raw, unp, rep):
+        """RAR 1.5 - 4.x compressed member -> (body or None, note, decoder state for the next solid member)."""
+        from .. import budget
+        from ..rar3unpack import Rar3Error, Rar3Unpacker
+        ver = f.get("_unp_ver")
+        if ver not in (29, 36):
+            return None, f"compressed with the RAR {ver // 10}.{ver % 10} algorithm (not supported yet)", None
+        solid = bool(f.get("solid"))
+        if solid and unp is None:
+            return None, "solid member whose preceding members could not be decoded", None
+        size = f.get("size") or 0
+        cap = budget.inflate_cap(floor=size)
+        if size > cap:
+            budget.note(rep, "decompressed bytes per stream / per conversion", cap, member=f["name"], kept="packed bytes")
+            return None, "decompression budget exceeded", None
+        if not solid or unp is None:
+            unp = Rar3Unpacker((f.get("dictionary_kb") or 4096) * 1024)
+        try:
+            body = unp.unpack(raw, size, solid=solid)
+        except (Rar3Error, ValueError, IndexError, ZeroDivisionError, MemoryError) as ex:
+            return None, f"RAR 2.9 data does not decode: {ex}", None
+        budget.charge(len(body))
+        if len(body) < size:
+            return None, f"RAR 2.9 data ended after {len(body)} of {size} bytes", None
+        st = unp.stats
+        f["_unpack_stats"] = {"lz_blocks": st["lz_blocks"], "ppm_blocks": st["ppm_blocks"]}
+        if st.get("ppm_order"):
+            f["_unpack_stats"]["ppm_order"] = st["ppm_order"]
+            f["_unpack_stats"]["ppm_memory_mb"] = st["ppm_memory_mb"]
+        if st["filters"]:
+            f["_unpack_stats"]["filters"] = dict(st["filters"])
+        return body, None, unp
+
     def convert(self, data, path, opts) -> Report:
         rep = Report(self.id, self.name)
         pws = [p for p in (getattr(opts, "passwords", ()) or ()) if p]
@@ -736,6 +771,7 @@ class RarConverter:
         n_child = 0
         undecoded = 0
         unp = None  # RAR 5 decoder state (carries over between solid members)
+        unp3 = None  # RAR 2.9 decoder state (same)
         for f in info["files"]:
             raw = f["_raw"] if "_raw" in f else data[f["data_offset"]:f["data_offset"] + f["packed_size"]]
             e = {k: v for k, v in f.items() if not k.startswith("_") and k != "encryption"}
@@ -755,8 +791,9 @@ class RarConverter:
             elif f.get("encrypted") and fmt != "RAR 5":
                 note = "encrypted (RAR 3.x AES-128 not attempted)"
             elif not f["stored"] and fmt != "RAR 5":
-                note = f"compressed ({f['method']}); RAR 1.5 - 4.x decompression is not implemented"
-                unp = None
+                body, note, unp3 = self._unpack4(f, raw, unp3, rep)
+                if body is not None and f.get("_unpack_stats"):
+                    e["decoder"] = f["_unpack_stats"]
             elif not f["stored"]:
                 body, note, unp = self._unpack5(f, e, raw, pws, unp, rep)
             elif "encryption" in f:

@@ -1,5 +1,7 @@
 """Cross-check the RAR converter against `7z l -slt` (7-Zip's RAR handler): per entry name, size, packed size,
-CRC32, mtime (to the second), directory flag; stored members' bytes against `7z x`.
+CRC32, mtime (to the second), directory flag; stored members' bytes against `7z x`. Debian's 7z has no RAR codec,
+so decoded (compressed) members are compared with libarchive (libarchive.so.13 via ctypes, when installed): it decodes
+RAR 1.5 - 4.x (LZ, PPMd, filters) and RAR 5, but not RAR 3.x encryption.
 
     python3 tools/crosscheck_rar.py ARCHIVE.rar [...] [--password PW]
 """
@@ -42,6 +44,50 @@ def seven_list(path, pw):
     return items
 
 
+def libarchive_entries(path):
+    """{name: bytes} of the members libarchive extracts without error (None when libarchive is not installed)."""
+    import ctypes
+    import ctypes.util
+    try:
+        la = ctypes.CDLL(ctypes.util.find_library("archive") or "libarchive.so.13")
+    except OSError:
+        return None
+    vp = ctypes.c_void_p
+    la.archive_read_new.restype = vp
+    for fn in ("archive_read_support_format_all", "archive_read_support_filter_all", "archive_read_free"):
+        getattr(la, fn).argtypes = [vp]
+    la.archive_read_open_filename.argtypes = [vp, ctypes.c_char_p, ctypes.c_size_t]
+    la.archive_read_next_header.argtypes = [vp, ctypes.POINTER(vp)]
+    la.archive_entry_pathname.restype = ctypes.c_char_p
+    la.archive_entry_pathname.argtypes = [vp]
+    la.archive_read_data.argtypes = [vp, vp, ctypes.c_size_t]
+    la.archive_read_data.restype = ctypes.c_ssize_t
+    a = la.archive_read_new()
+    la.archive_read_support_format_all(a)
+    la.archive_read_support_filter_all(a)
+    out = {}
+    if la.archive_read_open_filename(a, path.encode(), 65536):
+        la.archive_read_free(a)
+        return out
+    e = vp()
+    buf = ctypes.create_string_buffer(1 << 16)
+    while la.archive_read_next_header(a, ctypes.byref(e)) in (0, -20):
+        name = la.archive_entry_pathname(e)
+        chunks, ok = [], True
+        while True:
+            n = la.archive_read_data(a, buf, 1 << 16)
+            if n < 0:
+                ok = False
+                break
+            if n == 0:
+                break
+            chunks.append(buf.raw[:n])
+        if ok and name:
+            out[name.decode("utf-8", "replace")] = b"".join(chunks)
+    la.archive_read_free(a)
+    return out
+
+
 def check(path, pw=None, verbose=True):
     from a2t.core import Options
     from a2t.registry import convert_bytes
@@ -75,10 +121,17 @@ def check(path, pw=None, verbose=True):
         unsupported = {line.split(" : ", 1)[1].strip() for line in (r.stdout + r.stderr).splitlines()
                        if "Unsupported Method : " in line}  # 7-Zip builds without the RAR codec
         skipped = 0
+        lib = libarchive_entries(path) if unsupported else None
+        via_lib = 0
         for e in ours:
             if e.get("child") is None:
                 continue
             if e["name"] in unsupported:
+                if lib and e["name"] in lib:
+                    via_lib += 1
+                    if hashlib.sha256(lib[e["name"]]).hexdigest() != rep.children[e["child"]].source["sha256"]:
+                        diffs.append(f"{e['name']}: decoded bytes differ from libarchive")
+                    continue
                 skipped += 1
                 continue
             p = os.path.join(tmp, e["name"])
@@ -91,6 +144,7 @@ def check(path, pw=None, verbose=True):
     if verbose:
         print(f"{'OK  ' if not diffs else 'DIFF'} {os.path.basename(path)}: {len(ours)} entries, "
               f"{sum(1 for e in ours if e.get('child') is not None)} converted"
+              + (f", {via_lib} compared with libarchive" if via_lib else "")
               + (f", {skipped} not comparable (this 7z has no RAR decoder; CRC32 / BLAKE2sp checked instead)" if skipped else ""))
         for d in diffs[:10]:
             print("    ", d)
