@@ -11,8 +11,12 @@ are RAR 5 archives with encrypted headers (file names). RAR 5 compressed members
 encrypted too) are decompressed by ``a2t.rar5unpack``, RAR 2.9 / 3.x / 4.x members (LZ + PPMd + VM standard filters,
 solid too) by ``a2t.rar3unpack``, RAR 3.x / 4.x AES-128 members and encrypted headers are decrypted with --password
 (SHA-1 key schedule, 2^18 rounds; RAR has no password check value, so the password whose output passes the CRC32 is
-the right one); the RAR 1.5 / 2.0 algorithms and the RAR 7 large-dictionary algorithm are not
-decoded: such members are listed with their packed bytes kept raw.
+the right one). RAR 1.5 members (unpack version 15, solid via the archive flag) are decompressed by
+``a2t.rar15unpack``, RAR 2.0 members (versions 20 / 26: LZ + multimedia / audio blocks, solid too) by
+``a2t.rar2unpack``; the RAR 1.5 and RAR 2.0 ciphers are decrypted with --password (``a2t.rar15unpack``,
+``a2t.rar20crypt``; CRC32 decides). RAR 1.5 - 2.x comments embedded in the archive / file headers are decoded.
+The RAR 1.3 cipher and the RAR 7 large-dictionary algorithm are not decoded: such members are listed with their
+packed bytes kept raw.
 
 Layouts from RARLAB's published format descriptions ("RAR 5.0 archive format" and the RAR 1.5 - 4.x technote)."""
 from __future__ import annotations
@@ -211,6 +215,16 @@ def _decrypt_header4(d, p, passwords):
     return None
 
 
+def _old_comment(hdr: bytes, q: int):
+    """RAR 1.5 - 2.x comment block embedded in an archive / file header: CRC, 0x75, flags, size, unpacked size,
+    unpack version, method, CRC16 of the text, then the (usually compressed) comment."""
+    if q + 13 > len(hdr) or hdr[q + 2] != 0x75:
+        return {"damaged": True}
+    csize, usize, ver, meth, ccrc = struct.unpack_from("<HHBBH", hdr, q + 5)
+    return {"unpacked_size": usize, "version_needed": f"{ver // 10}.{ver % 10}", "method": METHOD4.get(meth, f"0x{meth:02x}"),
+            "_ver": ver, "_stored": meth == 0x30, "_crc16": ccrc, "_data": bytes(hdr[q + 13:q + csize])}
+
+
 def parse4(d: bytes, start: int, passwords=()):
     blocks, files, arch = [], [], {}
     p = start + 7
@@ -241,6 +255,19 @@ def parse4(d: bytes, start: int, passwords=()):
         add = struct.unpack_from("<I", buf, hp + 7)[0] if flags & 0x8000 and size >= 11 else 0
         hdr = buf[hp:hp + size]
         calc = zlib.crc32(hdr[2:]) & 0xFFFF
+        old_comment = None
+        if typ == 0x73 and flags & 2 and size > 13:
+            # RAR 1.5 - 2.x: the archive comment is embedded in the header; the CRC covers the fixed part only
+            calc = zlib.crc32(hdr[2:13]) & 0xFFFF
+            old_comment = _old_comment(hdr, 13)
+        elif typ == 0x74 and flags & 8 and size >= 32:
+            nsize = struct.unpack_from("<H", hdr, 26)[0]
+            q = 32 + nsize + (8 if flags & 0x100 else 0)
+            if q < size:  # RAR 1.5 - 2.x file comment after the name, outside the CRC
+                calc = zlib.crc32(hdr[2:q]) & 0xFFFF
+                old_comment = _old_comment(hdr, q)
+        elif typ == 0x77 and hp + size + add <= len(buf):
+            calc = zlib.crc32(buf[hp + 2:hp + size + add]) & 0xFFFF  # old subblocks: CRC over header + data
         if henc is None:
             data_start = p + size
         b = {"offset": p, "type": TYPE4.get(typ, f"0x{typ:02x}"), "flags": f"0x{flags:04x}", "header_size": size,
@@ -256,6 +283,8 @@ def parse4(d: bytes, start: int, passwords=()):
                     "solid": bool(flags & 8), "new_volume_naming": bool(flags & 0x10), "authenticity": bool(flags & 0x20),
                     "recovery_record": bool(flags & 0x40), "headers_encrypted": bool(flags & 0x80),
                     "first_volume": bool(flags & 0x100)}
+            if old_comment:
+                arch["old_comment"] = old_comment
             blocks.append(b)
             p = data_start
             if flags & 0x80 and henc is None:
@@ -267,6 +296,8 @@ def parse4(d: bytes, start: int, passwords=()):
             if calc != crc:
                 problems.append(f"{'file' if typ == 0x74 else 'service'} header at {p} ({f.get('name')}): CRC mismatch")
             f["data_offset"] = data_start
+            if old_comment:
+                f["old_comment"] = old_comment
             add = f["packed_size"]
             b["data_size"] = add
             if typ == 0x74:
@@ -275,6 +306,16 @@ def parse4(d: bytes, start: int, passwords=()):
                 b["service"] = f.get("name")
                 f["service"] = True
                 files.append(f)
+        if typ == 0x77 and size >= 13:
+            sub = struct.unpack_from("<H", buf, hp + 11)[0]
+            b["subtype"] = f"0x{sub:04x}"
+            if sub == 0x101 and size >= 18:  # UO_HEAD: Unix owner of the preceding file
+                on, gn = struct.unpack_from("<HH", buf, hp + 14)
+                own = d[data_start:data_start + on + gn] if henc is None else b""
+                if len(own) == on + gn:
+                    b["unix_owner"] = {"user": own[:on].decode("utf-8", "replace"), "group": own[on:].decode("utf-8", "replace")}
+                    if files:
+                        files[-1]["unix_owner"] = b["unix_owner"]
         blocks.append(b)
         if typ == 0x7B:
             end_seen = True
@@ -307,7 +348,7 @@ def _file4(d, p, flags, size, typ):
         name = raw.decode("cp437" if host in (0, 2) else "utf-8", "replace") if raw.isascii() is False else raw.decode("ascii")
     hostn = HOST4.get(host, f"host {host}")
     f = {"name": name.replace("\\", "/"), "packed_size": packed, "size": unp, "host_os": hostn, "crc32": f"{fcrc:08x}",
-         "_crc": fcrc, "mtime": _dos_time(ftime), "version_needed": f"{ver // 10}.{ver % 10}", "_unp_ver": ver,
+         "_crc": fcrc, "_flags": flags, "mtime": _dos_time(ftime), "version_needed": f"{ver // 10}.{ver % 10}", "_unp_ver": ver,
          "method": METHOD4.get(meth, f"0x{meth:02x}"), "stored": meth == 0x30, "attributes": _attrs(attr, hostn),
          "directory": (flags & 0xE0) == 0xE0 or bool(attr & 0x10 and host in (0, 2)) or
          (host == 3 and (attr & 0xF000) == 0x4000)}
@@ -746,7 +787,9 @@ class RarConverter:
     description = ("RAR 1.5 - 4.x and RAR 5 / 7: block headers with CRCs, archive flags, every file / service record "
                    "(names, sizes, times, attributes, hashes, method, dictionary, encryption, links, owner), stored "
                    "members converted as children, RAR 5 compressed members decompressed (AES with --password, encrypted "
-                   "headers too), RAR 2.9 - 4.x compressed members decompressed (LZ, PPMd, VM filters), RAR 3.x / 4.x AES-128 with --password.")
+                   "headers too), RAR 1.5, 2.0 and 2.9 - 4.x compressed members decompressed (LZ, audio, PPMd, VM filters), RAR 1.5 / 2.0 ciphers and "
+                   "RAR 3.x / 4.x AES-128 with --password, RAR 1.5 - 2.x embedded comments.")
+    CRYPT20_LIMIT = 4 << 20  # the pure-Python RAR 2.0 cipher runs at roughly 0.4 MB/s (RAR 1.5 cipher: same budget)
 
     def sniff(self, head, path):
         return 0.95 if head[:7] == SIG4 or head[:8] == SIG5 else 0.0
@@ -787,11 +830,14 @@ class RarConverter:
         """RAR 1.5 - 4.x compressed member -> (body or None, note, decoder state for the next solid member)."""
         from .. import budget
         from ..rar3unpack import Rar3Error, Rar3Unpacker
+        from ..rar2unpack import Rar2Error, Rar2Unpacker
+        from ..rar15unpack import Rar15Error, Rar15Unpacker
         ver = f.get("_unp_ver")
-        if ver not in (29, 36):
+        if ver not in (15, 20, 26, 29, 36):
             return None, f"compressed with the RAR {ver // 10}.{ver % 10} algorithm (not supported yet)", None
+        algo = Rar15Unpacker if ver == 15 else Rar2Unpacker if ver in (20, 26) else Rar3Unpacker
         solid = bool(f.get("solid"))
-        if solid and unp is None:
+        if solid and (unp is None or not isinstance(unp, algo)):
             return None, "solid member whose preceding members could not be decoded", None
         size = f.get("size") or 0
         cap = budget.inflate_cap(floor=size)
@@ -799,15 +845,20 @@ class RarConverter:
             budget.note(rep, "decompressed bytes per stream / per conversion", cap, member=f["name"], kept="packed bytes")
             return None, "decompression budget exceeded", None
         if not solid or unp is None:
-            unp = Rar3Unpacker((f.get("dictionary_kb") or 4096) * 1024)
+            unp = Rar15Unpacker((f.get("dictionary_kb") or 64) * 1024) if algo is Rar15Unpacker else Rar2Unpacker() \
+                if algo is Rar2Unpacker else Rar3Unpacker((f.get("dictionary_kb") or 4096) * 1024)
+        an = {Rar15Unpacker: "RAR 1.5", Rar2Unpacker: "RAR 2.0"}.get(algo, "RAR 2.9")
         try:
             body = unp.unpack(raw, size, solid=solid)
-        except (Rar3Error, ValueError, IndexError, ZeroDivisionError, MemoryError) as ex:
-            return None, f"RAR 2.9 data does not decode: {ex}", None
+        except (Rar3Error, Rar2Error, Rar15Error, ValueError, IndexError, ZeroDivisionError, MemoryError) as ex:
+            return None, f"{an} data does not decode: {ex}", None
         budget.charge(len(body))
         if len(body) < size:
-            return None, f"RAR 2.9 data ended after {len(body)} of {size} bytes", None
+            return None, f"{an} data ended after {len(body)} of {size} bytes", None
         st = unp.stats
+        if algo is not Rar3Unpacker:
+            f["_unpack_stats"] = dict(st)
+            return body, None, unp
         f["_unpack_stats"] = {"lz_blocks": st["lz_blocks"], "ppm_blocks": st["ppm_blocks"]}
         if st.get("ppm_order"):
             f["_unpack_stats"]["ppm_order"] = st["ppm_order"]
@@ -817,24 +868,36 @@ class RarConverter:
         return body, None, unp
 
     def _decrypt4(self, f, raw, pws, unp, rep):
-        """RAR 2.9 - 4.x AES-128 member -> (body or None, note, solid decoder state, password status). RAR has no
+        """RAR 1.5 / 2.0 cipher / RAR 2.9 - 4.x AES-128 member -> (body or None, note, solid decoder state, password status). RAR has no
         password check value: the password whose output passes the CRC32 is the right one."""
         import copy
         from .. import aes
         ver = f.get("_unp_ver") or 0
-        if ver < 29:
-            return None, "encrypted with the RAR 1.5 / 2.0 cipher (not supported)", None, "not tried"
+        if ver < 15:
+            return None, "encrypted with the RAR 1.3 cipher (not supported)", None, "not tried"
         if not pws:
             return None, "encrypted (password not given)", None, "not given"
+        if ver < 29 and len(raw) > self.CRYPT20_LIMIT:
+            return None, f"encrypted with the RAR {ver // 10}.{ver % 10} cipher; member over the pure-Python decryption budget", None, \
+                "not tried"
         salt = bytes.fromhex(f.get("salt") or "")
-        data = bytes(raw[:len(raw) // 16 * 16])
+        data = bytes(raw if ver < 20 else raw[:len(raw) // 16 * 16])  # the RAR 1.5 cipher is a byte stream
         tried = 0
         for pw in pws:
-            kv = rar3_key(pw, salt)
-            if kv is None:
-                continue
-            tried += 1
-            plain = aes.cbc_decrypt(kv[0], kv[1], data) if data else b""
+            if ver < 20:
+                from ..rar15unpack import rar15_decrypt
+                tried += 1
+                plain = rar15_decrypt(pw, data)
+            elif ver < 29:
+                from ..rar20crypt import Rar20Cipher
+                tried += 1
+                plain = Rar20Cipher(pw).decrypt(data)
+            else:
+                kv = rar3_key(pw, salt)
+                if kv is None:
+                    continue
+                tried += 1
+                plain = aes.cbc_decrypt(kv[0], kv[1], data) if data else b""
             if f["stored"]:
                 body = plain[:f["size"]]
                 if zlib.crc32(body) == f["_crc"]:
@@ -849,6 +912,38 @@ class RarConverter:
         if not tried:
             return None, "encrypted (passwords over 28 characters are not supported)", None, "not tried"
         return None, "encrypted (password wrong)", None, "wrong"
+
+    @staticmethod
+    def _old_comment_view(c):
+        """Decode a RAR 1.5 - 2.x embedded comment -> the JSON view (text when it decodes and its CRC16 matches)."""
+        if not c:
+            return None
+        v = {k: x for k, x in c.items() if not k.startswith("_")}
+        if c.get("damaged"):
+            return v
+        raw, text = c["_data"], None
+        try:
+            if c["_stored"]:
+                text = raw[:c["unpacked_size"]]
+            elif c["_ver"] == 15:
+                from ..rar15unpack import Rar15Unpacker
+                text = Rar15Unpacker().unpack(raw, c["unpacked_size"])
+            elif c["_ver"] in (20, 26):
+                from ..rar2unpack import Rar2Unpacker
+                text = Rar2Unpacker().unpack(raw, c["unpacked_size"])
+            elif c["_ver"] in (29, 36):
+                from ..rar3unpack import Rar3Unpacker
+                text = Rar3Unpacker().unpack(raw, c["unpacked_size"])
+            else:
+                v["note"] = f"compressed with the RAR {v['version_needed']} algorithm (not supported yet)"
+        except ValueError as ex:
+            v["note"] = f"does not decode: {ex}"
+        if text is not None:
+            v["crc_ok"] = zlib.crc32(text) & 0xFFFF == c["_crc16"]
+            v["text"] = text.decode("cp437" if not text.isascii() else "ascii", "replace")
+        else:
+            v["packed_hex"] = raw[:512].hex()
+        return v
 
     def convert(self, data, path, opts) -> Report:
         rep = Report(self.id, self.name)
@@ -880,9 +975,22 @@ class RarConverter:
         undecoded = 0
         unp = None  # RAR 5 decoder state (carries over between solid members)
         unp3 = None  # RAR 2.9 decoder state (same)
+        if fmt != "RAR 5" and info["archive"].get("solid"):
+            # RAR 1.5 members carry no per-file solid flag: every file after the first continues the stream
+            first = True
+            for f in info["files"]:
+                if f.get("service") or f.get("directory"):
+                    continue
+                if not first and f.get("_unp_ver") == 15:
+                    f["solid"] = True
+                first = False
         for f in info["files"]:
             raw = f["_raw"] if "_raw" in f else data[f["data_offset"]:f["data_offset"] + f["packed_size"]]
-            e = {k: v for k, v in f.items() if not k.startswith("_") and k != "encryption"}
+            e = {k: v for k, v in f.items() if not k.startswith("_") and k not in ("encryption", "old_comment")}
+            if f.get("old_comment"):
+                e["comment_block"] = self._old_comment_view(f["old_comment"])
+                if "text" in e["comment_block"]:
+                    e["comment"] = e["comment_block"]["text"]
             if "encryption" in f:
                 e["encryption"] = {k: v for k, v in f["encryption"].items() if not k.startswith("_")}
             if len(raw) < f["packed_size"]:
@@ -969,8 +1077,16 @@ class RarConverter:
             if tail.strip(b"\0"):
                 rep.warn(f"{len(tail)} byte(s) after the RAR end")
             rep.unparsed.append(Blob(tail, end, "bytes after the RAR archive"))
+        # written by RAR 1.5 - 2.x: no RAR 2.9+ algorithm, no service blocks, no Unicode name / salt / extended time
+        old_format = fmt != "RAR 5" and info["files"] and all(
+            (f.get("_unp_ver") or 0) < 29 and not f.get("service") and not (f.get("_flags") or 0) & 0x1600
+            for f in info["files"])
         if not info["end_seen"] and not locked:
-            rep.warn("no end-of-archive block (truncated archive or a volume)")
+            if old_format and end >= len(data) and not info.get("problems") and not info["archive"].get("volume"):
+                # RAR 1.5 - 2.x writers end the archive after the last file block (no ENDARC block)
+                info["archive"]["end_block"] = "none (RAR 1.5 - 2.x archives end after the last file block)"
+            else:
+                rep.warn("no end-of-archive block (truncated archive or a volume)")
         if crc_bad:
             rep.warn(f"{crc_bad} member(s) fail their CRC32 / BLAKE2sp check")
         if undecoded:
@@ -979,7 +1095,10 @@ class RarConverter:
             rep.warn(f"{'RAR 5' if fmt == 'RAR 5' else 'RAR 3.x / 4.x'} headers are encrypted (file names too); "
                      f"password {he['password']}" + ("; give it with --password" if he["password"] == "not given" else ""))
             rep.unparsed.append(Blob(data[info["end"]:], info["end"], "encrypted RAR headers + data"))
-        rep.data = {"format": fmt, "archive": info["archive"], "header_encryption": he, "volumes": volumes,
+        arch = dict(info["archive"])
+        if arch.get("old_comment"):
+            arch["comment_block"] = self._old_comment_view(arch.pop("old_comment"))
+        rep.data = {"format": fmt, "archive": arch, "header_encryption": he, "volumes": volumes,
                     "blocks": info["blocks"], "entries": entries}
         files = [e for e in entries if not e.get("service")]
         rep.summary = {"container": "rar", "format": fmt, "files": sum(1 for e in files if not e.get("directory")),
@@ -998,7 +1117,9 @@ class RarConverter:
             rep.summary["encrypted_members"] = sum(1 for e in files if e.get("encryption") or e.get("encrypted"))
         if crc_bad:
             rep.summary["crc_failures"] = crc_bad
-        comments = [e["comment"] for e in entries if e.get("comment")]
+        comments = [e["comment"] for e in entries if e.get("comment") and e.get("service")]
+        if (arch.get("comment_block") or {}).get("text"):
+            comments.insert(0, arch["comment_block"]["text"])
         if comments:
             rep.summary["comment"] = comments[0][:2000]
         rows = [{"name": e["name"], "type": "dir" if e.get("directory") else ("service" if e.get("service") else "file"),
