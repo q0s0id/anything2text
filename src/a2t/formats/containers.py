@@ -1123,7 +1123,9 @@ class JpegConverter:
     id = "jpeg"
     name = "JPEG image"
     extensions = (".jpg", ".jpeg", ".jpe", ".jfif")
-    description = "Every marker segment, frame header (size, components, sampling), JFIF/Exif (incl. GPS)/comments; scan data kept raw."
+    description = ("Every marker segment, frame header (size, components, sampling), JFIF/Exif (incl. GPS)/comments; "
+                   "baseline / progressive pixels decoded in pure Python (identical to libjpeg-turbo) -> colour stats + "
+                   "ASCII preview; scan data kept raw.")
 
     def sniff(self, head, path):
         return 1.0 if head[:3] == b"\xff\xd8\xff" else 0.0
@@ -1190,7 +1192,9 @@ class JpegConverter:
                 p = q
         if p < len(data):
             rep.unparsed.append(Blob(data[p:], p, "bytes after EOI"))
-        rep.data = {"frame": frame, "segments": segs, "exif": exif, "comments": comments, "raw": Blob(data, 0, "whole file")}
+        image = _jpeg_pixels(data, frame, rep)
+        rep.data = {"frame": frame, "segments": segs, "exif": exif, "comments": comments, "image": image,
+                    "raw": Blob(data, 0, "whole file")}
         rep.summary = {"size": f"{frame['width']}×{frame['height']}" if frame else None, "process": frame and frame["process"],
                        "components": frame and len(frame["components"]), "exif": {k: exif[k] for k in ("Make", "Model", "DateTimeOriginal", "Orientation") if k in exif},
                        "comments": comments, "segments": len(segs)}
@@ -1198,8 +1202,39 @@ class JpegConverter:
                                                          "decoded": str(s.get("decoded", ""))[:300]} for s in segs], opts)))
         if exif:
             rep.markdown_sections.append(("Exif", table([{"tag": k, "value": v} for k, v in exif.items()], opts)))
+        if image.get("ascii_preview"):
+            rep.markdown_sections.append(("Preview", f"Decoded as {image['decoded_as']}. Top colours: "
+                                          + ", ".join(f"{c['rgba']} ({c['share']:.0%})" for c in image["top_colors"][:6])
+                                          + f"\n\n```text\n{image['ascii_preview']}\n```"))
+        elif image.get("note"):
+            rep.markdown_sections.append(("Preview", esc(image["note"])))
         rep._md_skip_full = True
         return rep
+
+
+def _jpeg_pixels(data: bytes, frame, rep) -> dict:
+    """Pixel stats + ASCII preview through the pure-Python decoder (a2t.jpegdec, identical to libjpeg-turbo's output);
+    images over its budget or in undecoded processes get a note instead (the file stays raw in `raw` either way)."""
+    from .. import jpegdec
+    if not frame:
+        return {"note": "no frame header: pixels not decoded"}
+    w, h = frame["width"], frame["height"]
+    if w * h > jpegdec.MAX_PIXELS:
+        return {"note": f"pixel preview skipped: {w}x{h} is over the pure-Python JPEG decode budget "
+                        f"({jpegdec.MAX_PIXELS} pixels)"}
+    try:
+        dec = jpegdec.Decoder(data)
+        w, h, mode, px = dec.decode()
+    except jpegdec.JpegError as ex:
+        return {"note": f"pixels not decoded: {ex}"}
+    except Exception as ex:  # damaged data the decoder did not anticipate
+        rep.warn(f"JPEG pixel decode failed: {type(ex).__name__}: {ex}")
+        return {"note": f"pixels not decoded: {type(ex).__name__}: {ex}"}
+    for n in dict.fromkeys(dec.notes):
+        rep.warn(f"JPEG pixels: {n}")
+    image = {"decoded_as": {"L": "grayscale", "RGB": "RGB", "CMYK": "CMYK (shown as RGB without ICC)"}[mode]}
+    image.update(stats_and_preview(w, h, jpegdec.to_rgba(w, h, mode, px)))
+    return image
 
 
 # ------------------------------------------------------------------ RIFF

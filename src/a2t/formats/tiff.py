@@ -7,7 +7,7 @@ import struct
 import zlib
 from array import array
 
-from .. import ccitt, zstd
+from .. import ccitt, jpegdec, zstd
 from ..core import Blob, Report
 from ..imaging import encode_png_rgba, stats_and_preview
 from ..registry import register
@@ -179,7 +179,7 @@ class Tiff:
                 voff = self.u("Q" if self.big else "I", vfield)[0]
             vb = d[self.base + voff:self.base + voff + size]
             full = self.value(typ, cnt, vb)
-            raw[tag] = (typ, cnt, full)
+            raw[tag] = (typ, cnt, full, vb)  # vb: the value's bytes (UNDEFINED values are shown as capped hex)
             ent = {"tag": tag, "name": names.get(tag, f"0x{tag:04X}"), "type": TYPES.get(typ, (f"type {typ}",))[0],
                    "count": cnt}
             if size > inline:
@@ -241,7 +241,7 @@ def decode_samples(t: Tiff, raw: dict, notes: dict | None = None):
     spp, bps = g(277, 1), _ints(g(258, 1))
     pred, planar = g(317, 1), g(284, 1)
     fmt = _ints(g(339, 1))[0]
-    if comp not in (1, 2, 3, 4, 5, 8, 32946, 32773, 50000):
+    if comp not in (1, 2, 3, 4, 5, 7, 8, 32946, 32773, 50000):
         raise ValueError(f"compression {COMPRESSION.get(comp, comp)} not decoded")
     if comp in (2, 3, 4) and (spp != 1 or _ints(g(258, 1)) != [1]):
         raise ValueError(f"{COMPRESSION[comp]} with {spp} samples of {g(258, 1)} bits (bilevel only)")
@@ -251,7 +251,10 @@ def decode_samples(t: Tiff, raw: dict, notes: dict | None = None):
     if any(b != bits for b in bps) or (bits, fmt) not in ((1, 1), (2, 1), (4, 1), (8, 1), (8, 2), (16, 1), (16, 2),
                                                           (32, 1), (32, 2), (32, 3), (64, 3)):
         raise ValueError(f"bits per sample {bps} (sample format {fmt}) not decoded")
-    if phot not in (0, 1, 2, 3, 5) or (phot == 2 and spp < 3) or (phot == 5 and (spp < 4 or g(332, 1) != 1)):
+    if comp == 7:
+        if bits != 8 or fmt != 1 or planar != 1 or (phot, spp) not in ((0, 1), (1, 1), (2, 3), (6, 3), (5, 4)):
+            raise ValueError(f"JPEG with photometric {PHOTOMETRIC.get(phot, phot)} / {spp} x {bits}-bit samples not decoded")
+    elif phot not in (0, 1, 2, 3, 5) or (phot == 2 and spp < 3) or (phot == 5 and (spp < 4 or g(332, 1) != 1)):
         raise ValueError(f"photometric {PHOTOMETRIC.get(phot, phot)} / {spp} samples not decoded")
     if phot == 3 and (spp != 1 or bits > 16 or fmt != 1):
         raise ValueError("palette image with more than one sample / over 16 bits")
@@ -296,6 +299,8 @@ def decode_samples(t: Tiff, raw: dict, notes: dict | None = None):
                 notes.setdefault("problems", []).append(f"{'tile' if 322 in raw else 'strip'} {i}: {problem}")
         elif comp == 50000:
             buf = zstd.decompress(bytes(src), max_output=need)
+        elif comp == 7:
+            buf = _jpeg_piece(bytes(src), raw[347][3] if 347 in raw else None, phot, pw, ph, nps, notes)
         else:
             buf = zlib.decompressobj().decompress(src, need)
         buf = bytearray(buf[:need].ljust(need, b"\0"))
@@ -318,7 +323,22 @@ def decode_samples(t: Tiff, raw: dict, notes: dict | None = None):
                 vals[base:base + n * spp] = array(tc, v[:n * spp])
             else:
                 vals[base + plane:base + n * spp:spp] = array(tc, v[:n])
-    return w, h, spp, bits, fmt, phot, vals
+    return w, h, spp, bits, fmt, 2 if comp == 7 and phot == 6 else phot, vals
+
+
+def _jpeg_piece(src: bytes, tables, phot: int, pw: int, ph: int, nps: int, notes) -> bytes:
+    """One JPEG-compressed strip / tile (+ the JPEGTables stream) -> chunky 8-bit samples, YCbCr converted to RGB the
+    way libtiff's JPEGCOLORMODE_RGB does."""
+    dec = jpegdec.Decoder(src, tables=bytes(tables) if tables else None, max_pixels=MAX_PIXELS)
+    w, h, mode, px = dec.decode({6: "YCbCr", 2: "RGB", 5: "CMYK"}.get(phot))
+    if notes is not None:
+        for n in dict.fromkeys(dec.notes):
+            notes.setdefault("problems", []).append(f"JPEG: {n}")
+    if (w, h) == (pw, ph):
+        return px
+    rb, n = pw * nps, min(w, pw) * nps
+    rows = [px[y * w * nps:y * w * nps + n].ljust(rb, b"\0") for y in range(min(h, ph))]
+    return b"".join(rows)
 
 
 def decode_image(t: Tiff, raw: dict):
@@ -388,7 +408,7 @@ class TiffConverter:
     extensions = (".tif", ".tiff", ".dng", ".btf", ".tf8", ".nef", ".cr2", ".arw", ".pef", ".orf", ".srw", ".3fr", ".erf")
     description = ("Every IFD (chain, SubIFDs, Exif / GPS / Interop) with all tags, typed values and names (baseline, "
                    "Exif, DNG); strips / tiles (chunky or planar) of 1/2/4/8/16/32-bit integer and 32/64-bit float gray, "
-                   "RGB(A), palette and CMYK images (none / LZW / Deflate / PackBits / zstd, predictors 2 and 3; bilevel "
+                   "RGB(A), YCbCr-JPEG, palette and CMYK images (none / LZW / Deflate / PackBits / zstd / JPEG, predictors 2 and 3; bilevel "
                    "CCITT RLE, T.4 / Group 3 1-D and 2-D, T.6 / Group 4 fax) decoded to pixel stats + 8-bit PNG children.")
 
     def sniff(self, head, path):

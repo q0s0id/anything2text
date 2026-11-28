@@ -1,0 +1,631 @@
+"""Pure-Python JPEG pixel decoder (clean-room from ITU-T T.81 and the IJG / libjpeg-turbo behaviour it mirrors):
+baseline and extended sequential (SOF0 / SOF1) and progressive (SOF2) Huffman JPEGs, 8-bit, 1 / 3 / 4 components,
+any sampling factors, restart intervals. Reconstruction matches libjpeg-turbo's defaults bit for bit: the islow
+integer IDCT, "fancy" (triangle) upsampling for 2x1 / 1x2 / 2x2 chroma, the fixed-point YCbCr -> RGB tables, Adobe
+CMYK / YCCK. Not decoded (JpegError): arithmetic coding, lossless (SOF3), hierarchical, 12-bit."""
+
+from __future__ import annotations
+
+import struct
+
+ZZ = [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21,
+      28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61,
+      54, 47, 55, 62, 63] + [63] * 16  # natural order, padded like libjpeg's for corrupt runs
+MAX_PIXELS = 2_100_000  # pure Python, ~1 s per megapixel: up to 1920x1080 by default
+
+
+class JpegError(ValueError):
+    pass
+
+
+def _huff_table(counts, symbols):
+    """16-bit peek tables: length (0 = invalid code) and symbol."""
+    lens, syms = bytearray(65536), bytearray(65536)
+    code, k = 0, 0
+    for ln in range(1, 17):
+        for _ in range(counts[ln - 1]):
+            if k >= len(symbols):
+                raise JpegError("DHT: fewer symbols than counts")
+            if code >= 1 << ln:
+                raise JpegError("DHT: over-subscribed code")
+            lo = code << (16 - ln)
+            n = 1 << (16 - ln)
+            lens[lo:lo + n] = bytes((ln,)) * n
+            syms[lo:lo + n] = bytes((symbols[k],)) * n
+            code += 1
+            k += 1
+        code <<= 1
+    return lens, syms
+
+
+class _Bits:
+    """MSB-first reader over one entropy-coded segment (byte stuffing already removed); reads past the end give 0
+    bits and set `over` (libjpeg pads the same way, finishes that MCU and skips the rest of the interval)."""
+    __slots__ = ("d", "p", "n", "over")
+
+    def __init__(self, d: bytes):
+        self.d = d + b"\0\0\0\0"
+        self.p = 0
+        self.n = len(d) * 8
+        self.over = False
+
+    def peek16(self):
+        p = self.p
+        b = p >> 3
+        return (int.from_bytes(self.d[b:b + 3], "big") >> (8 - (p & 7))) & 0xFFFF
+
+    def get(self, n):
+        if not n:
+            return 0
+        p = self.p
+        b = p >> 3
+        v = (int.from_bytes(self.d[b:b + 4], "big") >> (32 - (p & 7) - n)) & ((1 << n) - 1)
+        self.p = p + n
+        if self.p > self.n:
+            self.over = True
+        return v
+
+    def sym(self, t):
+        pk = self.peek16()
+        ln = t[0][pk]
+        if not ln:
+            raise JpegError("bad Huffman code")
+        self.p += ln
+        if self.p > self.n:
+            self.over = True
+        return t[1][pk]
+
+    def receive_extend(self, s):
+        if not s:
+            return 0
+        if s > 16:
+            raise JpegError(f"coefficient magnitude category {s}")
+        v = self.get(s)
+        return v if v >= 1 << (s - 1) else v - (1 << s) + 1
+
+
+def _segments(d: bytes, p: int):
+    """Entropy-coded bytes from p up to the next non-RST marker -> (list of unstuffed segments split at RSTn, end)."""
+    segs, cur, q = [], bytearray(), p
+    while True:
+        f = d.find(b"\xff", q)
+        if f < 0 or f + 1 >= len(d):
+            cur += d[q:]
+            segs.append(bytes(cur))
+            return segs, len(d)
+        cur += d[q:f]
+        m = d[f + 1]
+        if m == 0:
+            cur.append(0xFF)
+            q = f + 2
+        elif 0xD0 <= m <= 0xD7:
+            segs.append(bytes(cur))
+            cur = bytearray()
+            q = f + 2
+        elif m == 0xFF:
+            q = f + 1  # fill byte
+        else:
+            segs.append(bytes(cur))
+            return segs, f
+
+
+# islow IDCT constants (CONST_BITS 13, PASS1_BITS 2)
+F0298, F0390, F0541, F0765, F0899, F1175 = 2446, 3196, 4433, 6270, 7373, 9633
+F1501, F1847, F1961, F2053, F2562, F3072 = 12299, 15137, 16069, 16819, 20995, 25172
+_CLAMP = bytes(max(0, min(255, (i - 1024 if i >= 512 else i) + 128)) for i in range(1024))
+
+
+def _idct(c, q, out, o, stride):
+    """libjpeg jpeg_idct_islow on natural-order coefficients c with quant table q -> 8x8 samples into out[o::stride]."""
+    ws = [0] * 64
+    for x in range(8):
+        if not (c[8 + x] or c[16 + x] or c[24 + x] or c[32 + x] or c[40 + x] or c[48 + x] or c[56 + x]):
+            dc = (c[x] * q[x]) << 2
+            for k in range(x, 64, 8):
+                ws[k] = dc
+            continue
+        z2 = c[16 + x] * q[16 + x]
+        z3 = c[48 + x] * q[48 + x]
+        z1 = (z2 + z3) * F0541
+        t2 = z1 - z3 * F1847
+        t3 = z1 + z2 * F0765
+        z2 = c[x] * q[x]
+        z3 = c[32 + x] * q[32 + x]
+        t0 = (z2 + z3) << 13
+        t1 = (z2 - z3) << 13
+        t10, t13, t11, t12 = t0 + t3, t0 - t3, t1 + t2, t1 - t2
+        t0 = c[56 + x] * q[56 + x]
+        t1 = c[40 + x] * q[40 + x]
+        t2 = c[24 + x] * q[24 + x]
+        t3 = c[8 + x] * q[8 + x]
+        z1, z2, z3, z4 = t0 + t3, t1 + t2, t0 + t2, t1 + t3
+        z5 = (z3 + z4) * F1175
+        t0 *= F0298
+        t1 *= F2053
+        t2 *= F3072
+        t3 *= F1501
+        z1 *= -F0899
+        z2 *= -F2562
+        z3 = z3 * -F1961 + z5
+        z4 = z4 * -F0390 + z5
+        t0 += z1 + z3
+        t1 += z2 + z4
+        t2 += z2 + z3
+        t3 += z1 + z4
+        ws[x] = (t10 + t3 + 1024) >> 11
+        ws[56 + x] = (t10 - t3 + 1024) >> 11
+        ws[8 + x] = (t11 + t2 + 1024) >> 11
+        ws[48 + x] = (t11 - t2 + 1024) >> 11
+        ws[16 + x] = (t12 + t1 + 1024) >> 11
+        ws[40 + x] = (t12 - t1 + 1024) >> 11
+        ws[24 + x] = (t13 + t0 + 1024) >> 11
+        ws[32 + x] = (t13 - t0 + 1024) >> 11
+    cl = _CLAMP
+    for y in range(0, 64, 8):
+        r0, r1, r2, r3, r4, r5, r6, r7 = ws[y:y + 8]
+        if not (r1 or r2 or r3 or r4 or r5 or r6 or r7):
+            v = cl[((r0 + 16) >> 5) & 1023]
+            out[o:o + 8] = bytes((v,)) * 8
+            o += stride
+            continue
+        z1 = (r2 + r6) * F0541
+        t2 = z1 - r6 * F1847
+        t3 = z1 + r2 * F0765
+        t0 = (r0 + r4) << 13
+        t1 = (r0 - r4) << 13
+        t10, t13, t11, t12 = t0 + t3, t0 - t3, t1 + t2, t1 - t2
+        z1, z2, z3, z4 = r7 + r1, r5 + r3, r7 + r3, r5 + r1
+        z5 = (z3 + z4) * F1175
+        t0 = r7 * F0298
+        t1 = r5 * F2053
+        t2 = r3 * F3072
+        t3 = r1 * F1501
+        z1 *= -F0899
+        z2 *= -F2562
+        z3 = z3 * -F1961 + z5
+        z4 = z4 * -F0390 + z5
+        t0 += z1 + z3
+        t1 += z2 + z4
+        t2 += z2 + z3
+        t3 += z1 + z4
+        out[o:o + 8] = bytes((cl[((t10 + t3 + 131072) >> 18) & 1023], cl[((t11 + t2 + 131072) >> 18) & 1023],
+                              cl[((t12 + t1 + 131072) >> 18) & 1023], cl[((t13 + t0 + 131072) >> 18) & 1023],
+                              cl[((t13 - t0 + 131072) >> 18) & 1023], cl[((t12 - t1 + 131072) >> 18) & 1023],
+                              cl[((t11 - t2 + 131072) >> 18) & 1023], cl[((t10 - t3 + 131072) >> 18) & 1023]))
+        o += stride
+
+
+class _Comp:
+    __slots__ = ("id", "h", "v", "tq", "bw", "bh", "w", "hgt", "coefs", "pred", "dc", "ac")
+
+    def __init__(self, cid, h, v, tq):
+        self.id, self.h, self.v, self.tq = cid, h, v, tq
+        self.pred = 0
+
+
+class Decoder:
+    def __init__(self, data: bytes, tables: bytes | None = None, max_pixels: int = MAX_PIXELS):
+        self.d = data
+        self.qt = {}
+        self.ht = {}
+        self.restart = 0
+        self.adobe = None
+        self.jfif = False
+        self.frame = None
+        self.max_pixels = max_pixels
+        self.notes = []
+        if tables:  # TIFF JPEGTables: an abbreviated table-specification stream
+            self._markers(tables, tables_only=True)
+
+    # ---------------------------------------------------------------- markers
+    def _markers(self, d, tables_only=False):
+        if d[:2] != b"\xff\xd8":
+            raise JpegError("no SOI")
+        p = 2
+        while p + 4 <= len(d):
+            if d[p] != 0xFF:
+                p += 1
+                continue
+            m = d[p + 1]
+            if m == 0xFF:
+                p += 1
+                continue
+            if m == 0xD9:
+                return
+            if m in (0xD8, 0x01) or 0xD0 <= m <= 0xD7:
+                p += 2
+                continue
+            ln = struct.unpack_from(">H", d, p + 2)[0]
+            body = d[p + 4:p + 2 + ln]
+            if ln < 2 or len(body) < ln - 2:
+                raise JpegError(f"marker 0xFF{m:02X} runs past the end")
+            p += 2 + ln
+            if m == 0xDB:
+                self._dqt(body)
+            elif m == 0xC4:
+                self._dht(body)
+            elif m == 0xDD:
+                self.restart = struct.unpack_from(">H", body)[0]
+            elif m == 0xE0 and body[:5] == b"JFIF\0":
+                self.jfif = True
+            elif m == 0xEE and body[:5] == b"Adobe" and len(body) >= 12:
+                self.adobe = body[11]
+            elif m in (0xC0, 0xC1, 0xC2):
+                if tables_only:
+                    raise JpegError("frame header inside JPEGTables")
+                self._sof(m, body)
+            elif 0xC3 <= m <= 0xCF and m not in (0xC4, 0xC8, 0xCC):
+                raise JpegError({0xC3: "lossless JPEG", 0xC9: "arithmetic-coded JPEG", 0xCA: "arithmetic progressive JPEG",
+                                 0xCB: "arithmetic lossless JPEG"}.get(m, f"SOF 0xFF{m:02X} (hierarchical / arithmetic)")
+                                + " not decoded")
+            elif m == 0xDA:
+                if not self.frame:
+                    raise JpegError("scan before the frame header")
+                p = self._sos(body, d, p)
+        if not tables_only and not self.frame:
+            raise JpegError("no frame header")
+
+    def _dqt(self, b):
+        p = 0
+        while p < len(b):
+            pq, tq = b[p] >> 4, b[p] & 15
+            n = 128 if pq else 64
+            if p + 1 + n > len(b):
+                raise JpegError("DQT truncated")
+            vals = struct.unpack_from(">64H", b, p + 1) if pq else b[p + 1:p + 65]
+            q = [0] * 64
+            for i in range(64):
+                q[ZZ[i]] = vals[i]
+            self.qt[tq] = q
+            p += 1 + n
+
+    def _dht(self, b):
+        p = 0
+        while p + 17 <= len(b):
+            tc, th = b[p] >> 4, b[p] & 15
+            counts = b[p + 1:p + 17]
+            n = sum(counts)
+            syms = b[p + 17:p + 17 + n]
+            if len(syms) < n:
+                raise JpegError("DHT truncated")
+            self.ht[(tc, th)] = _huff_table(counts, syms)
+            p += 17 + n
+
+    def _sof(self, m, b):
+        if self.frame:
+            raise JpegError("second frame header")
+        if len(b) < 6:
+            raise JpegError("frame header truncated")
+        prec, h, w, nc = struct.unpack_from(">BHHB", b)
+        if prec != 8:
+            raise JpegError(f"{prec}-bit samples not decoded")
+        if not w or not h:
+            raise JpegError("zero width / height (DNL) not decoded")
+        if w * h > self.max_pixels:
+            raise JpegError(f"{w}x{h} exceeds the pure-Python decode budget ({self.max_pixels} pixels)")
+        if nc not in (1, 3, 4) or len(b) < 6 + 3 * nc:
+            raise JpegError(f"{nc} components not decoded")
+        comps = [_Comp(b[6 + 3 * i], b[7 + 3 * i] >> 4, b[7 + 3 * i] & 15, b[8 + 3 * i]) for i in range(nc)]
+        if any(not (1 <= c.h <= 4 and 1 <= c.v <= 4) for c in comps):
+            raise JpegError("bad sampling factors")
+        self.hmax, self.vmax = max(c.h for c in comps), max(c.v for c in comps)
+        self.mcux = -(-w // (8 * self.hmax))
+        self.mcuy = -(-h // (8 * self.vmax))
+        for c in comps:
+            c.w = -(-w * c.h // self.hmax)  # downsampled size
+            c.hgt = -(-h * c.v // self.vmax)
+            c.bw, c.bh = self.mcux * c.h, self.mcuy * c.v
+            c.coefs = [None] * (c.bw * c.bh)
+        self.frame = (m, w, h, comps)
+        self.progressive = m == 0xC2
+
+    # ---------------------------------------------------------------- scans
+    def _sos(self, b, d, p):
+        ns = b[0] if b else 0
+        if not 1 <= ns <= 4 or len(b) < 4 + 2 * ns:
+            raise JpegError("bad scan header")
+        _m, w, h, comps = self.frame
+        byid = {c.id: c for c in comps}
+        sc = []
+        for i in range(ns):
+            c = byid.get(b[1 + 2 * i])
+            if c is None:
+                raise JpegError("scan names an unknown component")
+            c.dc, c.ac = b[2 + 2 * i] >> 4, b[2 + 2 * i] & 15
+            sc.append(c)
+        ss, se, ah, al = b[1 + 2 * ns], b[2 + 2 * ns], b[3 + 2 * ns] >> 4, b[3 + 2 * ns] & 15
+        segs, end = _segments(d, p)
+        if not self.progressive:
+            ss, se, ah, al = 0, 63, 0, 0
+        elif ss > se or se > 63 or (ss == 0 and se) or (ss and ns != 1):
+            raise JpegError("bad progressive scan parameters")
+        for c in sc:
+            c.pred = 0
+        self.eobrun = 0
+        if ns == 1:
+            c = sc[0]
+            bx, by = -(-c.w // 8), -(-c.hgt // 8)
+            units = [[(c, (y * c.bw + x))] for y in range(by) for x in range(bx)]
+        else:
+            units = []
+            for my in range(self.mcuy):
+                for mx in range(self.mcux):
+                    u = []
+                    for c in sc:
+                        for v in range(c.v):
+                            for hh in range(c.h):
+                                u.append((c, (my * c.v + v) * c.bw + mx * c.h + hh))
+                    units.append(u)
+        if not self.progressive:
+            fn = self._block_seq
+        elif ss == 0:
+            fn = self._block_dc_first if ah == 0 else self._block_dc_refine
+        else:
+            fn = self._block_ac_first if ah == 0 else self._block_ac_refine
+        per = self.restart or len(units)
+        si = 0
+        for start in range(0, len(units), per or 1):
+            if si >= len(segs):
+                self.notes.append("entropy data ends before the last restart interval")
+                break
+            br = _Bits(segs[si])
+            si += 1
+            for c in sc:
+                c.pred = 0
+            self.eobrun = 0
+            try:
+                for u in units[start:start + per]:
+                    for c, bi in u:
+                        blk = c.coefs[bi]
+                        if blk is None:
+                            blk = c.coefs[bi] = [0] * 64
+                        fn(br, c, blk, ss, se, ah, al)
+                    if br.over:
+                        break
+            except JpegError as ex:
+                self.notes.append(f"scan damaged ({ex}); later blocks of this interval left as decoded so far")
+            if br.over:
+                self.notes.append("entropy data shorter than the scan needs (the rest of the interval left as is)")
+        return end
+
+    def _block_seq(self, br, c, blk, ss, se, ah, al):
+        dct, act = self.ht.get((0, c.dc)), self.ht.get((1, c.ac))
+        if dct is None or act is None:
+            raise JpegError("missing Huffman table")
+        s = br.sym(dct)
+        c.pred += br.receive_extend(s)
+        blk[0] = c.pred
+        k = 1
+        while k < 64:
+            rs = br.sym(act)
+            r, s = rs >> 4, rs & 15
+            if s:
+                k += r
+                blk[ZZ[k]] = br.receive_extend(s)
+                k += 1
+            elif r == 15:
+                k += 16
+            else:
+                break
+
+    def _block_dc_first(self, br, c, blk, ss, se, ah, al):
+        t = self.ht.get((0, c.dc))
+        if t is None:
+            raise JpegError("missing Huffman table")
+        c.pred += br.receive_extend(br.sym(t))
+        blk[0] = c.pred << al
+
+    def _block_dc_refine(self, br, c, blk, ss, se, ah, al):
+        if br.get(1):
+            blk[0] |= 1 << al
+
+    def _block_ac_first(self, br, c, blk, ss, se, ah, al):
+        if self.eobrun:
+            self.eobrun -= 1
+            return
+        t = self.ht.get((1, c.ac))
+        if t is None:
+            raise JpegError("missing Huffman table")
+        k = ss
+        while k <= se:
+            rs = br.sym(t)
+            r, s = rs >> 4, rs & 15
+            if s:
+                k += r
+                blk[ZZ[k]] = br.receive_extend(s) * (1 << al)
+            elif r < 15:
+                self.eobrun = (1 << r) - 1
+                if r:
+                    self.eobrun += br.get(r)
+                break
+            else:
+                k += 15
+            k += 1
+
+    def _block_ac_refine(self, br, c, blk, ss, se, ah, al):
+        p1, m1 = 1 << al, -1 << al
+        k = ss
+        if not self.eobrun:
+            t = self.ht.get((1, c.ac))
+            if t is None:
+                raise JpegError("missing Huffman table")
+            while k <= se:
+                rs = br.sym(t)
+                r, s = rs >> 4, rs & 15
+                if s:
+                    s = p1 if br.get(1) else m1
+                elif r != 15:
+                    self.eobrun = 1 << r
+                    if r:
+                        self.eobrun += br.get(r)
+                    break
+                while k <= se:
+                    z = ZZ[k]
+                    v = blk[z]
+                    if v:
+                        if br.get(1) and not v & p1:
+                            blk[z] = v + p1 if v >= 0 else v + m1
+                    else:
+                        r -= 1
+                        if r < 0:
+                            break
+                    k += 1
+                if s and k <= 63:
+                    blk[ZZ[k]] = s
+                k += 1
+        if self.eobrun:
+            while k <= se:
+                z = ZZ[k]
+                v = blk[z]
+                if v and br.get(1) and not v & p1:
+                    blk[z] = v + p1 if v >= 0 else v + m1
+                k += 1
+            self.eobrun -= 1
+
+    # ---------------------------------------------------------------- output
+    def _plane(self, c):
+        """IDCT of every block -> (stride, bytearray) of the component's padded sample plane."""
+        q = self.qt.get(c.tq)
+        if q is None:
+            raise JpegError(f"missing quantization table {c.tq}")
+        stride = c.bw * 8
+        out = bytearray(stride * c.bh * 8)
+        zero = None
+        for by in range(c.bh):
+            for bx in range(c.bw):
+                blk = c.coefs[by * c.bw + bx]
+                if blk is None:
+                    if zero is None:
+                        zero = [0] * 64
+                    blk = zero
+                _idct(blk, q, out, by * 8 * stride + bx * 8, stride)
+        return stride, out
+
+    def _upsample(self, c, stride, plane, w, h):
+        """Component plane -> full-size w x h bytes, libjpeg-turbo fancy upsampling where it applies."""
+        fh, fv = self.hmax // c.h if self.hmax % c.h == 0 else 0, self.vmax // c.v if self.vmax % c.v == 0 else 0
+        cw, ch = c.w, c.hgt
+        rows = [plane[y * stride:y * stride + cw] for y in range(ch)]
+        if (fh, fv) == (1, 1):
+            return b"".join(r[:w] for r in rows[:h])
+        if not fh or not fv:
+            raise JpegError(f"sampling {c.h}x{c.v} of {self.hmax}x{self.vmax} not decoded")
+        fancy_h = fh == 2 and cw > 2
+        if fh == 2 and fv == 1 and fancy_h:
+            out = [_h2v1(r, cw) for r in rows]
+        elif fh == 1 and fv == 2:
+            out = []
+            for y in range(ch):
+                r = rows[y]
+                up, dn = rows[max(y - 1, 0)], rows[min(y + 1, ch - 1)]
+                out.append(bytes((3 * a + b + 1) >> 2 for a, b in zip(r, up)))
+                out.append(bytes((3 * a + b + 2) >> 2 for a, b in zip(r, dn)))
+        elif fh == 2 and fv == 2 and fancy_h:
+            out = []
+            for y in range(ch):
+                r = rows[y]
+                for nb, b0, b1 in ((rows[max(y - 1, 0)], 8, 7), (rows[min(y + 1, ch - 1)], 8, 7)):
+                    cs = [3 * a + b for a, b in zip(r, nb)]
+                    o = bytearray(2 * cw)
+                    o[0] = (cs[0] * 4 + 8) >> 4
+                    o[1] = (cs[0] * 3 + cs[1] + 7) >> 4
+                    for x in range(1, cw - 1):
+                        t = cs[x] * 3
+                        o[2 * x] = (t + cs[x - 1] + 8) >> 4
+                        o[2 * x + 1] = (t + cs[x + 1] + 7) >> 4
+                    o[2 * cw - 2] = (cs[cw - 1] * 3 + cs[cw - 2] + 8) >> 4
+                    o[2 * cw - 1] = (cs[cw - 1] * 4 + 7) >> 4
+                    out.append(bytes(o))
+        else:  # box replication (int_upsample / h2v1 / h2v2 plain)
+            out = []
+            for r in rows:
+                rr = bytes(x for x in r for _ in range(fh))
+                out.extend([rr] * fv)
+        return b"".join(r[:w] for r in out[:h])
+
+    def decode(self, colorspace: str | None = None):
+        """-> (width, height, mode, bytes): mode 'L' (1 byte / pixel), 'RGB' or 'CMYK' (Adobe inversion undone).
+        colorspace forces the stored colour space ("YCbCr" / "RGB" / "CMYK"), as TIFF does from its photometric
+        (TIFF-JPEG streams carry no JFIF / Adobe marker)."""
+        self._markers(self.d)
+        _m, w, h, comps = self.frame
+        planes = [self._upsample(c, *self._plane(c), w, h) for c in comps]
+        if len(comps) == 1:
+            return w, h, "L", planes[0]
+        if len(comps) == 3:
+            ids = bytes(c.id for c in comps)
+            # libjpeg's default_decompress_parms: JFIF -> YCbCr, else the Adobe transform, else component ids "RGB"
+            rgb = False if self.jfif else self.adobe == 0 if self.adobe is not None else ids == b"RGB"
+            if colorspace:
+                rgb = colorspace == "RGB"
+            if rgb:
+                out = bytearray(w * h * 3)
+                for i in range(3):
+                    out[i::3] = planes[i]
+                return w, h, "RGB", bytes(out)
+            return w, h, "RGB", ycc_to_rgb(*planes)
+        if self.adobe == 2 and not colorspace:  # YCCK
+            rgb = ycc_to_rgb(*planes[:3])
+            out = bytearray(w * h * 4)
+            for i in range(3):
+                out[i::4] = bytes(255 - x for x in rgb[i::3])
+            out[3::4] = planes[3]
+        else:
+            out = bytearray(w * h * 4)
+            for i in range(4):
+                out[i::4] = planes[i]
+        if self.adobe is not None and not colorspace:  # Adobe writes inverted CMYK (Pillow's "CMYK;I")
+            out = bytearray(255 - x for x in out)
+        return w, h, "CMYK", bytes(out)
+
+
+def _h2v1(r, cw):
+    o = bytearray(2 * cw)
+    o[0] = r[0]
+    o[1] = (r[0] * 3 + r[1] + 2) >> 2
+    for x in range(1, cw - 1):
+        t = r[x] * 3
+        o[2 * x] = (t + r[x - 1] + 1) >> 2
+        o[2 * x + 1] = (t + r[x + 1] + 2) >> 2
+    o[2 * cw - 2] = (r[cw - 1] * 3 + r[cw - 2] + 1) >> 2
+    o[2 * cw - 1] = r[cw - 1]
+    return bytes(o)
+
+
+# libjpeg jdcolor.c fixed-point tables (SCALEBITS 16)
+_CR_R = [(91881 * (i - 128) + 32768) >> 16 for i in range(256)]
+_CB_B = [(116130 * (i - 128) + 32768) >> 16 for i in range(256)]
+_CR_G = [-46802 * (i - 128) for i in range(256)]
+_CB_G = [-22554 * (i - 128) + 32768 for i in range(256)]
+_LIM = bytes(max(0, min(255, i - 512)) for i in range(1536))
+
+
+def ycc_to_rgb(Y, Cb, Cr) -> bytes:
+    n = len(Y)
+    out = bytearray(3 * n)
+    lim, crr, cbb, crg, cbg = _LIM, _CR_R, _CB_B, _CR_G, _CB_G
+    out[0::3] = bytes(lim[y + crr[cr] + 512] for y, cr in zip(Y, Cr))
+    out[1::3] = bytes(lim[y + ((cbg[cb] + crg[cr]) >> 16) + 512] for y, cb, cr in zip(Y, Cb, Cr))
+    out[2::3] = bytes(lim[y + cbb[cb] + 512] for y, cb in zip(Y, Cb))
+    return bytes(out)
+
+
+def to_rgba(w, h, mode, px) -> bytes:
+    """Decoded pixels -> RGBA, CMYK the way Pillow converts it (no ICC)."""
+    n = w * h
+    out = bytearray(4 * n)
+    out[3::4] = b"\xff" * n
+    if mode == "L":
+        out[0::4] = out[1::4] = out[2::4] = px
+    elif mode == "RGB":
+        for i in range(3):
+            out[i::4] = px[i::3]
+    else:
+        def mul(a, b):
+            t = a * b + 128
+            return ((t >> 8) + t) >> 8
+        for i in range(n):
+            c, m, y, k = px[4 * i:4 * i + 4]
+            nk = 255 - k
+            out[4 * i:4 * i + 3] = bytes((nk - mul(c, nk), nk - mul(m, nk), nk - mul(y, nk)))
+    return bytes(out)
