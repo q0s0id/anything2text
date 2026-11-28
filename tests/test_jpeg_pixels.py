@@ -134,8 +134,9 @@ def _exif_with_thumbnail(thumb: bytes, orientation: int = 1) -> bytes:
     ifd0 = ifd([(0x010F, 2, len(make), make), (0x0112, 3, 1, struct.pack("<H", orientation)),
                 (0x8769, 4, 1, struct.pack("<I", 200)), (0x8825, 4, 1, struct.pack("<I", 300))], 400, 8)
     lens = b"a2t lens\0"
-    exif_ifd = ifd([(0x9000, 7, 4, b"0232"), (0xA434, 2, len(lens), lens)], 0, 200)
-    gps = ifd([(7, 5, 3, struct.pack("<6I", 12, 1, 34, 1, 56, 1)), (29, 2, 11, b"2026:11:29\0")], 0, 300)
+    exif_ifd = ifd([(0x9000, 7, 4, b"0232"), (0xA300, 7, 1, b"\x03"), (0xA434, 2, len(lens), lens)], 0, 200)
+    gps = ifd([(7, 5, 3, struct.pack("<6I", 12, 1, 34, 1, 56, 1)), (16, 2, 2, b"T\0"),
+                (29, 2, 11, b"2026:11:29\0")], 0, 300)
     ifd1 = ifd([(0x0103, 3, 1, struct.pack("<H", 6)), (0x0201, 4, 1, struct.pack("<I", 500)),
                 (0x0202, 4, 1, struct.pack("<I", len(thumb)))], 0, 400)
     t = bytearray(b"II*\0" + struct.pack("<I", 8))
@@ -163,6 +164,7 @@ def test_exif_ifds_named_and_thumbnail_child():
     ex = rep.data["exif"]
     assert ex["Make"] == "a2t thumb cam" and ex["ExifVersion"] == "0232" and ex["LensModel"] == "a2t lens"
     assert ex["GPSTimeStamp"] == [12.0, 34.0, 56.0] and ex["GPSDateStamp"] == "2026:11:29"
+    assert ex["GPSImgDirectionRef"] == "T" and ex["FileSource"] == "03" and not [k for k in ex if "0x" in k]
     assert "Compression" not in ex  # IFD1 tags do not overwrite IFD0
     app1 = next(s for s in rep.data["segments"] if s["marker"] == "APP1")
     assert app1["decoded"]["ifd1"]["JPEGInterchangeFormatLength"] == len(tb)

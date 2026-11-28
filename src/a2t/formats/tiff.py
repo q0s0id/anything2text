@@ -48,9 +48,25 @@ TAGS = {
     50827: "OriginalRawFileName", 50829: "ActiveArea", 50931: "CameraCalibrationSignature",
     50932: "ProfileCalibrationSignature", 50936: "ProfileName", 50941: "ProfileEmbedPolicy", 50942: "ProfileCopyright",
     50964: "ForwardMatrix1", 50965: "ForwardMatrix2", 51041: "NoiseProfile", 51125: "DefaultUserCrop",
+    # more Exif 2.32 tags (IFD0 / Exif IFD)
+    34852: "SpectralSensitivity", 34856: "OECF", 34866: "RecommendedExposureIndex", 36881: "OffsetTimeOriginal",
+    36882: "OffsetTimeDigitized", 37122: "CompressedBitsPerPixel", 37379: "BrightnessValue", 37382: "SubjectDistance",
+    37396: "SubjectArea", 37521: "SubSecTimeOriginal", 37522: "SubSecTimeDigitized", 40091: "XPTitle",
+    40092: "XPComment", 40093: "XPAuthor", 40094: "XPKeywords", 40095: "XPSubject", 41483: "FlashEnergy",
+    41486: "FocalPlaneXResolution", 41487: "FocalPlaneYResolution", 41488: "FocalPlaneResolutionUnit",
+    41492: "SubjectLocation", 41493: "ExposureIndex", 41495: "SensingMethod", 41728: "FileSource", 41729: "SceneType",
+    41730: "CFAPatternExif", 41985: "CustomRendered", 41988: "DigitalZoomRatio", 41991: "GainControl",
+    41992: "Contrast", 41993: "Saturation", 41994: "Sharpness", 41995: "DeviceSettingDescription",
+    41996: "SubjectDistanceRange", 42037: "LensSerialNumber", 42080: "CompositeImage", 50341: "PrintImageMatching",
+    59932: "Padding", 59933: "OffsetSchema",
 }
 GPS_TAGS = {0: "GPSVersionID", 1: "GPSLatitudeRef", 2: "GPSLatitude", 3: "GPSLongitudeRef", 4: "GPSLongitude",
-            5: "GPSAltitudeRef", 6: "GPSAltitude", 7: "GPSTimeStamp", 18: "GPSMapDatum", 29: "GPSDateStamp"}
+            5: "GPSAltitudeRef", 6: "GPSAltitude", 7: "GPSTimeStamp", 8: "GPSSatellites", 9: "GPSStatus",
+            10: "GPSMeasureMode", 11: "GPSDOP", 12: "GPSSpeedRef", 13: "GPSSpeed", 14: "GPSTrackRef", 15: "GPSTrack",
+            16: "GPSImgDirectionRef", 17: "GPSImgDirection", 18: "GPSMapDatum", 19: "GPSDestLatitudeRef",
+            20: "GPSDestLatitude", 21: "GPSDestLongitudeRef", 22: "GPSDestLongitude", 23: "GPSDestBearingRef",
+            24: "GPSDestBearing", 25: "GPSDestDistanceRef", 26: "GPSDestDistance", 27: "GPSProcessingMethod",
+            28: "GPSAreaInformation", 29: "GPSDateStamp", 30: "GPSDifferential", 31: "GPSHPositioningError"}
 INTEROP_TAGS = {1: "InteroperabilityIndex", 2: "InteroperabilityVersion"}
 TYPES = {1: ("BYTE", 1), 2: ("ASCII", 1), 3: ("SHORT", 2), 4: ("LONG", 4), 5: ("RATIONAL", 8), 6: ("SBYTE", 1),
          7: ("UNDEFINED", 1), 8: ("SSHORT", 2), 9: ("SLONG", 4), 10: ("SRATIONAL", 8), 11: ("FLOAT", 4),
