@@ -4,7 +4,7 @@ Last updated: 2026-11-28 23:55 MSK (latest: **TIFF fax pages (CCITT RLE / Group 
 
 ## Done
 
-- TIFF fax / CCITT + zstd (2026-11-28 23:20–23:55 MSK, commit CCITTC; suite 1493 passed, 13 skipped): new clean-room
+- TIFF fax / CCITT + zstd (2026-11-28 23:20–23:55 MSK, commit c120203; suite 1493 passed, 13 skipped): new clean-room
   src/a2t/ccitt.py decodes bilevel TIFF strips / tiles in CCITT RLE (compression 2, byte-aligned Modified Huffman rows),
   T.4 / Group 3 (3: 1-D and 2-D per T4Options bit 0, EOLs with or without byte-aligned fill) and T.6 / Group 4 (4),
   FillOrder 2 (LSB first); code tables from T.4, 2-D modes (pass / horizontal / vertical +-3). Bits come back the way
