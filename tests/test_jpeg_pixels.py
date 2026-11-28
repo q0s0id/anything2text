@@ -64,11 +64,11 @@ def test_budget_and_unsupported_notes():
     with pytest.raises(jpegdec.JpegError, match="budget"):
         jpegdec.Decoder(data, max_pixels=100).decode()
     i = data.index(b"\xff\xc0")
-    arith = data[:i] + b"\xff\xc9" + data[i + 2:]  # SOF9: arithmetic coding
-    with pytest.raises(jpegdec.JpegError, match="arithmetic"):
-        jpegdec.Decoder(arith).decode()
-    rep = convert_bytes(arith, "x.jpg", Options())
-    assert "arithmetic" in rep.data["image"]["note"] and not rep.warnings
+    lossless = data[:i] + b"\xff\xc3" + data[i + 2:]  # SOF3: lossless
+    with pytest.raises(jpegdec.JpegError, match="lossless"):
+        jpegdec.Decoder(lossless).decode()
+    rep = convert_bytes(lossless, "x.jpg", Options())
+    assert "lossless" in rep.data["image"]["note"] and not rep.warnings
 
 
 @pytest.mark.parametrize("name", ["baseline_444_q100.jpg", "progressive_optimized_444.jpg", "gray.jpg", "gray_progressive.jpg"])
@@ -323,3 +323,55 @@ def test_incomplete_progressive_block_smoothing(tmp_path):
 def test_lone_ff_at_end_is_not_entropy_data():
     segs, end = jpegdec._segments(b"\x12\x34\xff", 0)
     assert segs == [b"\x12\x34"] and end == 3
+
+
+ARITH = [n for n in JPGS if "arith" in n]
+
+
+def test_arithmetic_samples_present():
+    assert len(ARITH) == 5
+
+
+@pytest.mark.parametrize("name", ARITH)
+def test_arithmetic_report(name):
+    rep = convert_file(os.path.join(D, name), Options())
+    frame = next(s["decoded"] for s in rep.data["segments"] if s["marker"].startswith("SOF"))
+    assert frame["process"] == ("SOF10 progressive, arithmetic" if "progressive" in name or "dac" in name
+                                else "SOF9 extended, arithmetic")
+    dac = [s for s in rep.data["segments"] if s["marker"] == "DAC"]
+    assert dac
+    want = {"L": 2, "U": 4} if "dac" in name else {"L": 0, "U": 1}
+    assert {k: dac[0]["decoded"][0][k] for k in "LU"} == want and dac[0]["decoded"][0]["table"] == "DC0"
+    assert "pixels not decoded" not in json.dumps(rep.data["image"])
+
+
+# libjpeg-turbo 3.2 djpeg (SIMD off) on the cut files; Pillow cannot be the reference here: its suspending source
+# cannot feed libjpeg's arithmetic decoder (it fails on any arithmetic JPEG longer than its read buffer, too)
+ARITH_CUTS = [("arith_progressive_422_restart.jpg", .6, "2ec4ab26be9cea6480b900a0f16172fe5bce2038fad06537e3f387f7f28ff03b"),
+              ("arith_baseline_420.jpg", .67, "0d5038d34352697d4a877f3f0632683ff61f9e0959a1094e3b096513ebfaaec4"),
+              ("arith_progressive_444.jpg", .3, "94c14dcdfb15ec8950b443381370ff11338d9d8bede7c3d2d81e1232715f6fa9")]
+
+
+@pytest.mark.parametrize("name,frac,sha", ARITH_CUTS)
+def test_arithmetic_cut_files_match_libjpeg(name, frac, sha):
+    import hashlib
+    data = open(os.path.join(D, name), "rb").read()
+    dec = jpegdec.Decoder(data[:int(len(data) * frac)])
+    assert hashlib.sha256(jpegdec.to_rgba(*dec.decode())).hexdigest() == sha
+    assert dec.notes
+
+
+def test_arithmetic_corrupt_data_is_contained():
+    import random
+    data = bytearray(open(os.path.join(D, "arith_progressive_422_restart.jpg"), "rb").read())
+    sos = data.index(b"\xff\xda")
+    rnd = random.Random(7)
+    for _ in range(40):
+        d = bytearray(data)
+        for _ in range(3):
+            d[rnd.randrange(sos + 12, len(d) - 2)] = rnd.randrange(256)
+        try:
+            w, h, mode, px = jpegdec.Decoder(bytes(d)).decode()
+        except jpegdec.JpegError:
+            continue
+        assert (w, h, mode) == (77, 53, "RGB") and len(px) == 77 * 53 * 3

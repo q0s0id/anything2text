@@ -1061,6 +1061,10 @@ class GifConverter:
 
 
 JPEG_MARKERS = {0xC0: "SOF0 baseline", 0xC1: "SOF1 extended", 0xC2: "SOF2 progressive", 0xC3: "SOF3 lossless", 0xC4: "DHT", 0xDB: "DQT",
+                0xC5: "SOF5 differential sequential", 0xC6: "SOF6 differential progressive", 0xC7: "SOF7 differential lossless",
+                0xC9: "SOF9 extended, arithmetic", 0xCA: "SOF10 progressive, arithmetic", 0xCB: "SOF11 lossless, arithmetic",
+                0xCC: "DAC", 0xCD: "SOF13 differential sequential, arithmetic", 0xCE: "SOF14 differential progressive, arithmetic",
+                0xCF: "SOF15 differential lossless, arithmetic", 0xDC: "DNL", 0xDE: "DHP", 0xDF: "EXP",
                 0xDA: "SOS", 0xDD: "DRI", 0xFE: "COM", 0xD8: "SOI", 0xD9: "EOI", **{0xE0 + i: f"APP{i}" for i in range(16)}}
 EXIF_TAGS = {0x010F: "Make", 0x0110: "Model", 0x0112: "Orientation", 0x011A: "XResolution", 0x011B: "YResolution", 0x0128: "ResolutionUnit",
              0x0131: "Software", 0x0132: "DateTime", 0x013B: "Artist", 0x8298: "Copyright", 0x8769: "ExifIFD", 0x8825: "GPSIFD",
@@ -1237,6 +1241,10 @@ class JpegConverter:
                 comps = [{"id": body[6 + i * 3], "h_sampling": body[7 + i * 3] >> 4, "v_sampling": body[7 + i * 3] & 15, "quant_table": body[8 + i * 3]} for i in range(min(nc, (len(body) - 6) // 3))]
                 frame = {"process": s["marker"], "precision": prec, "width": ww, "height": hh, "components": comps}
                 s["decoded"] = frame
+            elif m == 0xCC:  # arithmetic conditioning (T.81 B.2.4.3)
+                s["decoded"] = [{"table": f"{'AC' if body[i] >> 4 else 'DC'}{body[i] & 15}",
+                                 **({"K": body[i + 1]} if body[i] >> 4 else {"L": body[i + 1] & 15, "U": body[i + 1] >> 4})}
+                                for i in range(0, len(body) - 1, 2)]
             elif m == 0xE0 and body[:5] == b"JFIF\0":
                 v1, v2, u, xd, yd = struct.unpack_from(">BBBHH", body, 5)
                 s["decoded"] = {"jfif": f"{v1}.{v2:02d}", "density_unit": ["none", "dpi", "dpcm"][u] if u < 3 else u, "x_density": xd, "y_density": yd}
@@ -1262,6 +1270,18 @@ class JpegConverter:
                     mpf = s["decoded"]["mpf"]
             elif m == 0xE2 and body[:12] == b"ICC_PROFILE\0":
                 s["decoded"] = {"icc_chunk": body[12], "of": body[13]}
+            elif m == 0xDA and body and len(body) >= 4 + 2 * body[0]:
+                ns = body[0]
+                ss_, se_, a_ = body[1 + 2 * ns], body[2 + 2 * ns], body[3 + 2 * ns]
+                sc_ = {"components": [{"id": body[1 + 2 * i], "dc_table": body[2 + 2 * i] >> 4,
+                                       "ac_table": body[2 + 2 * i] & 15} for i in range(ns)]}
+                if frame and frame["process"].startswith(("SOF3 ", "SOF7 ", "SOF11 ", "SOF15 ")):
+                    sc_.update(predictor=ss_, point_transform=a_ & 15)
+                    for c_ in sc_["components"]:
+                        del c_["ac_table"]
+                else:
+                    sc_.update(spectral=[ss_, se_], successive_approximation=[a_ >> 4, a_ & 15])
+                s["decoded"] = sc_
             if m not in (0xC4, 0xDB, 0xDA) and "decoded" not in s:
                 s["raw"] = Blob(body, p + 4)
             segs.append(s)
@@ -1387,8 +1407,13 @@ def _jpeg_pixels(data: bytes, frame, rep, orientation=None) -> dict:
         return {"note": "no frame header: pixels not decoded"}
     w, h = frame["width"], frame["height"]
     dc_only = w * h > jpegdec.MAX_PIXELS
+    proc = frame["process"]
+    if dc_only and proc.startswith("SOF3 "):
+        return {"note": f"pixel preview skipped: {w}x{h} lossless JPEG is over the pure-Python decode budget "
+                        f"({jpegdec.MAX_PIXELS} pixels; lossless data has no cheap reduced-size decode)"}
     if dc_only:
-        cap = jpegdec.MAX_DC_PROGRESSIVE_PIXELS if frame["process"].startswith("SOF2") else jpegdec.MAX_DC_PIXELS
+        cap = (jpegdec.MAX_DC_PROGRESSIVE_PIXELS if proc.startswith(("SOF2 ", "SOF10 "))
+               else jpegdec.MAX_DC_ARITH_PIXELS if proc.startswith("SOF9 ") else jpegdec.MAX_DC_PIXELS)
         if w * h > cap:
             return {"note": f"pixel preview skipped: {w}x{h} is over the pure-Python JPEG decode budget "
                             f"({jpegdec.MAX_PIXELS} pixels full size, {cap} pixels for the 1/8-scale DC preview)"}
@@ -1403,6 +1428,13 @@ def _jpeg_pixels(data: bytes, frame, rep, orientation=None) -> dict:
     for n in dict.fromkeys(dec.notes):
         rep.warn(f"JPEG pixels: {n}")
     image = {"decoded_as": {"L": "grayscale", "RGB": "RGB", "CMYK": "CMYK (shown as RGB without ICC)"}[mode]}
+    if dec.full and dec.precision != 8:
+        _mode, prec, full = dec.full
+        nc = 1 if mode == "L" else 3 if mode == "RGB" else 4
+        image["precision"] = (f"{prec}-bit samples (lossless JPEG); the preview and colour statistics are scaled to "
+                              f"8 bits")
+        image["sample_range"] = {ch: [min(full[i::nc]), max(full[i::nc])]
+                                 for i, ch in enumerate({1: "Y", 3: "RGB", 4: "CMYK"}[nc])}
     if dc_only:
         image["scale"] = (f"1/8 ({w}x{h}): DC coefficients only, one sample per 8x8 block (the full-size decode is over "
                           f"the {jpegdec.MAX_PIXELS}-pixel pure-Python budget); subsampled chroma box-upsampled")

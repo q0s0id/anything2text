@@ -264,13 +264,19 @@ def decode_samples(t: Tiff, raw: dict, notes: dict | None = None):
     if planar not in (1, 2):
         raise ValueError(f"planar configuration {planar} not decoded")
     bits = bps[0]
-    if any(b != bits for b in bps) or (bits, fmt) not in ((1, 1), (2, 1), (4, 1), (8, 1), (8, 2), (16, 1), (16, 2),
-                                                          (32, 1), (32, 2), (32, 3), (64, 3)):
+    lossless = comp == 7 and _lossless_jpeg_pieces(t, raw)
+    if lossless:  # DNG / lossless-JPEG TIFF: 2 – 16-bit samples straight from the JPEG decoder
+        if any(b != bits for b in bps) or not 2 <= bits <= 16 or fmt != 1 or planar != 1 or \
+                phot not in (0, 1, 2, 32803, 34892) or (phot == 2 and spp < 3):
+            raise ValueError(f"lossless JPEG with photometric {PHOTOMETRIC.get(phot, phot)} / {spp} x {bps}-bit "
+                             "samples not decoded")
+    elif any(b != bits for b in bps) or (bits, fmt) not in ((1, 1), (2, 1), (4, 1), (8, 1), (8, 2), (16, 1), (16, 2),
+                                                            (32, 1), (32, 2), (32, 3), (64, 3)):
         raise ValueError(f"bits per sample {bps} (sample format {fmt}) not decoded")
-    if comp == 7:
+    if comp == 7 and not lossless:
         if bits != 8 or fmt != 1 or planar != 1 or (phot, spp) not in ((0, 1), (1, 1), (2, 3), (6, 3), (5, 4)):
             raise ValueError(f"JPEG with photometric {PHOTOMETRIC.get(phot, phot)} / {spp} x {bits}-bit samples not decoded")
-    elif phot not in (0, 1, 2, 3, 5) or (phot == 2 and spp < 3) or (phot == 5 and (spp < 4 or g(332, 1) != 1)):
+    elif not lossless and phot not in (0, 1, 2, 3, 5) or (phot == 2 and spp < 3) or (phot == 5 and (spp < 4 or g(332, 1) != 1)):
         raise ValueError(f"photometric {PHOTOMETRIC.get(phot, phot)} / {spp} samples not decoded")
     if phot == 3 and (spp != 1 or bits > 16 or fmt != 1):
         raise ValueError("palette image with more than one sample / over 16 bits")
@@ -289,8 +295,11 @@ def decode_samples(t: Tiff, raw: dict, notes: dict | None = None):
         geo = lambda i: (0, i * rps, w, min(rps, h - i * rps))
     nps = spp if planar == 1 else 1  # samples per pixel inside one piece
     # typed array instead of a list: 1 / 2 / 4 / 8 bytes per sample (a 4096x4096 RGBA image would be ~540 MB as a list)
-    tc = {1: "B", 2: "b"}[fmt] if bits <= 8 else {(16, 1): "H", (16, 2): "h", (32, 1): "I", (32, 2): "i", (32, 3): "f",
-                                                   (64, 3): "d"}[(bits, fmt)]
+    if lossless:
+        tc = "B" if bits <= 8 else "H"
+    else:
+        tc = {1: "B", 2: "b"}[fmt] if bits <= 8 else {(16, 1): "H", (16, 2): "h", (32, 1): "I", (32, 2): "i",
+                                                       (32, 3): "f", (64, 3): "d"}[(bits, fmt)]
     if array(tc).itemsize * 8 < max(bits, 8):
         tc = {"I": "L", "i": "l"}[tc]
     vals = array(tc, bytes(array(tc).itemsize * w * h * spp))
@@ -315,6 +324,10 @@ def decode_samples(t: Tiff, raw: dict, notes: dict | None = None):
                 notes.setdefault("problems", []).append(f"{'tile' if 322 in raw else 'strip'} {i}: {problem}")
         elif comp == 50000:
             buf = zstd.decompress(bytes(src), max_output=need)
+        elif lossless:
+            _lossless_piece(bytes(src), raw[347][3] if 347 in raw else None, vals, w, h, x0, y0, pw, ph, spp,
+                            (1 << bits) - 1, notes, i)
+            continue
         elif comp == 7:
             buf = _jpeg_piece(bytes(src), raw[347][3] if 347 in raw else None, phot, pw, ph, nps, notes)
         else:
@@ -340,6 +353,42 @@ def decode_samples(t: Tiff, raw: dict, notes: dict | None = None):
             else:
                 vals[base + plane:base + n * spp:spp] = array(tc, v[:n])
     return w, h, spp, bits, fmt, 2 if comp == 7 and phot == 6 else phot, vals
+
+
+def _lossless_jpeg_pieces(t: Tiff, raw: dict) -> bool:
+    """True when the first strip / tile of a compression-7 image is a lossless (SOF3) JPEG, as in DNG raws."""
+    offs = _ints(raw[324][2] if 324 in raw else raw[273][2] if 273 in raw else [])
+    cnts = _ints(raw[325][2] if 325 in raw else raw[279][2] if 279 in raw else [])
+    if not offs or not cnts:
+        return False
+    head = bytes(t.d[t.base + offs[0]:t.base + offs[0] + min(cnts[0], 4096)])
+    sos = head.find(b"\xff\xda")
+    return head[:2] == b"\xff\xd8" and b"\xff\xc3" in head[:sos if sos > 0 else len(head)]
+
+
+def _lossless_piece(src, tables, vals, w, h, x0, y0, pw, ph, spp, maxv, notes, idx):
+    """One lossless-JPEG strip / tile -> its samples written into vals (chunky, full precision). The JPEG raster
+    (width x components samples per row, e.g. DNG's two-component LJ92 tiles) is the piece's row-major sample order."""
+    dec = jpegdec.Decoder(src, tables=bytes(tables) if tables else None, max_pixels=MAX_PIXELS)
+    try:
+        dec.decode("RGB")  # no colour conversion: the samples as stored
+    except jpegdec.JpegError as ex:
+        if notes is not None:
+            notes.setdefault("problems", []).append(f"piece {idx}: lossless JPEG: {ex}")
+        return
+    if notes is not None:
+        for n in dict.fromkeys(dec.notes):
+            if "interleaved" not in n:
+                notes.setdefault("problems", []).append(f"piece {idx}: JPEG: {n}")
+    full = dec.full[2]
+    rowlen = pw * spp
+    for y in range(min(ph, h - y0)):
+        row = full[y * rowlen:(y + 1) * rowlen]
+        n = min(pw, w - x0) * spp
+        if len(row) < n:
+            row = row + [0] * (n - len(row))
+        base = ((y0 + y) * w + x0) * spp
+        vals[base:base + n] = array(vals.typecode, [min(v, maxv) for v in row[:n]])
 
 
 def _jpeg_piece(src: bytes, tables, phot: int, pw: int, ph: int, nps: int, notes) -> bytes:
@@ -393,6 +442,12 @@ def decode_image(t: Tiff, raw: dict):
         return _interchange_jpeg(t, raw)
     notes = {}
     w, h, spp, bits, fmt, phot, vals = decode_samples(t, raw, notes)
+    if phot == 32803:
+        notes["cfa"] = ("colour filter array mosaic shown as grey, not demosaiced (the statistics are of the raw "
+                        "sensor samples)")
+        phot = 1
+    elif phot == 34892:
+        phot = 1 if spp < 3 else 2
     # display mapping to 8 bits
     if bits == 8 and fmt == 1:
         disp = vals
@@ -455,7 +510,8 @@ class TiffConverter:
     extensions = (".tif", ".tiff", ".dng", ".btf", ".tf8", ".nef", ".cr2", ".arw", ".pef", ".orf", ".srw", ".3fr", ".erf")
     description = ("Every IFD (chain, SubIFDs, Exif / GPS / Interop) with all tags, typed values and names (baseline, "
                    "Exif, DNG); strips / tiles (chunky or planar) of 1/2/4/8/16/32-bit integer and 32/64-bit float gray, "
-                   "RGB(A), YCbCr-JPEG, palette and CMYK images (none / LZW / Deflate / PackBits / zstd / JPEG, predictors 2 and 3; bilevel "
+                   "RGB(A), YCbCr-JPEG, palette and CMYK images (none / LZW / Deflate / PackBits / zstd / JPEG, lossless JPEG "
+                   "(DNG raw tiles: CFA mosaics / LinearRaw, 2 – 16 bits), predictors 2 and 3; bilevel "
                    "CCITT RLE, T.4 / Group 3 1-D and 2-D, T.6 / Group 4 fax; old-style JPEG / thumbnail IFDs through "
                    "JPEGInterchangeFormat) decoded to pixel stats + 8-bit PNG children.")
 
