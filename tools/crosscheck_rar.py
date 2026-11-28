@@ -1,9 +1,10 @@
 """Cross-check the RAR converter against `7z l -slt` (7-Zip's RAR handler): per entry name, size, packed size,
 CRC32, mtime (to the second), directory flag; stored members' bytes against `7z x`. Debian's 7z has no RAR codec,
 so decoded (compressed) members are compared with libarchive (libarchive.so.13 via ctypes, when installed): it decodes
-RAR 1.5 - 4.x (LZ, PPMd, filters) and RAR 5, but not RAR 3.x encryption.
+RAR 1.5 - 4.x (LZ, PPMd, filters) and RAR 5, but not RAR 3.x encryption. With --unrar PATH (RARLAB's freeware
+unrar, e.g. from rarlinux-x64-*.tar.gz) every converted member is compared with `unrar x` instead.
 
-    python3 tools/crosscheck_rar.py ARCHIVE.rar [...] [--password PW]
+    python3 tools/crosscheck_rar.py ARCHIVE.rar [...] [--password PW] [--unrar PATH]
 """
 from __future__ import annotations
 
@@ -88,6 +89,9 @@ def libarchive_entries(path):
     return out
 
 
+UNRAR = None
+
+
 def check(path, pw=None, verbose=True):
     from a2t.core import Options
     from a2t.registry import convert_bytes
@@ -116,10 +120,15 @@ def check(path, pw=None, verbose=True):
             diffs.append(f"{name}: directory flag differs")
     # stored member bytes
     with tempfile.TemporaryDirectory() as tmp:
-        r = subprocess.run(["7z", "x", "-y", f"-p{pw or 'x'}", f"-o{tmp}", path], capture_output=True, text=True,
-                           errors="replace")
-        unsupported = {line.split(" : ", 1)[1].strip() for line in (r.stdout + r.stderr).splitlines()
-                       if "Unsupported Method : " in line}  # 7-Zip builds without the RAR codec
+        if UNRAR:
+            subprocess.run([UNRAR, "x", "-idq", "-y", f"-p{pw or '-'}", os.path.abspath(path), tmp + os.sep],
+                           capture_output=True)
+            unsupported = set()
+        else:
+            r = subprocess.run(["7z", "x", "-y", f"-p{pw or 'x'}", f"-o{tmp}", path], capture_output=True, text=True,
+                               errors="replace")
+            unsupported = {line.split(" : ", 1)[1].strip() for line in (r.stdout + r.stderr).splitlines()
+                           if "Unsupported Method : " in line}  # 7-Zip builds without the RAR codec
         skipped = 0
         lib = libarchive_entries(path) if unsupported else None
         via_lib = 0
@@ -136,11 +145,14 @@ def check(path, pw=None, verbose=True):
                 continue
             p = os.path.join(tmp, e["name"])
             if not os.path.isfile(p):
-                diffs.append(f"{e['name']}: not extracted by 7z")
+                diffs.append(f"{e['name']}: not extracted by {'unrar' if UNRAR else '7z'}")
                 continue
+            if os.path.islink(p):  # unrar recreates symlinks; the converter keeps the link target text
+                continue
+            os.chmod(p, 0o600)  # unrar restores archived permissions (some fixtures have none)
             h = hashlib.sha256(open(p, "rb").read()).hexdigest()
             if h != rep.children[e["child"]].source["sha256"]:
-                diffs.append(f"{e['name']}: stored bytes differ from 7z x")
+                diffs.append(f"{e['name']}: bytes differ from {'unrar' if UNRAR else '7z'} x")
     if verbose:
         print(f"{'OK  ' if not diffs else 'DIFF'} {os.path.basename(path)}: {len(ours)} entries, "
               f"{sum(1 for e in ours if e.get('child') is not None)} converted"
@@ -152,7 +164,12 @@ def check(path, pw=None, verbose=True):
 
 
 def main(argv):
+    global UNRAR
     pw = None
+    if "--unrar" in argv:
+        i = argv.index("--unrar")
+        UNRAR = os.path.abspath(argv[i + 1])
+        del argv[i:i + 2]
     if "--password" in argv:
         i = argv.index("--password")
         pw = argv[i + 1]

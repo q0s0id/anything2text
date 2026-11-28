@@ -1,6 +1,7 @@
 """RAR converter (a2t.formats.rar). Samples: libarchive test fixtures (tests/samples/rar/NOTICE). expected_7z.json
 is the `7z l -slt` listing (7-Zip 25.01, TZ=UTC) of each sample: name, size, packed size, CRC, mtime, directory.
 Reference cross-check: tools/crosscheck_rar.py."""
+import hashlib
 import json
 import os
 import random
@@ -34,7 +35,7 @@ def ours(rep):
     return out
 
 
-@pytest.mark.parametrize("name", sorted(n for n in EXP if n != "rar4_encrypted_filenames.rar"))
+@pytest.mark.parametrize("name", sorted(EXP))
 def test_listing_matches_7z(name):
     rep = conv(name, (PW,) if "encrypted" in name else ())
     assert rep.format_id == "rar"
@@ -187,14 +188,58 @@ def test_rar5_encrypted_members_and_headers():
     assert all(b.get("encrypted_header") for b in rep.data["blocks"][3:])
 
 
-def test_rar4_encrypted():
+def test_rar4_encrypted_headers_need_password():
     rep = conv("rar4_encrypted_filenames.rar")
     assert rep.data["archive"]["headers_encrypted"] is True
-    assert any("headers are encrypted" in w for w in rep.warnings)
+    assert rep.summary["password"] == "not given" and not rep.data["entries"]
+    assert any("headers are encrypted" in w and "--password" in w for w in rep.warnings)
     assert len(rep.unparsed) == 1
-    rep = conv("rar4_encrypted.rar")
-    enc = [e for e in rep.data["entries"] if e.get("encrypted")]
-    assert enc and all("not attempted" in e["note"] for e in enc)
+    rep = conv("rar4_encrypted_filenames.rar", ("wrong",))
+    assert rep.summary["password"] == "wrong" and not rep.data["entries"]
+
+
+# libarchive's RAR 4 encryption fixtures: "This is from <name>"; in rar4_encrypted.rar a.txt / c.txt are plain,
+# b.txt uses "password" and d.txt "password2"; in the solid / encrypted-header ones all four use "password"
+@pytest.mark.parametrize("name,pws,status", [
+    ("rar4_encrypted.rar", (), {"b.txt": "not given", "d.txt": "not given"}),
+    ("rar4_encrypted.rar", (PW,), {"b.txt": "ok", "d.txt": "wrong"}),
+    ("rar4_encrypted.rar", ("password2", PW), {"b.txt": "ok", "d.txt": "ok"}),
+    ("rar4_encrypted_filenames.rar", (PW,), {n: "ok" for n in "abcd"}),
+    ("rar4_solid_encrypted.rar", ("nope", PW), {n: "ok" for n in "abcd"}),
+    ("rar4_solid_encrypted_filenames.rar", (PW,), {n: "ok" for n in "abcd"}),
+])
+def test_rar4_aes(name, pws, status):
+    rep = conv(name, pws)
+    status = {(k if "." in k else k + ".txt"): v for k, v in status.items()}
+    got = {e["name"]: e.get("password") for e in rep.data["entries"] if e.get("password")}
+    assert got == status
+    for e in rep.data["entries"]:
+        if e.get("child") is not None:
+            assert e["crc_ok"]
+            want = hashlib.sha256(f"This is from {e['name']}".encode()).hexdigest()
+            assert rep.children[e["child"]].source["sha256"] == want
+    if "filenames" in name:
+        assert rep.summary["password"] == "ok" and all(b.get("encrypted_header") for b in rep.data["blocks"][2:])
+    assert rep.summary["converted"] == sum(1 for v in status.values() if v == "ok") + (2 if name == "rar4_encrypted.rar" else 0)
+
+
+def test_rar3_key_schedule():
+    key, iv = rar.rar3_key("password", bytes.fromhex("be021b9a792a8a55"))
+    raw = open(os.path.join(D, "rar4_encrypted.rar"), "rb").read()
+    info = rar.parse4(raw, 0)
+    b = [f for f in info["files"] if f["name"] == "b.txt"][0]
+    from a2t import aes
+    from a2t.rar3unpack import Rar3Unpacker
+    plain = aes.cbc_decrypt(key, iv, raw[b["data_offset"]:b["data_offset"] + 32])
+    assert Rar3Unpacker().unpack(plain, 18) == b"This is from b.txt"
+    assert rar.rar3_key("x" * 29, b"12345678") is None
+
+
+def test_rar29_encryption_fixture_with_header_encryption():
+    rep = conv("rar_encryption_header.rar", ("12345678",))
+    assert rep.summary["password"] == "ok"
+    assert [(e["name"], e["password"], e["crc_ok"]) for e in rep.data["entries"]] == \
+        [("foo.txt", "ok", True), ("bar.txt", "ok", True)]
 
 
 def test_truncated_and_volume():
@@ -246,3 +291,30 @@ def test_crosscheck_tool():
     import crosscheck_rar
     assert crosscheck_rar.check(os.path.join(D, "rar_unicode.rar"), None, verbose=False)
     assert crosscheck_rar.check(os.path.join(D, "rar5_encrypted.rar"), PW, verbose=False)
+
+
+R4 = os.path.join(SAMPLES, "rar4")
+R4EXP = json.load(open(os.path.join(R4, "expected.json")))
+
+
+@pytest.mark.parametrize("name,decoder", [
+    ("normal.rar", {"AUDIO", "DELTA"}), ("solid.rar", {"AUDIO", "DELTA"}), ("ppm_text.rar", "ppm"),
+    ("rgb.rar", {"RGB"}), ("x86.rar", {"E8"}), ("fastest.rar", set()), ("headers_encrypted.rar", {"DELTA"})])
+def test_rar4_samples_from_rar624(name, decoder):
+    """tools/gen_rar4_samples.py (RAR 6.24 -ma4): every member decoded, identical to the original files (the same
+    archives were checked against unrar 6.24 / 7.12 x)."""
+    rep = convert_file(os.path.join(R4, name), Options(passwords=("pw4test",)))
+    assert not rep.warnings and not rep.errors, (rep.warnings, rep.errors)
+    got = {e["name"]: rep.children[e["child"]].source["sha256"] for e in rep.data["entries"] if e.get("child") is not None}
+    assert got == {n: R4EXP[n] for n in got} and len(got) == len([e for e in rep.data["entries"] if not e.get("directory")])
+    filters = set()
+    for e in rep.data["entries"]:
+        filters |= set((e.get("decoder") or {}).get("filters") or {})
+    if decoder == "ppm":
+        assert all(e["decoder"]["ppm_blocks"] for e in rep.data["entries"] if not e["stored"])
+    else:
+        assert filters == decoder
+    if name == "solid.rar":
+        assert rep.summary["solid"] and all(e.get("solid") for e in rep.data["entries"][1:])
+    if name == "headers_encrypted.rar":
+        assert rep.summary["password"] == "ok"

@@ -9,7 +9,9 @@ Data: stored members (method 0 / "m0") are converted as children with their CRC3
 are AES-256 encrypted are decrypted with --password (PBKDF2-HMAC-SHA256 key, password check value verified), and so
 are RAR 5 archives with encrypted headers (file names). RAR 5 compressed members (algorithm 0, solid or not, AES
 encrypted too) are decompressed by ``a2t.rar5unpack``, RAR 2.9 / 3.x / 4.x members (LZ + PPMd + VM standard filters,
-solid too) by ``a2t.rar3unpack``; the RAR 1.5 / 2.0 algorithms and the RAR 7 large-dictionary algorithm are not
+solid too) by ``a2t.rar3unpack``, RAR 3.x / 4.x AES-128 members and encrypted headers are decrypted with --password
+(SHA-1 key schedule, 2^18 rounds; RAR has no password check value, so the password whose output passes the CRC32 is
+the right one); the RAR 1.5 / 2.0 algorithms and the RAR 7 large-dictionary algorithm are not
 decoded: such members are listed with their packed bytes kept raw.
 
 Layouts from RARLAB's published format descriptions ("RAR 5.0 archive format" and the RAR 1.5 - 4.x technote)."""
@@ -158,24 +160,93 @@ def _ext_time4(d: bytes, p: int, mtime_dos: int):
     return out, p
 
 
-def parse4(d: bytes, start: int):
+_KEY3 = {}
+
+
+def rar3_key(password: str, salt: bytes):
+    """RAR 2.9 - 4.x AES-128 key + IV: SHA-1 over 2^18 rounds of UTF-16LE password + salt + 3-byte round counter.
+    Passwords over 28 characters would need RAR 2.9's in-place SHA-1 variant: None for those."""
+    k = (password, salt)
+    if k in _KEY3:
+        return _KEY3[k]
+    raw = password.encode("utf-16-le") + salt
+    if len(password) > 28:
+        return None
+    h = hashlib.sha1()
+    iv = bytearray(16)
+    for i in range(0x40000):
+        h.update(raw)
+        h.update(bytes((i & 0xFF, (i >> 8) & 0xFF, i >> 16)))
+        if not i & 0x3FFF:
+            iv[i >> 14] = h.copy().digest()[19]
+    dg = h.digest()
+    key = b"".join(dg[i:i + 4][::-1] for i in range(0, 16, 4))
+    if len(_KEY3) > 256:
+        _KEY3.clear()
+    _KEY3[k] = (key, bytes(iv))
+    return _KEY3[k]
+
+
+def _decrypt_header4(d, p, passwords):
+    """Encrypted RAR 3.x block at p (8-byte salt + AES header padded to 16) -> (header bytes, data start, password)
+    or None when no password gives a header with a valid CRC."""
+    from .. import aes
+    if p + 8 + 16 > len(d):
+        return None
+    salt = d[p:p + 8]
+    for pw in passwords:
+        kv = rar3_key(pw, salt)
+        if kv is None:
+            continue
+        first = aes.cbc_decrypt(kv[0], kv[1], d[p + 8:p + 24])
+        size = struct.unpack_from("<H", first, 5)[0]
+        if size < 7:
+            continue
+        padded = (size + 15) // 16 * 16
+        if p + 8 + padded > len(d):
+            continue
+        hdr = aes.cbc_decrypt(kv[0], kv[1], d[p + 8:p + 8 + padded])[:size]
+        if zlib.crc32(hdr[2:]) & 0xFFFF == struct.unpack_from("<H", hdr)[0]:
+            return hdr, p + 8 + padded, pw
+    return None
+
+
+def parse4(d: bytes, start: int, passwords=()):
     blocks, files, arch = [], [], {}
     p = start + 7
     blocks.append({"offset": start, "type": "marker", "size": 7})
     problems = []
     end_seen = False
+    henc = None
+    pws = [x for x in passwords if x]
     while p + 7 <= len(d) and len(blocks) < MAX_BLOCKS:
-        crc, typ, flags, size = struct.unpack_from("<HBHH", d, p)
-        if size < 7 or p + size > len(d):
+        if henc is not None:
+            r = _decrypt_header4(d, p, [henc["_pw"]] if henc.get("_pw") else pws)
+            if r is None:
+                if henc.get("_pw"):
+                    problems.append(f"encrypted header at {p} does not decrypt (damaged)")
+                else:
+                    henc["password"] = "wrong" if pws else "not given"
+                break
+            buf, data_start, pw = r
+            henc["password"] = "ok"
+            henc["_pw"] = pw
+            hp = 0
+        else:
+            buf, hp = d, p
+        crc, typ, flags, size = struct.unpack_from("<HBHH", buf, hp)
+        if size < 7 or hp + size > len(buf):
             problems.append(f"block at {p}: header size {size} invalid / truncated")
             break
-        add = struct.unpack_from("<I", d, p + 7)[0] if flags & 0x8000 and size >= 11 else 0
-        hdr = d[p:p + size]
+        add = struct.unpack_from("<I", buf, hp + 7)[0] if flags & 0x8000 and size >= 11 else 0
+        hdr = buf[hp:hp + size]
         calc = zlib.crc32(hdr[2:]) & 0xFFFF
-        if typ == 0x73:  # archive header CRC covers the reserved fields too
-            pass
+        if henc is None:
+            data_start = p + size
         b = {"offset": p, "type": TYPE4.get(typ, f"0x{typ:02x}"), "flags": f"0x{flags:04x}", "header_size": size,
              "crc_ok": calc == crc}
+        if henc is not None:
+            b["encrypted_header"] = True
         if add:
             b["data_size"] = add
         if calc != crc and typ != 0x74:
@@ -186,16 +257,16 @@ def parse4(d: bytes, start: int):
                     "recovery_record": bool(flags & 0x40), "headers_encrypted": bool(flags & 0x80),
                     "first_volume": bool(flags & 0x100)}
             blocks.append(b)
-            p += size
-            if flags & 0x80:
-                break  # the rest is AES-128 encrypted (RAR 3.x key schedule): not attempted
+            p = data_start
+            if flags & 0x80 and henc is None:
+                henc = {"cipher": "AES-128 (RAR 3.x)", "password": "not given" if not pws else "wrong"}
             continue
         if typ in (0x74, 0x7A):
-            f = _file4(d, p, flags, size, typ)
+            f = _file4(buf, hp, flags, size, typ)
             f["header_crc_ok"] = calc == crc
             if calc != crc:
                 problems.append(f"{'file' if typ == 0x74 else 'service'} header at {p} ({f.get('name')}): CRC mismatch")
-            f["data_offset"] = p + size
+            f["data_offset"] = data_start
             add = f["packed_size"]
             b["data_size"] = add
             if typ == 0x74:
@@ -207,10 +278,13 @@ def parse4(d: bytes, start: int):
         blocks.append(b)
         if typ == 0x7B:
             end_seen = True
-            p += size
+            p = data_start
             break
-        p += size + add
-    return {"archive": arch, "blocks": blocks, "files": files, "end": p, "end_seen": end_seen, "problems": problems}
+        p = data_start + add
+    if henc is not None:
+        henc.pop("_pw", None)
+    return {"archive": arch, "blocks": blocks, "files": files, "end": p, "end_seen": end_seen, "problems": problems,
+            "header_encryption": henc}
 
 
 def _file4(d, p, flags, size, typ):
@@ -636,7 +710,7 @@ def merge_volumes(first_data: bytes, info: dict, fmt: str, vols: list, pws) -> t
     for i, v in enumerate(vols, 1):
         with open(v, "rb") as fh:
             d = fh.read()
-        vi = parse5(d, 0, pws) if fmt == "RAR 5" and d[:8] == SIG5 else parse4(d, 0) if d[:7] == SIG4 else None
+        vi = parse5(d, 0, pws) if fmt == "RAR 5" and d[:8] == SIG5 else parse4(d, 0, pws) if d[:7] == SIG4 else None
         vlist.append({"index": i, "name": os.path.basename(v), "size": len(d)})
         if vi is None:
             problems.append(f"volume {os.path.basename(v)}: not a {fmt} archive")
@@ -672,7 +746,7 @@ class RarConverter:
     description = ("RAR 1.5 - 4.x and RAR 5 / 7: block headers with CRCs, archive flags, every file / service record "
                    "(names, sizes, times, attributes, hashes, method, dictionary, encryption, links, owner), stored "
                    "members converted as children, RAR 5 compressed members decompressed (AES with --password, encrypted "
-                   "headers too), RAR 2.9 - 4.x compressed members decompressed (LZ, PPMd, VM filters).")
+                   "headers too), RAR 2.9 - 4.x compressed members decompressed (LZ, PPMd, VM filters), RAR 3.x / 4.x AES-128 with --password.")
 
     def sniff(self, head, path):
         return 0.95 if head[:7] == SIG4 or head[:8] == SIG5 else 0.0
@@ -742,6 +816,40 @@ class RarConverter:
             f["_unpack_stats"]["filters"] = dict(st["filters"])
         return body, None, unp
 
+    def _decrypt4(self, f, raw, pws, unp, rep):
+        """RAR 2.9 - 4.x AES-128 member -> (body or None, note, solid decoder state, password status). RAR has no
+        password check value: the password whose output passes the CRC32 is the right one."""
+        import copy
+        from .. import aes
+        ver = f.get("_unp_ver") or 0
+        if ver < 29:
+            return None, "encrypted with the RAR 1.5 / 2.0 cipher (not supported)", None, "not tried"
+        if not pws:
+            return None, "encrypted (password not given)", None, "not given"
+        salt = bytes.fromhex(f.get("salt") or "")
+        data = bytes(raw[:len(raw) // 16 * 16])
+        tried = 0
+        for pw in pws:
+            kv = rar3_key(pw, salt)
+            if kv is None:
+                continue
+            tried += 1
+            plain = aes.cbc_decrypt(kv[0], kv[1], data) if data else b""
+            if f["stored"]:
+                body = plain[:f["size"]]
+                if zlib.crc32(body) == f["_crc"]:
+                    return body, None, unp, "ok"
+                continue
+            state = copy.deepcopy(unp) if unp is not None and len(pws) > 1 else unp
+            body, note, state = self._unpack4(f, plain, state, rep)
+            if body is not None and zlib.crc32(body) == f["_crc"]:
+                return body, None, state, "ok"
+            if note and ("not supported" in note or "budget" in note or "preceding" in note):
+                return None, note, None, "not checked"
+        if not tried:
+            return None, "encrypted (passwords over 28 characters are not supported)", None, "not tried"
+        return None, "encrypted (password wrong)", None, "wrong"
+
     def convert(self, data, path, opts) -> Report:
         rep = Report(self.id, self.name)
         pws = [p for p in (getattr(opts, "passwords", ()) or ()) if p]
@@ -750,7 +858,7 @@ class RarConverter:
             info = parse5(data, 0, pws)
         elif data[:7] == SIG4:
             fmt = "RAR 1.5 - 4.x"
-            info = parse4(data, 0)
+            info = parse4(data, 0, pws)
         else:
             rep.errors.append({"converter": self.id, "error": "no RAR signature"})
             rep.unparsed.append(Blob(data, 0, "data"))
@@ -789,7 +897,10 @@ class RarConverter:
             elif f.get("split_before") or f.get("split_after"):
                 note = "split across volumes"
             elif f.get("encrypted") and fmt != "RAR 5":
-                note = "encrypted (RAR 3.x AES-128 not attempted)"
+                body, note, unp3, st = self._decrypt4(f, raw, pws, unp3, rep)
+                e["password"] = st
+                if body is not None and f.get("_unpack_stats"):
+                    e["decoder"] = f["_unpack_stats"]
             elif not f["stored"] and fmt != "RAR 5":
                 body, note, unp3 = self._unpack4(f, raw, unp3, rep)
                 if body is not None and f.get("_unpack_stats"):
@@ -852,27 +963,22 @@ class RarConverter:
             entries.append(e)
         end = info.get("end", len(data))
         he = info.get("header_encryption")
-        locked = bool(he and he["password"] != "ok") or bool(info["archive"].get("headers_encrypted"))
+        locked = bool(he and he["password"] != "ok")
         if end < len(data) and not locked:
             tail = data[end:]
             if tail.strip(b"\0"):
                 rep.warn(f"{len(tail)} byte(s) after the RAR end")
             rep.unparsed.append(Blob(tail, end, "bytes after the RAR archive"))
-        if not info["end_seen"] and not info["archive"].get("headers_encrypted") and \
-                not (info.get("header_encryption") and info["header_encryption"]["password"] != "ok"):
+        if not info["end_seen"] and not locked:
             rep.warn("no end-of-archive block (truncated archive or a volume)")
         if crc_bad:
             rep.warn(f"{crc_bad} member(s) fail their CRC32 / BLAKE2sp check")
         if undecoded:
             rep.warn(f"{undecoded} member(s) not decoded (compressed / encrypted / split); packed bytes kept raw")
         if he and he["password"] != "ok":
-            rep.warn(f"RAR 5 headers are encrypted (file names too); password {he['password']}"
-                     + ("; give it with --password" if he["password"] == "not given" else ""))
+            rep.warn(f"{'RAR 5' if fmt == 'RAR 5' else 'RAR 3.x / 4.x'} headers are encrypted (file names too); "
+                     f"password {he['password']}" + ("; give it with --password" if he["password"] == "not given" else ""))
             rep.unparsed.append(Blob(data[info["end"]:], info["end"], "encrypted RAR headers + data"))
-        if info["archive"].get("headers_encrypted"):
-            rep.warn("RAR 3.x / 4.x headers are encrypted (AES-128); not attempted")
-            p = info["blocks"][-1]["offset"] + info["blocks"][-1]["header_size"]
-            rep.unparsed.append(Blob(data[p:], p, "encrypted RAR headers + data"))
         rep.data = {"format": fmt, "archive": info["archive"], "header_encryption": he, "volumes": volumes,
                     "blocks": info["blocks"], "entries": entries}
         files = [e for e in entries if not e.get("service")]
