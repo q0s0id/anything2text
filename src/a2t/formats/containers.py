@@ -424,7 +424,7 @@ class TarConverter:
 class CfbConverter:
     id = "cfb"
     name = "OLE2 compound file (doc/xls/ppt/msi/msg/…)"
-    extensions = (".doc", ".xls", ".ppt", ".msi", ".msg", ".pub", ".vsd", ".mpp", ".db", ".max")
+    extensions = (".doc", ".xls", ".ppt", ".msg", ".pub", ".vsd", ".mpp", ".db", ".max")
     description = "Directory tree, every stream (raw), summary-information property sets, strings per stream."
 
     def sniff(self, head, path):
@@ -447,6 +447,9 @@ class CfbConverter:
         if "__properties_version1.0" in root_names and any(n.startswith("__substg1.0_") for n in root_names) and not getattr(opts, "_cfb_plain", False):
             from ..registry import get
             return get("msg").convert(data, path, opts)  # an Outlook message whose directory was beyond the sniff window
+        if "\u4840\u3f3f\u4577\u446c\u3e6a\u44b2\u482f" in root_names and not getattr(opts, "_cfb_plain", False):
+            from ..registry import get
+            return get("msi").convert(data, path, opts)  # Windows Installer database (encoded "!_StringPool" stream)
         if not getattr(opts, "_cfb_plain", False):  # legacy Office file whose directory was beyond the sniff window
             low = {n.lower() for n in root_names}
             for stream, fid in (("worddocument", "doc"), ("workbook", "xls"), ("book", "xls"), ("powerpoint document", "ppt")):

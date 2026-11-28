@@ -72,6 +72,7 @@ FORMAT_MODULES = [
     "a2t.formats.gamedata",
     "a2t.formats.firmware",
     "a2t.formats.chm",
+    "a2t.formats.msi",
     "a2t.formats.lzop",
     "a2t.formats.generic",
 ]
