@@ -4,7 +4,7 @@ Last updated: 2026-11-28 22:58 MSK (latest: **WebP real-world check (Google gall
 
 ## Done
 
-- WebP real-world check + speed (2026-11-28 22:50–22:58 MSK, commit SEE_GIT_LOG; suite 1465 passed, 3 skipped): the
+- WebP real-world check + speed (2026-11-28 22:50–22:58 MSK, commit 69a070e; suite 1465 passed, 3 skipped): the
   Google WebP gallery (5 lossy photos up to 1280x720, 5 lossy+alpha and 5 lossless images of gallery3, 2 animations
   from gstatic / the web; downloaded for the check only, not committed) converts with every still image and every
   composited animation frame (100 / 100 and 12 / 12) identical to Pillow. VP8 speed-up: lookup tables for the YUV ->
