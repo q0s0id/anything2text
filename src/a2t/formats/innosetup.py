@@ -24,7 +24,7 @@ TSetupFileVerification, 7-Zip DLL), 6.5.2 (64-bit chunk offsets, image back colo
 colours, 4-string languages), 6.6.1 (image opacity, count -1 = same images), 6.7.0 (UsePrevious* strings, 57-bit
 option sets, 64-bit block sizes, back images, Byte levels), 7.0.0.1 ([Run] OnLog), 7.0.0.3 (CompiledCodeVersion,
 per-entry Bitness instead of 32bit / 64bit flags), 7.1.1 (no BaseFilename), 7.2.0 (zstd, no PowerUser privileges).
-Decoded: 5.5.0 – 6.4.x (ANSI and Unicode) and the IDs in NEW_DECODED. Older and unknown newer installers get the
+Decoded: 4.2.2 – 6.4.x (ANSI and Unicode; pre-5.5 branches transcribed from innoextract) and the IDs in NEW_DECODED. Older and unknown newer installers get the
 loader table, version and block checks with an explicit warning instead of a guessed decode."""
 from __future__ import annotations
 
@@ -45,7 +45,7 @@ LDR_IDS = {
     b"rDlPtS\xcd\xe6\xd7{\x0b*": (5, 1, 5), b"nS5W7dT\x83\xaa\x1b\x0fj": (5, 1, 5),
 }
 _LDR_RE = re.compile(b"rDlPtS|nS5W7dT")
-MIN_DECODED = (5, 5, 0, 0)
+MIN_DECODED = (4, 2, 2, 0)
 MAX_DECODED = (6, 4, 99, 99)
 # Newer setup data versions whose layouts were transcribed from Shared.Struct.pas (issrc tags) and verified on real
 # ISCC builds / Inno Setup's own setups; any other newer ID stays guarded (loader, ID, blocks, header strings only).
@@ -84,6 +84,9 @@ def find_loader(data: bytes):
             continue
         if t.get("crc_ok") is not False:
             return t
+        s0 = t.get("setup0_offset") or 0
+        if not bytes(data[s0:s0 + 13]).startswith((b"Inno Setup", b"My Inno Setup")):
+            continue  # bad CRC and no setup data where it points: the ID bytes are just a constant in code
         first = first or t
     return first
 
@@ -300,9 +303,12 @@ class _Layout:
         S = ["app_name", "app_versioned_name", "app_id", "app_copyright", "app_publisher", "app_publisher_url"]
         if self.ge(5, 1, 13): S.append("app_support_phone")
         S += ["app_support_url", "app_updates_url", "app_version", "default_dir_name", "default_group_name", "base_filename"]
+        old = self.lt(5, 2, 5)  # license / info texts and the compiled [Code] sat earlier in the header before 5.2.5
+        if old: S += ["*license_text", "*info_before_text", "*info_after_text"]
         S += ["uninstall_files_dir", "uninstall_display_name", "uninstall_display_icon", "app_mutex",
               "default_user_info_name", "default_user_info_org", "default_user_info_serial"]
-        S += ["app_readme_file", "app_contact", "app_comments", "app_modify_path"]
+        if old: S.append("*compiled_code")
+        if self.ge(4, 2, 4): S += ["app_readme_file", "app_contact", "app_comments", "app_modify_path"]
         if self.ge(5, 3, 8): S.append("create_uninstall_registry_key")
         if self.ge(5, 3, 10): S.append("uninstallable")
         if self.ge(5, 5, 0): S.append("close_applications_filter")
@@ -314,16 +320,24 @@ class _Layout:
         if self.ge(6, 7, 0): S += ["use_previous_app_dir", "use_previous_group", "use_previous_setup_type",
                                    "use_previous_tasks", "use_previous_user_info"]  # were option flags before
         if self.ge(7, 1, 1): S.remove("base_filename")
-        for k in S:
-            h[k] = r.s()
-        for k in ("license_text", "info_before_text", "info_after_text"):
-            h[k] = r.a().decode("cp1252", "replace")
-        if self.ge(5, 2, 1) and self.lt(5, 3, 10):
-            h["uninstaller_signature"] = r.s()
-        if True:
+        def code():
             cc = r.a()
             h["compiled_code"] = {"bytes": len(cc), "sha256": hashlib.sha256(cc).hexdigest()} if cc else None
             self.compiled_code = cc
+        for k in S:
+            if k == "*compiled_code":
+                code()
+            elif k.startswith("*"):
+                h[k[1:]] = r.a().decode("cp1252", "replace")
+            else:
+                h[k] = r.s()
+        if not old:
+            for k in ("license_text", "info_before_text", "info_after_text"):
+                h[k] = r.a().decode("cp1252", "replace")
+        if self.ge(5, 2, 1) and self.lt(5, 3, 10):
+            h["uninstaller_signature"] = r.s()
+        if not old:
+            code()
         if not self.u:
             lb = r.take(32)
             h["lead_bytes"] = [i for i in range(256) if lb[i // 8] >> (i % 8) & 1]
@@ -339,6 +353,8 @@ class _Layout:
             h["back_color"], h["back_color2"] = f"{r.u32():08X}", f"{r.u32():08X}"
         if self.lt(5, 5, 7):
             h["image_back_color"] = f"{r.u32():08X}"
+        if self.lt(5, 0, 4):
+            h["small_image_back_color"] = f"{r.u32():08X}"
         if self.ge(6, 0, 0):
             if self.lt(6, 6, 0):
                 h["wizard_style"] = r.enum(["classic", "modern"])
@@ -373,7 +389,11 @@ class _Layout:
             h["password_salt"] = r.take(8).hex()
         h["extra_disk_space_required"] = r.i64()
         h["slices_per_disk"] = r.u32()
+        if self.lt(5, 0, 0):
+            h["install_mode"] = r.enum(["normal", "silent", "very_silent"])
         h["uninstall_log_mode"] = r.enum(["append", "new", "overwrite"])
+        if self.lt(5, 0, 0):
+            h["uninstall_style"] = r.enum(["classic", "modern"])
         h["dir_exists_warning"] = r.enum(["auto", "no", "yes"])
         if self.ge(7, 2, 0):
             h["privileges_required"] = r.enum(["none", "admin", "lowest"])
@@ -386,16 +406,19 @@ class _Layout:
         h["show_language_dialog"] = r.enum(["yes", "no", "auto"])
         h["language_detection"] = r.enum(["uilanguage", "locale", "none"])
         h["compression"] = r.enum(["stored", "zlib", "bzip2", "lzma1", "lzma2"] + (["zstd"] if self.ge(7, 2, 0) else [])) \
-            if self.ge(5, 3, 9) else r.enum(["stored", "zlib", "bzip2", "lzma1"])
-        if self.lt(6, 3, 0):
+            if self.ge(5, 3, 9) else r.enum(["stored", "zlib", "bzip2", "lzma1"]) if self.ge(4, 2, 6) \
+            else r.enum(["stored", "bzip2", "lzma1"]) if self.ge(4, 2, 5) else r.enum(["zlib", "bzip2", "lzma1"])
+        if self.lt(6, 3, 0) and self.ge(5, 1, 0):
             A = ["unknown", "x86", "x64", "ia64"] + (["arm64"] if self.ge(5, 6, 0) else [])
             h["architectures_allowed"] = r.flags(A)
             h["architectures_install_in_64bit_mode"] = r.flags(A)
         if self.ge(5, 2, 1) and self.lt(5, 3, 10):
             h["signed_uninstaller_original_size"], h["signed_uninstaller_header_checksum"] = r.u32(), r.u32()
-        h["disable_dir_page"] = r.enum(["auto", "no", "yes"])
-        h["disable_program_group_page"] = r.enum(["auto", "no", "yes"])
-        h["uninstall_display_size"] = r.u64() if self.ge(5, 5, 0) else r.u32()
+        if self.ge(5, 3, 3):
+            h["disable_dir_page"] = r.enum(["auto", "no", "yes"])
+            h["disable_program_group_page"] = r.enum(["auto", "no", "yes"])
+        if self.ge(5, 3, 6):
+            h["uninstall_display_size"] = r.u64() if self.ge(5, 5, 0) else r.u32()
         F = ["DisableStartupPrompt"] + (["Uninstallable"] if self.lt(5, 3, 10) else []) + ["CreateAppDir"]
         if self.lt(5, 3, 3): F.append("DisableDirPage")
         if self.lt(5, 3, 3): F.append("DisableProgramGroupPage")
@@ -417,9 +440,12 @@ class _Layout:
         F += ["UninstallRestartComputer", "RestartIfNeededByRun", "ShowTasksTreeLines", "AllowCancelDuringInstall",
               "WizardImageStretch", "AppendDefaultDirName", "AppendDefaultGroupName"]
         if self.lt(6, 5, 0): F.append("EncryptionUsed")
-        if self.lt(5, 6, 1): F.append("ChangesEnvironment")
-        if not self.u: F.append("ShowUndisplayableLanguages")
-        F += ["SetupLogging", "SignedUninstaller", "UsePreviousLanguage", "DisableWelcomePage"]
+        if self.ge(5, 0, 4) and self.lt(5, 6, 1): F.append("ChangesEnvironment")
+        if not self.u and self.ge(5, 1, 7): F.append("ShowUndisplayableLanguages")
+        if self.ge(5, 1, 13): F.append("SetupLogging")
+        if self.ge(5, 2, 1): F.append("SignedUninstaller")
+        if self.ge(5, 3, 8): F.append("UsePreviousLanguage")
+        if self.ge(5, 3, 9): F.append("DisableWelcomePage")
         if self.ge(5, 5, 0): F += ["CloseApplications", "RestartApplications", "AllowNetworkDrive"]
         if self.ge(5, 5, 7): F.append("ForceCloseApplications")
         if self.ge(6, 0, 0): F += ["AppNameHasConsts", "UsePreviousPrivileges"]
@@ -430,6 +456,11 @@ class _Layout:
         if self.ge(6, 7, 0): F += ["RedirectionGuard", "WizardBevelsHidden"]
         # 6.7.0+: the set is padded to 57 members (shUnusedPadding = 56) so it is 8 bytes in 32- and 64-bit builds
         h["options"] = r.flags(F, nbits=57 if self.ge(6, 7, 0) else None)
+        if self.lt(5, 3, 3):  # still option flags then
+            h["disable_dir_page"] = "yes" if "DisableDirPage" in h["options"] else "no"
+            h["disable_program_group_page"] = "yes" if "DisableProgramGroupPage" in h["options"] else "no"
+        if self.lt(5, 5, 0):  # not stored: always on before the AllowNetworkDrive directive existed
+            h["implied_options"] = ["AllowNetworkDrive"]
         return h
 
     def cond(self, r, e):
@@ -457,7 +488,8 @@ class _Layout:
             r.u32()
         e["dialog_font_size"] = r.u32()
         e["title_font_size"], e["welcome_font_size"], e["copyright_font_size"] = r.u32(), r.u32(), r.u32()
-        e["right_to_left"] = bool(r.u8())
+        if self.ge(5, 2, 3):
+            e["right_to_left"] = bool(r.u8())
         return e
 
     def message(self, r):
@@ -487,7 +519,8 @@ class _Layout:
         e["extra_disk_space_required"] = r.u64()
         e["level"], e["used"] = (r.u8() if self.ge(6, 7, 0) else r.i32()), bool(r.u8())
         e.update(r.winver())
-        e["options"] = r.flags(["Fixed", "Restart", "DisableNoUninstallWarning", "Exclusive", "DontInheritCheck"])
+        e["options"] = r.flags(["Fixed", "Restart", "DisableNoUninstallWarning", "Exclusive"] +
+                               (["DontInheritCheck"] if self.ge(4, 2, 3) else []))
         e["size"] = r.u64()
         return e
 
@@ -496,7 +529,8 @@ class _Layout:
              "languages": r.s(), "check": r.s()}
         e["level"], e["used"] = (r.u8() if self.ge(6, 7, 0) else r.i32()), bool(r.u8())
         e.update(r.winver())
-        e["options"] = r.flags(["Exclusive", "Unchecked", "Restart", "CheckedOnce", "DontInheritCheck"])
+        e["options"] = r.flags(["Exclusive", "Unchecked", "Restart", "CheckedOnce"] +
+                               (["DontInheritCheck"] if self.ge(4, 2, 3) else []))
         return e
 
     def directory(self, r):
@@ -505,15 +539,17 @@ class _Layout:
         e["attributes"] = r.u32()
         e.update(r.winver())
         e["permission"] = r.i16()
-        e["options"] = r.flags(["UninsNeverUninstall", "DeleteAfterInstall", "UninsAlwaysUninstall",
-                                "SetNtfsCompression", "UnsetNtfsCompression"])
+        e["options"] = r.flags(["UninsNeverUninstall", "DeleteAfterInstall", "UninsAlwaysUninstall"] +
+                               (["SetNtfsCompression", "UnsetNtfsCompression"] if self.ge(5, 2, 0) else []))
         return e
 
     def issig_key(self, r):
         return {"public_x": r.s(), "public_y": r.s(), "runtime_id": r.s()}
 
     def file(self, r):
-        e = {"source": r.s(), "destination": r.s(), "install_font_name": r.s(), "strong_assembly_name": r.s()}
+        e = {"source": r.s(), "destination": r.s(), "install_font_name": r.s()}
+        if self.ge(5, 2, 5):
+            e["strong_assembly_name"] = r.s()
         self.cond(r, e)
         if self.ge(6, 5, 0):
             for k in ("excludes", "download_issig_source", "download_user_name", "download_password", "extract_archive_password"):
@@ -533,19 +569,24 @@ class _Layout:
              "RegisterTypeLib", "SharedFile", "CompareTimeStamp", "FontIsNotTrueType", "SkipIfSourceDoesntExist",
              "OverwriteReadOnly", "OverwriteSameVersion", "CustomDestName", "OnlyIfDestFileExists", "NoRegError",
              "UninsRestartDelete", "OnlyIfDoesntExist", "IgnoreVersion", "PromptIfOlder", "DontCopy",
-             "UninsRemoveReadOnly", "RecurseSubDirsExternal", "ReplaceSameVersionIfContentsDiffer",
-             "DontVerifyChecksum", "UninsNoSharedFilePrompt", "CreateAllSubDirs"] + \
-            (["32bit", "64bit"] if self.lt(7, 0, 0, 3) else []) + ["ExternalSizePreset", "SetNtfsCompression", "UnsetNtfsCompression", "GacInstall"] + \
-            (["Download", "ExtractArchive"] if self.ge(6, 5, 0) else [])
+             "UninsRemoveReadOnly", "RecurseSubDirsExternal", "ReplaceSameVersionIfContentsDiffer"]
+        if self.ge(4, 2, 5): F.append("DontVerifyChecksum")
+        if self.ge(5, 0, 3): F.append("UninsNoSharedFilePrompt")
+        if self.ge(5, 1, 0): F.append("CreateAllSubDirs")
+        if self.ge(5, 1, 2) and self.lt(7, 0, 0, 3): F += ["32bit", "64bit"]
+        if self.ge(5, 2, 0): F += ["ExternalSizePreset", "SetNtfsCompression", "UnsetNtfsCompression"]
+        if self.ge(5, 2, 5): F.append("GacInstall")
+        if self.ge(6, 5, 0): F += ["Download", "ExtractArchive"]
         e["options"] = r.flags(F, nbits=57 if self.ge(6, 7, 0) else None)  # 6.7.0+: padded to 57 members (8 bytes)
-        e["file_type"] = r.enum(["user_file", "uninstaller_exe"])
+        e["file_type"] = r.enum(["user_file", "uninstaller_exe"] + (["regsvr_exe"] if self.lt(5, 0, 0) else []))
         return e
 
     def icon(self, r):
         e = {"name": r.s(), "filename": r.s(), "parameters": r.s(), "working_dir": r.s(), "icon_file": r.s(),
              "comment": r.s()}
         self.cond(r, e)
-        e["app_user_model_id"] = r.s()
+        if self.ge(5, 3, 5):
+            e["app_user_model_id"] = r.s()
         if self.ge(6, 1, 0):
             g = r.take(16)
             e["toast_activator_clsid"] = "{%08X-%04X-%04X-%s-%s}" % (struct.unpack_from("<IHH", g) + (g[8:10].hex().upper(), g[10:].hex().upper()))
@@ -554,8 +595,9 @@ class _Layout:
         e["close_on_exit"] = r.enum(["no_setting", "yes", "no"])
         e["hotkey"] = r.u16()
         F = ["UninsNeverUninstall", "CreateOnlyIfFileExists", "UseAppPaths"]
-        if self.lt(6, 3, 0): F.append("FolderShortcut")
-        F += ["ExcludeFromShowInNewInstall", "PreventPinning"]
+        if self.ge(5, 0, 3) and self.lt(6, 3, 0): F.append("FolderShortcut")
+        if self.ge(5, 4, 2): F.append("ExcludeFromShowInNewInstall")
+        if self.ge(5, 5, 0): F.append("PreventPinning")
         if self.ge(6, 1, 0): F.append("HasAppUserModelToastActivatorCLSID")
         e["options"] = r.flags(F)
         return e
@@ -575,13 +617,13 @@ class _Layout:
         hk = r.u32()
         e["root"] = HIVES.get(hk | 0x80000000, f"{hk:08X}")
         e["permission"] = r.i16()
-        e["value_type"] = r.enum(["none", "string", "expandsz", "dword", "binary", "multisz", "qword"])
+        e["value_type"] = r.enum(["none", "string", "expandsz", "dword", "binary", "multisz"] + (["qword"] if self.ge(5, 2, 5) else []))
         if self.ge(7, 0, 0, 3):
             e["bitness"] = r.enum(BITNESS)
         e["options"] = r.flags(["CreateValueIfDoesntExist", "UninsDeleteValue", "UninsClearValue",
                                 "UninsDeleteEntireKey", "UninsDeleteEntireKeyIfEmpty", "PreserveStringType",
                                 "DeleteKey", "DeleteValue", "NoError", "DontCreateKey"] +
-                               (["32bit", "64bit"] if self.lt(7, 0, 0, 3) else []))
+                               (["32bit", "64bit"] if self.ge(5, 1, 0) and self.lt(7, 0, 0, 3) else []))
         return e
 
     def delete(self, r):
@@ -593,7 +635,10 @@ class _Layout:
 
     def run(self, r):
         e = {"filename": r.s(), "parameters": r.s(), "working_dir": r.s(), "run_once_id": r.s(),
-             "status_message": r.s(), "verb": r.s(), "description": r.s()}
+             "status_message": r.s()}
+        if self.ge(5, 1, 13):
+            e["verb"] = r.s()
+        e["description"] = r.s()
         self.cond(r, e)
         if self.ge(7, 0, 0, 1):
             e["on_log"] = r.s()
@@ -603,7 +648,8 @@ class _Layout:
         if self.ge(7, 0, 0, 3):
             e["bitness"] = r.enum(BITNESS)
         F = ["ShellExec", "SkipIfDoesntExist", "PostInstall", "Unchecked", "SkipIfSilent", "SkipIfNotSilent",
-             "HideWizard"] + (["32bit", "64bit"] if self.lt(7, 0, 0, 3) else []) + ["RunAsOriginalUser"]
+             "HideWizard"] + (["32bit", "64bit"] if self.ge(5, 1, 10) and self.lt(7, 0, 0, 3) else []) + \
+            (["RunAsOriginalUser"] if self.ge(5, 2, 0) else [])
         if self.ge(6, 1, 0): F.append("DontLogParameters")
         if self.ge(6, 3, 0): F.append("LogOutput")
         e["options"] = r.flags(F)
@@ -627,7 +673,8 @@ class _Layout:
             F = ["VersionInfoValid", "TimeStampInUTC", "CallInstructionOptimized", "ChunkEncrypted", "ChunkCompressed"]
         else:
             F = ["VersionInfoValid", "VersionInfoNotValid", "TimeStampInUTC", "IsUninstallerExe",
-                 "CallInstructionOptimized", "Touch", "ChunkEncrypted", "ChunkCompressed", "SolidBreak"]
+                 "CallInstructionOptimized", "Touch", "ChunkEncrypted", "ChunkCompressed"]
+            if self.ge(5, 1, 13): F.append("SolidBreak")
             if self.ge(5, 5, 7) and self.lt(6, 3, 0):
                 F += ["Sign", "SignOnce"]
         e["flags"] = r.flags(F)
@@ -690,7 +737,7 @@ def unfilter_calls(b: bytes, flip: bool, old4108: bool = False, block: int = 0x1
         for i in range(n):
             if left == 0:
                 if a[i] in (0xE8, 0xE9):
-                    addr = (-(i + 1)) & 0xFFFFFFFF
+                    addr = (-(i + 5)) & 0xFFFFFFFF  # the operand is relative to the end of the 5-byte instruction
                     left = 4
             else:
                 addr = (addr + a[i]) & 0xFFFFFFFF
@@ -1327,6 +1374,8 @@ def _files(data, info, de, L, ldr, path, opts, rep, cov, ends, crypt=None):
         seen_chunks[e["chunk_offset"]] = max(seen_chunks.get(e["chunk_offset"], 0), e["chunk_compressed_size"] + arc4_salt)
         targets = by_loc.get(e["index"], [])
         name = targets[0]["destination"] if targets else f"$inno_data/location_{e['index']}"
+        if not name and targets and targets[0].get("file_type") == "uninstaller_exe":
+            name = "$inno/uninstaller.exe"  # pre-5.0 setups store the uninstaller as a file entry without a destination
         if (e["first_slice"] or e["last_slice"]) and slices is None:
             rep.warn(f"Inno file location {e['index']} is in disk slice {e['first_slice']}..{e['last_slice']}: not read")
             continue

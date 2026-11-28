@@ -29,6 +29,7 @@ against innoextract with tools/crosscheck_inno.py.
   inno_iscc_558u_arc4.exe, inno_iscc_622_arc4.exe (ARC4 + SHA-1 password hash): Password=a2t-test, Encryption=yes.
 
     python3 tools/gen_inno_samples.py --iscc-span ~/.wine-inno/drive_c [WORKDIR]
+    python3 tools/gen_inno_samples.py --iscc-old ~/.wine-inno/drive_c [WORKDIR]   (4.2.7 / 5.0.8 / 5.1.14 / 5.2.3)
 
 * inno_span_643.exe + inno_span_643-1a.bin / -1b.bin, inno_span_711.exe + inno_span_711-1.bin / -2.bin: DiskSpanning
   setups whose solid chunk crosses from the first slice file into the second.
@@ -104,8 +105,23 @@ def messages(texts, unicode=True):
     return hid + struct.pack("<IIIi", len(texts), tot, ~tot & 0xFFFFFFFF, zlib.crc32(body) - (1 << 32 if zlib.crc32(body) >= 1 << 31 else 0)) + body
 
 
-def encode_calls(b: bytes) -> bytes:
-    """Inno's TransformCallInstructions(Encode=True, AddrOffset=0) over one buffer (flip variant, 5.3.9+)."""
+def encode_calls_4108(b: bytes) -> bytes:
+    """Inno 4.1.8 - 5.1.x CALL/JMP transform (encode): each E8 / E9 operand += offset of the next instruction."""
+    a = bytearray(b)
+    i = 0
+    while i < len(a):
+        if a[i] in (0xE8, 0xE9):
+            n = min(4, len(a) - i - 1)
+            v = (int.from_bytes(a[i + 1:i + 1 + n], "little") + i + 5) & ((1 << (8 * n)) - 1)
+            a[i + 1:i + 1 + n] = v.to_bytes(n, "little")
+            i += 5
+        else:
+            i += 1
+    return bytes(a)
+
+
+def encode_calls(b: bytes, flip: bool = True) -> bytes:
+    """Inno's TransformCallInstructions(Encode=True, AddrOffset=0) over one buffer (flip variant 5.3.9+, else 5.2.0)."""
     a = bytearray(b)
     size, i = len(a) - 4, 0
     while i < size:
@@ -114,7 +130,7 @@ def encode_calls(b: bytes) -> bytes:
             if a[i + 3] in (0, 0xFF):
                 addr = (i + 4) & 0xFFFFFF
                 rel = a[i] | a[i + 1] << 8 | a[i + 2] << 16
-                if rel & 0x800000:
+                if rel & 0x800000 and flip:
                     a[i + 3] ^= 0xFF
                 rel = (rel + addr) & 0xFFFFFFFF
                 a[i], a[i + 1], a[i + 2] = rel & 0xFF, rel >> 8 & 0xFF, rel >> 16 & 0xFF
@@ -495,6 +511,89 @@ def rewrap(real: bytes, dv: str) -> bytes:
     return stub + setup1 + setup0 + e32blk
 
 
+def rewrap_old(real: bytes, dv: str) -> bytes:
+    """rewrap() for loader tables without a revision field (Inno 4.1.6 - 5.1.4 SetupLdr): same ID, 32-bit fields."""
+    sys.path.insert(0, os.path.join(HERE, "..", "src"))
+    from a2t.formats.innosetup import find_loader
+    t = find_loader(real)
+    assert t and t.get("revision") is None and "exe_compressed_size" not in t, t
+    lid = real[t["offset"]:t["offset"] + 12]
+    o0, o1, tot = t["setup0_offset"], t["setup1_offset"], t["total_size"]
+    e0 = _block_end(real, _block_end(real, o0 + 64, False), False)
+    setup0 = real[o0:e0]
+    setup1 = real[o1:o0] if o1 and o1 < o0 else (real[o1:tot] if o1 else b"")
+    e32 = open(os.path.join(OUT, "tiny32.dll"), "rb").read()
+    v = _vt(dv)
+    e32blk = _wblock(encode_calls_4108(e32) if v < (5, 2, 0) else encode_calls(e32, flip=v >= (5, 3, 9)), False)
+
+    def table(stub_len):
+        n1 = stub_len
+        n0 = n1 + len(setup1)
+        ne = n0 + len(setup0)
+        body = lid + struct.pack("<IIIIII", ne + len(e32blk), ne, len(e32), zlib.crc32(e32), n0, n1 if setup1 else 0)
+        return body + struct.pack("<I", zlib.crc32(body))
+    stub = PE.build(False, False, with_rich=False, extra_resources=[(10, 11111, 0, table(0))])
+    stub = PE.build(False, False, with_rich=False, extra_resources=[(10, 11111, 0, table(len(stub)))])
+    return stub + setup1 + setup0 + e32blk
+
+
+# Pre-5.5 releases (``wine isetup-X.exe /VERYSILENT /DIR=C:\<folder>``): (folder, data version, sample name)
+ISCC_OLD = [("is427", "4.2.6", "inno_iscc_426.exe"), ("is508", "5.0.4", "inno_iscc_504.exe"),
+            ("is5114", "5.1.13", "inno_iscc_5113.exe"), ("is523", "5.2.3", "inno_iscc_523.exe")]
+
+
+def main_iscc_old(argv):
+    """--iscc-old DRIVE_C [WORKDIR]: small ANSI setups from the ISCC_OLD releases (CALL-filtered MyProg.exe, a
+    component, a task, registry / INI / icon / run entries), rewrapped into samples."""
+    import subprocess
+    drive_c = argv[0]
+    work = argv[1] if len(argv) > 1 else "/tmp/a2t-inno-iscc/old"
+    os.makedirs(work, exist_ok=True)
+    iscc_sources(work)
+    for folder, dv, sample in ISCC_OLD:
+        if not os.path.exists(os.path.join(drive_c, folder, "ISCC.exe")):
+            print(f"skip {folder}: no ISCC.exe")
+            continue
+        base = f"a2t_{folder}"
+        S = ["[Setup]", f"AppName=A2T Inno {dv}", "AppVerName=A2T Inno " + dv, "AppPublisher=q0s",
+             r"DefaultDirName={pf}\A2TOld", "DefaultGroupName=A2T Old", "OutputDir=out", f"OutputBaseFilename={base}",
+             "Compression=lzma", "SolidCompression=yes", "", "[Types]", "Name: full; Description: Full",
+             "Name: custom; Description: Custom; Flags: iscustom", "", "[Components]",
+             "Name: main; Description: Main files; Types: full custom; Flags: fixed", "Name: extra; Description: Extra; Types: full",
+             "", "[Tasks]", "Name: desktopicon; Description: Desktop icon; Flags: unchecked", "", "[Files]",
+             r'Source: "src\MyProg.exe"; DestDir: "{app}"; Components: main',
+             r'Source: "src\readme.txt"; DestDir: "{app}"; Flags: isreadme; Components: main',
+             r'Source: "src\sub\data.bin"; DestDir: "{app}\sub"; Components: extra',
+             r'Source: "src\license.txt"; DestDir: "{app}"; Flags: nocompression', "",
+             "[Icons]", r'Name: "{group}\A2T"; Filename: "{app}\MyProg.exe"',
+             r'Name: "{userdesktop}\A2T"; Filename: "{app}\MyProg.exe"; Tasks: desktopicon', "",
+             "[Registry]", r'Root: HKCU; Subkey: "Software\A2T"; ValueType: string; ValueName: "Path"; ValueData: "{app}"; Flags: uninsdeletekey',
+             "", "[INI]", r'Filename: "{app}\a2t.ini"; Section: "Main"; Key: "Version"; String: "' + dv + '"', "",
+             "[Run]", r'Filename: "{app}\MyProg.exe"; Description: "Run"; Flags: postinstall nowait skipifsilent', ""]
+        with open(os.path.join(work, base + ".iss"), "w", encoding="cp1252", newline="") as f:
+            f.write("\r\n".join(S))
+        env = dict(os.environ, WINEARCH="win32", WINEDEBUG="-all")
+        env.setdefault("WINEPREFIX", os.path.dirname(os.path.abspath(drive_c)))
+        q = [] if folder == "is427" else ["/Q"]  # the Inno Setup 4 compiler has no /Q
+        r = subprocess.run(["wine", f"C:\\{folder}\\ISCC.exe", *q, base + ".iss"], cwd=work, env=env,
+                           capture_output=True, text=True, errors="replace", timeout=600)
+        out = os.path.join(work, "out", base + ".exe")
+        if not os.path.exists(out):
+            print(f"ISCC {folder}: failed ({r.returncode}): {(r.stdout + r.stderr).strip()[-400:]}")
+            continue
+        real = open(out, "rb").read()
+        b = rewrap_old(real, dv) if find_rev(real) is None else rewrap(real, dv)
+        with open(os.path.join(OUT, sample), "wb") as f:
+            f.write(b)
+        print("sample", sample, len(real), "->", len(b))
+
+
+def find_rev(real: bytes):
+    sys.path.insert(0, os.path.join(HERE, "..", "src"))
+    from a2t.formats.innosetup import find_loader
+    return (find_loader(real) or {}).get("revision")
+
+
 def _wblock(payload: bytes, wide: bool) -> bytes:
     c = lzma1(payload)
     body = b"".join(struct.pack("<I", zlib.crc32(c[i:i + 4096])) + c[i:i + 4096] for i in range(0, len(c), 4096))
@@ -625,6 +724,8 @@ def main(argv):
         return main_iscc(argv[1:])
     if argv[:1] == ["--iscc-span"]:
         return main_iscc_span(argv[1:])
+    if argv[:1] == ["--iscc-old"]:
+        return main_iscc_old(argv[1:])
     if argv[:1] == ["--iscc-encrypted"]:
         return main_iscc_encrypted(argv[1:])
     out = argv[0] if argv else OUT

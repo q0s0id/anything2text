@@ -63,7 +63,7 @@ def ours(path):
         return None, rep
     paths, shas = collections.Counter(), collections.Counter()
     for f in ino["files"]:
-        if f["location"] < 0:
+        if f["location"] < 0 or f.get("file_type", "user_file") != "user_file":  # innoextract lists user files only
             continue
         paths[norm(f["destination"])] += 1
         if "data_child" in f:
@@ -103,7 +103,7 @@ def _n(x: str) -> str:
 
 # innoextract's flag wording -> a2t's (both normalised to lower-case alphanumerics)
 ALIAS = {"uninstalldeletekeyifempty": "uninsdeleteentirekeyifempty", "uninstalldeletevalue": "uninsdeletevalue",
-         "uninstallclearvalue": "uninsclearvalue", "uninstallrestartdelete": "uninsrestartdelete", "encrypted": "encryptionused",
+         "uninstallclearvalue": "uninsclearvalue", "uninstallrestartdelete": "uninsrestartdelete", "encrypted": "encryptionused", "onlyifdestinationexists": "onlyifdestfileexists",
          "customdestinationname": "customdestname", "neveruninstall": "uninsneveruninstall", "alwaysuninstall": "uninsalwaysuninstall",
          "uninstalldeletekey": "uninsdeleteentirekey", "recursesubdirectoriesexternal": "recursesubdirsexternal",
          "createalldirs": "createallsubdirs", "64bit": "64bit", "32bit": "32bit"}
@@ -166,7 +166,7 @@ def ref_fields(path, exe):
 def our_fields(ino):
     def o(e, k="options"):  # 7.0+: innoextract folds the Bitness field back into its 32bit / 64bit flags
         return frozenset([_n(x) for x in e.get(k, [])] + ([e["bitness"]] if e.get("bitness") in ("32bit", "64bit") else []))
-    res = {"header options": [((), o(ino["header"]))]}
+    res = {"header options": [((), o(ino["header"]) | o(ino["header"], "implied_options"))]}  # implied: set, not stored
     res["Types"] = [((t["name"],), frozenset(["customsetuptype"] if "CustomSetupType" in t["options"] else [])) for t in ino["types"]]
     res["Components"] = [((c["name"],), o(c)) for c in ino["components"]]
     res["Tasks"] = [((t["name"],), o(t)) for t in ino["tasks"]]

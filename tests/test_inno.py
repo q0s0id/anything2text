@@ -428,3 +428,51 @@ def test_inno_disk_spanning_slices(stem, slices, sig, tmp_path):
 def test_inno_slice_names():
     assert I.slice_filename("setup", 0, 1) == "setup-1.bin" and I.slice_filename("setup", 4, 1) == "setup-5.bin"
     assert [I.slice_filename("s", i, 3) for i in range(4)] == ["s-1a.bin", "s-1b.bin", "s-1c.bin", "s-2a.bin"]
+
+
+@pytest.mark.parametrize("name,ver,ldr", [("inno_iscc_426.exe", "4.2.6", "4.1.6"), ("inno_iscc_504.exe", "5.0.4", "4.1.6"),
+                                          ("inno_iscc_5113.exe", "5.1.13", "5.1.5"), ("inno_iscc_523.exe", "5.2.3", "5.1.5")])
+def test_inno_pre55_layouts(name, ver, ldr):
+    """Inno Setup 4.2 - 5.2 (ANSI) record layouts: texts and [Code] earlier in the header, no disable-page enums /
+    display size, fewer option flags, 1-byte data-entry flags before 5.1.13 (SolidBreak), no verb before 5.1.13,
+    4.1.8-5.1.x CALL filter (operand relative to the end of the 5-byte instruction), revision-less loader table
+    (4.1.6), pre-5.0 uninstaller file entry. ISCC builds, cross-checked against innoextract."""
+    import hashlib
+    r = convert_bytes(load(name), name)
+    assert r.format_id == "pe" and not r.warnings, r.warnings
+    n = r.data["inno_setup"]
+    assert n["setup_data_version"] == ver and n["setup_ldr"]["loader_version"] == ldr and n["unicode"] is False
+    assert n["setup_ldr"]["crc_ok"] and n["setup_e32"]["crc_ok"] and "header_block_unparsed" not in n
+    h = n["header"]
+    assert (h["app_name"], h["app_publisher"], h["default_dir_name"]) == (f"A2T Inno {ver}", "q0s", "{pf}\\A2TOld")
+    assert h["compression"] == "lzma1" and h["implied_options"] == ["AllowNetworkDrive"]
+    assert [c["name"] for c in n["components"]] == ["main", "extra"] and [t["name"] for t in n["tasks"]] == ["desktopicon"]
+    assert n["registry_entries"][0]["subkey"] == "Software\\A2T" and n["ini_entries"][0]["value"] == ver
+    assert [i["name"] for i in n["icons"]] == ["{group}\\A2T", "{userdesktop}\\A2T"]
+    # Flags: isreadme -> a ShellExec post-install run entry; nowait is the Wait enum, not a flag
+    rd, run = n["run_entries"]
+    assert rd["filename"] == "{app}\\readme.txt" and {"ShellExec", "PostInstall", "SkipIfSilent"} <= set(rd["options"])
+    assert run["filename"] == "{app}\\MyProg.exe" and run["wait"] == "no_wait" and run["description"] == "Run"
+    assert {"PostInstall", "SkipIfSilent"} <= set(run["options"]) and "ShellExec" not in run["options"]
+    user = [f for f in n["files"] if f.get("file_type") == "user_file"]
+    assert [f["destination"] for f in user] == ["{app}\\MyProg.exe", "{app}\\readme.txt", "{app}\\sub\\data.bin",
+                                                "{app}\\license.txt"]
+    assert all(e["checksum_ok"] for e in n["data_entries"])
+    assert any("CallInstructionOptimized" in e["flags"] for e in n["data_entries"])  # MyProg.exe went through the filter
+    got = {c.source["inno_destination"]: c.source["sha256"] for c in r.children if c.source.get("inno_destination")}
+    assert got[r"{app}\license.txt"] == hashlib.sha256(b"MIT-like test license\r\n").hexdigest()
+    if ver == "4.2.6":
+        assert "$inno/uninstaller.exe" in got  # the uninstaller is a file entry without a destination before 5.0
+    assert r.summary["overlay_bytes"] == 0
+
+
+def test_inno_old_call_filter_roundtrip():
+    """4.1.8 - 5.1.x transform: every E8 / E9 operand (also unaligned / truncated at the end) += next-instruction offset."""
+    import sys
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "tools"))
+    import gen_inno_samples as G
+    rnd = random.Random(11)
+    for n in (1, 3, 6, 100, 70000):
+        b = bytes(rnd.choice((0xE8, 0xE9, 0x00, 0xFF, rnd.randrange(256))) for _ in range(n))
+        assert I.unfilter_calls(G.encode_calls_4108(b), False, old4108=True) == b
+    assert G.encode_calls_4108(bytes.fromhex("90e800000000")) == bytes.fromhex("90e806000000")
