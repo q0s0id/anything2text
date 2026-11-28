@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import threading
 import os
 import time
 from collections import Counter
@@ -78,13 +79,35 @@ def register(cls):
     return cls
 
 
+_LOAD_LOCK = threading.RLock()
+_LOADING_THREAD: int | None = None
+
+
 def _load() -> None:
-    global _LOADED
+    """Import every format module exactly once, thread-safely.
+
+    _LOADED is set only after all imports finished, so a concurrent caller
+    (web UI server threads, cold-start desktop/Android builds) blocks on the
+    lock instead of seeing a partial registry. A re-entrant call from the
+    loading thread itself (a format module touching the registry at import
+    time) returns immediately, as before.
+    """
+    global _LOADED, _LOADING_THREAD
     if _LOADED:
         return
-    _LOADED = True
-    for mod in FORMAT_MODULES:
-        importlib.import_module(mod)
+    me = threading.get_ident()
+    if _LOADING_THREAD == me:
+        return
+    with _LOAD_LOCK:
+        if _LOADED or _LOADING_THREAD == me:
+            return
+        _LOADING_THREAD = me
+        try:
+            for mod in FORMAT_MODULES:
+                importlib.import_module(mod)
+            _LOADED = True
+        finally:
+            _LOADING_THREAD = None
 
 
 def all_converters() -> list:
