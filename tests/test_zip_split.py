@@ -59,3 +59,19 @@ def test_bogus_disk_number_without_parts_read_as_is(tmp_path):
     rep = convert_file(str(tmp_path / "x.zip"), Options())
     assert rep.format_id == "zip" and "parts" not in rep.data
     assert rep.children[rep.data["entries"][0]["child"]].source["size"] == 5
+
+
+def test_raw_split_joined_from_first_piece():
+    rep = convert_file(os.path.join(D, "raw.zip.001"), Options())
+    assert rep.format_id == "zip" and not rep.warnings, rep.warnings
+    assert [p["name"] for p in rep.data["parts"]] == ["raw.zip.001 (this file)", "raw.zip.002", "raw.zip.003"]
+    got = {e["name"]: rep.children[e["child"]].source["sha256"] for e in rep.data["entries"]}
+    assert got == {n: EXP[n] for n in ("words.txt", "r3.bin", "tail.txt")}
+
+
+def test_raw_split_missing_piece(tmp_path):
+    shutil.copy(os.path.join(D, "raw.zip.001"), tmp_path / "raw.zip.001")
+    shutil.copy(os.path.join(D, "raw.zip.003"), tmp_path / "raw.zip.003")
+    rep = convert_file(str(tmp_path / "raw.zip.001"), Options())  # .002 missing: first piece alone, local scan
+    assert rep.format_id == "zip" and not rep.errors and "parts" not in rep.data
+    assert rep.data["entries"] and rep.data["entries"][0]["name"] in EXP

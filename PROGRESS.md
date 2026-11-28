@@ -1,9 +1,15 @@
 # anything2text — progress log
 
-Last updated: 2026-11-28 21:50 MSK (latest: **split ZIP (.z01 / .z02 / .zip) joined**, before that **RAR 5 samples from RAR 7.12, identical to unrar; 16 MB speed check**, before that **RAR 1.5 / 2.0 decompression + ciphers (pure-Python `rar15unpack` / `rar2unpack`, identical to unrar)**, before that **WebP (new `webp` converter, pure-Python VP8L lossless decode, pixel-exact vs Pillow)**, before that **Deflate64 decoded (ZIP method 9, 7z)**, before that **RAR archives (new `rar` converter: RAR 1.5 – 4.x + RAR 5 listing, pure-Python RAR 5 decompression, multi-volume sets)**, before that **password-protected ZIP entries (ZipCrypto, WinZip AES)**, before that **7-Zip archives (new `7z` converter)**, before that **Release v0.1.2**, before that **Inno Setup 4.2 – 5.4 setups decoded (pre-5.5 layouts; old CALL filter bug fixed)**, before that **Inno Setup DiskSpanning slices read**, before that **Inno Setup [Code] disassembled (new `ifps` Pascal Script bytecode converter)**, before that **Inno Setup password-protected installers decrypted (ARC4 4.2 – 6.3 and XChaCha20 6.4 – 7.2, `--password`)**, before that **Inno Setup solid chunks decoded incrementally (Git for Windows: >12 min -> 36 s; Git / KeePass / WinSCP identical to innoextract)**, before that **Inno Setup 6.5 – 7.2 setup data fully decoded (setup data 6.5.0, 6.5.2, 6.6.0, 6.6.1, 6.7.0, 7.0.0.1, 7.0.0.3, 7.1.1, 7.2.0: encryption header, ISSigKeys, per-entry Bitness, zstd; 9 ISCC releases under Wine, field-by-field identical to innoextract PR #210 for 6.5.0 – 7.0.0.3)**, then Inno Setup 5.5.0 – 6.4.x and NSIS installers; suite see the Inno 6.5+ entry)
+Last updated: 2026-11-28 21:57 MSK (latest: **split ZIPs joined (.z01 + .zip sets, raw .zip.001 pieces)**, before that **RAR 5 samples from RAR 7.12, identical to unrar; 16 MB speed check**, before that **RAR 1.5 / 2.0 decompression + ciphers (pure-Python `rar15unpack` / `rar2unpack`, identical to unrar)**, before that **WebP (new `webp` converter, pure-Python VP8L lossless decode, pixel-exact vs Pillow)**, before that **Deflate64 decoded (ZIP method 9, 7z)**, before that **RAR archives (new `rar` converter: RAR 1.5 – 4.x + RAR 5 listing, pure-Python RAR 5 decompression, multi-volume sets)**, before that **password-protected ZIP entries (ZipCrypto, WinZip AES)**, before that **7-Zip archives (new `7z` converter)**, before that **Release v0.1.2**, before that **Inno Setup 4.2 – 5.4 setups decoded (pre-5.5 layouts; old CALL filter bug fixed)**, before that **Inno Setup DiskSpanning slices read**, before that **Inno Setup [Code] disassembled (new `ifps` Pascal Script bytecode converter)**, before that **Inno Setup password-protected installers decrypted (ARC4 4.2 – 6.3 and XChaCha20 6.4 – 7.2, `--password`)**, before that **Inno Setup solid chunks decoded incrementally (Git for Windows: >12 min -> 36 s; Git / KeePass / WinSCP identical to innoextract)**, before that **Inno Setup 6.5 – 7.2 setup data fully decoded (setup data 6.5.0, 6.5.2, 6.6.0, 6.6.1, 6.7.0, 7.0.0.1, 7.0.0.3, 7.1.1, 7.2.0: encryption header, ISSigKeys, per-entry Bitness, zstd; 9 ISCC releases under Wine, field-by-field identical to innoextract PR #210 for 6.5.0 – 7.0.0.3)**, then Inno Setup 5.5.0 – 6.4.x and NSIS installers; suite see the Inno 6.5+ entry)
 
 ## Done
 
+- Raw split ZIPs (2026-11-28 21:50–21:57 MSK, commit SEE_GIT_LOG; suite 1446 passed, 3 skipped): `name.zip.001` (7-Zip `-v`:
+  one archive cut into pieces, no end record in the first) opened at the first piece now joins `.002`, `.003`, ...
+  from the same directory (budget-capped) and reads the result as one archive (`parts` table). A missing piece stops
+  the join: the first piece alone is read by the local-header scan, as before. Sample: tests/samples/zipsplit/raw.zip.001
+  - .003 (7z -v20k, added to tools/gen_zipsplit_samples.py), identical to the originals and to `7z x`; 2 more tests
+  in tests/test_zip_split.py.
 - Split ZIP archives (2026-11-28 21:42–21:50 MSK, commit e4f73f1; suite 1444 passed, 3 skipped): opening the last part
   (`name.zip` whose end record has a disk number > 0) now reads `name.z01` .. `name.zNN` from the same directory and
   joins them (`a2t.zipread.ZipArchive(data, disk_starts=...)`: central-directory, zip64 locator and local-header offsets
@@ -14,8 +20,7 @@ Last updated: 2026-11-28 21:50 MSK (latest: **split ZIP (.z01 / .z02 / .zip) joi
   next to it is read as before (writer quirk). Sample: tests/samples/zipsplit (Info-ZIP
   zip 3.0 `-s 64k`, tools/gen_zipsplit_samples.py: entries starting in parts 1, 2 and 3, two crossing boundaries),
   identical to the originals and to `7z x`; ZipCrypto split archive (`zip -s 64k -e`) checked by hand.
-  tests/test_zip_split.py (4 tests). Not done: 7-Zip-style raw splits (`name.zip.001`, a plain cut of one archive) and
-  opening the archive from `.z01`.
+  tests/test_zip_split.py (4 tests). Not done: opening the archive from `.z01` (raw `.zip.001` splits: next entry).
 - RAR 5 samples from RAR 7.12 (2026-11-28 21:32–21:41 MSK, commit 9be4f47; suite 1440 passed, 3 skipped): until now
   a2t.rar5unpack was checked only on libarchive fixtures (<= 366 KB) via CRC32 / BLAKE2sp. tools/gen_rar5_samples.py
   (RARLAB rar 7.12, -ma5) -> tests/samples/rar5 (9 archives): -m1 / -m3 / -m5, solid, DELTA (auto for audio / image, forced
@@ -1469,7 +1474,7 @@ glTF only count-checked (keyframe values not compared); no real ODF, OBJ/MTL or 
   7.12 + unrar cross-check + big-file speed check DONE 21:41 MSK) RAR 7 large-dictionary
   algorithm (version 1: 80 distance codes); RAR 1.3 cipher / pre-1.5 archives; recovery-record details; PPMd H (PPMd7) for 7z folders (and ZIP method 98 PPMd I); a big-file speed
   check of BCJ2; no sample uses the RAR 5 E8E9 filter; ZIP: PKWARE strong encryption stays
-  unsupported; (multi-volume ZIP .z01 joined 21:50 MSK) raw `.zip.001` splits not joined.
+  unsupported; (multi-volume ZIP .z01 joined 21:50 MSK, raw `.zip.001` splits 21:57 MSK).
 - (Inno Setup, 2026-11-28 13:15 MSK) next: re-check 7.2.0 when it leaves preview (new tag -> diff Shared.Struct.pas,
   add the ID to NEW_DECODED, `gen_inno_samples.py --iscc`); cross-check 7.1.1+ field by field once an innoextract
   reads them; (XChaCha20 6.4+ decryption with --password DONE 15:38 MSK, ARC4 4.2 – 6.3 DONE 15:45 MSK); (ROPS / IFPS disassembly of the compiled [Code] DONE 15:55 MSK: `ifps` converter; next: reconstruct structured Pascal (if / while / case) from the jump patterns, name locals from Inno's debug info when present); (setup-1.bin / disk slices next to the exe DONE 16:04 MSK); (pre-5.5 layouts 4.2.2 – 5.4 DONE 16:46 MSK, 9f4deff; 1.x – 4.1 still guarded: no samples to verify);

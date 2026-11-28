@@ -97,14 +97,43 @@ class ZipConverter:
         chunks.append(data)
         return b"".join(chunks), starts, parts
 
+    @staticmethod
+    def raw_split_parts(data, path):
+        """7-Zip-style raw split (name.zip.001, .002, ...: one archive cut into pieces) opened at the first piece, which
+        has no end record: the following pieces from the same directory -> (joined bytes, part list) or None."""
+        import re
+        m = re.search(r"\.(0*1)$", path or "")
+        if not m or "!/" in path or not os.path.isfile(path) or data.rfind(b"PK\x05\x06", max(0, len(data) - 65557)) >= 0:
+            return None
+        width, stem = len(m.group(1)), path[:m.start()]
+        chunks, parts, total, k = [data], [{"name": os.path.basename(path) + " (this file)", "size": len(data)}], len(data), 2
+        while True:
+            fn = f"{stem}.{k:0{width}d}"
+            if not os.path.isfile(fn) or k > 9999:
+                break
+            size = os.path.getsize(fn)
+            if total + size > budget.inflate_cap():
+                parts.append({"name": os.path.basename(fn), "size": size, "not_read": "over the decompression budget"})
+                break
+            with open(fn, "rb") as f:
+                chunks.append(f.read())
+            parts.append({"name": os.path.basename(fn), "size": len(chunks[-1])})
+            total += len(chunks[-1])
+            k += 1
+        return (b"".join(chunks), parts) if len(chunks) > 1 else None
+
     def convert(self, data, path, opts) -> Report:
         from ..zipread import ZipArchive
         rep = Report(self.id, self.name)
         split = self.split_parts(data, path)
+        raw_split = None if split else self.raw_split_parts(data, path)
+        if raw_split:
+            data, rparts = raw_split
+            split = (data, None, rparts)
         parts = None
         if split:
             data, starts, parts = split
-            z = ZipArchive(data, disk_starts=starts)
+            z = ZipArchive(data, disk_starts=starts) if starts else ZipArchive(data)
             missing = [p["name"] for p in parts if p.get("missing")]
             if missing:
                 rep.warn(f"split ZIP: part(s) {', '.join(missing)} not found next to the last part; their entries are not read")
