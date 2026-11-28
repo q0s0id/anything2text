@@ -1,10 +1,22 @@
 # anything2text — progress log
 
-Last updated: 2026-11-28 15:40 MSK (latest: **Inno Setup password-protected installers decrypted (XChaCha20, 6.4 – 7.2, `--password`)**, before that **Inno Setup solid chunks decoded incrementally (Git for Windows: >12 min -> 36 s; Git / KeePass / WinSCP identical to innoextract)**, before that **Inno Setup 6.5 – 7.2 setup data fully decoded (setup data 6.5.0, 6.5.2, 6.6.0, 6.6.1, 6.7.0, 7.0.0.1, 7.0.0.3, 7.1.1, 7.2.0: encryption header, ISSigKeys, per-entry Bitness, zstd; 9 ISCC releases under Wine, field-by-field identical to innoextract PR #210 for 6.5.0 – 7.0.0.3)**, then Inno Setup 5.5.0 – 6.4.x and NSIS installers; suite see the Inno 6.5+ entry)
+Last updated: 2026-11-28 15:45 MSK (latest: **Inno Setup password-protected installers decrypted (ARC4 4.2 – 6.3 and XChaCha20 6.4 – 7.2, `--password`)**, before that **Inno Setup solid chunks decoded incrementally (Git for Windows: >12 min -> 36 s; Git / KeePass / WinSCP identical to innoextract)**, before that **Inno Setup 6.5 – 7.2 setup data fully decoded (setup data 6.5.0, 6.5.2, 6.6.0, 6.6.1, 6.7.0, 7.0.0.1, 7.0.0.3, 7.1.1, 7.2.0: encryption header, ISSigKeys, per-entry Bitness, zstd; 9 ISCC releases under Wine, field-by-field identical to innoextract PR #210 for 6.5.0 – 7.0.0.3)**, then Inno Setup 5.5.0 – 6.4.x and NSIS installers; suite see the Inno 6.5+ entry)
 
 ## Done
 
-- Inno Setup password-protected installers (2026-11-28 15:15–15:40 MSK; suite 1226 passed, 5 skipped): took over the
+- Inno Setup ARC4 decryption (2026-11-28 15:38–15:45 MSK; suite 1230 passed, 5 skipped): password-protected setups
+  from Inno Setup 4.2 – 6.3 now decrypt with `--password`: the header's SHA-1 (5.3.9+) / MD5
+  `HASH("PasswordCheckHash" + salt + password)` is checked first (password bytes UTF-16LE for Unicode setups, common
+  ANSI code pages tried for ANSI ones), then each encrypted chunk's 8-byte salt (between the `zlb` magic and the data,
+  outside the stored chunk size) keys ARC4 with `HASH(salt + password)`, first 1000 keystream bytes dropped; the salt is
+  now counted in the setup-1 extent (no false overlay). New `a2t.arc4` (pure Python, `cryptography`'s ARC4 when
+  installed; RFC 6229 vectors in the tests). Samples from real ISCC builds under Wine with Inno's official ISCrypt.dll:
+  5.5.3 (ANSI, solid), 5.5.8 (Unicode, non-solid), 6.2.2 (solid), each with a stored (nocompression) encrypted chunk —
+  `gen_inno_samples.py --iscc-encrypted` (replaces `--iscc643`, also rebuilds the 6.4.3 XChaCha20 sample). Cross-check:
+  `crosscheck_inno.py --password a2t-test` — the 6 full-size ARC4 builds byte-identical to innoextract 1.9 and PR #210
+  (+ 11 records each field-compared), and the 6.4.3 XChaCha20 sample byte-identical to innoextract PR #210 (which
+  decrypts 6.4.x but not 6.5+). tests/test_inno.py +4.
+- Inno Setup password-protected installers (2026-11-28 15:28–15:38 MSK; suite 1226 passed, 5 skipped): took over the
   uncommitted XChaCha20 work and finished it. New `a2t.chacha` (pure-Python ChaCha20 with the original 64-bit
   counter / 64-bit nonce layout, HChaCha20, XChaCha20; `cryptography` used for speed when installed,
   `A2T_PURE_CHACHA=1` forces pure Python; HChaCha20 + RFC 8439 block vectors in the tests). Inno Setup 6.4+ with
@@ -1240,8 +1252,7 @@ glTF only count-checked (keyframe values not compared); no real ODF, OBJ/MTL or 
 ## Prioritized TODO (next sessions)
 - (Inno Setup, 2026-11-28 13:15 MSK) next: re-check 7.2.0 when it leaves preview (new tag -> diff Shared.Struct.pas,
   add the ID to NEW_DECODED, `gen_inno_samples.py --iscc`); cross-check 7.1.1+ field by field once an innoextract
-  reads them; (XChaCha20 6.4+ decryption with --password DONE 15:40 MSK); ROPS disassembly of the compiled [Code] (function names, strings); ARC4 decryption with a
-  user-supplied password option; setup-1.bin / disk slices next to the exe; pre-5.5 layouts (innoextract has them);
+  reads them; (XChaCha20 6.4+ decryption with --password DONE 15:38 MSK, ARC4 4.2 – 6.3 DONE 15:45 MSK); ROPS disassembly of the compiled [Code] (function names, strings); setup-1.bin / disk slices next to the exe; pre-5.5 layouts (innoextract has them);
   more third-party Inno installers in the cross-check (Git for Windows, KeePass, WinSCP done 15:10 MSK).
 - (NSIS, 2026-11-28 11:35 MSK) next: an LZMA+BCJ and an NSIS 2 Unicode sample (needs those makensis builds), EW_LOG
   opcode remap, NSIS 2 SetBrandingImage layout, follow jumps for $OUTDIR, more real installers (Firefox/7-Zip/Python

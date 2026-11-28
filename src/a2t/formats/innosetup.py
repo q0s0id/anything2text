@@ -759,6 +759,7 @@ class _Chunks:
         self.data, self.base, self.method, self.rep = data, base, method, rep
         self.key, self.state = None, None  # state: [decoder | None, output bytearray, done, pending input]
         self.crypt_key = self.base_nonce = None  # XChaCha20 (6.4+) when the password is known
+        self.arc4 = None  # (hash name, password bytes): ARC4 (4.2 - 6.3) when the password is known
 
     def _decoder(self, raw: bytes):
         m = self.method
@@ -792,14 +793,23 @@ class _Chunks:
             p = self.base + off
             if bytes(self.data[p:p + 4]) != b"zlb\x1a":
                 raise InnoError(f"no zlb chunk magic at {p}")
+            salt = None
+            if encrypted and self.arc4 is not None:  # 8-byte per-chunk salt after the magic, outside the chunk size
+                salt, p = bytes(self.data[p + 4:p + 12]), p + 8
             raw = self.data[p + 4:p + 4 + csize]
             if len(raw) < csize:
                 raise InnoError(f"chunk at {p} truncated ({len(raw)} of {csize} bytes)")
             if encrypted:
-                if self.crypt_key is None:
+                if salt is not None:  # key = SHA-1 (5.3.9+) / MD5 of salt + password, first 1000 keystream bytes dropped
+                    from ..arc4 import ARC4
+                    rc4 = ARC4(hashlib.new(self.arc4[0], salt + self.arc4[1]).digest())
+                    rc4.discard(1000)
+                    raw = rc4.crypt(bytes(raw))
+                elif self.crypt_key is None:
                     raise InnoError("chunk is encrypted (password-protected installer)")
-                from .. import chacha
-                raw = chacha.xchacha20(self.crypt_key, _nonce(self.base_nonce, off, first_slice)).crypt(bytes(raw))
+                else:
+                    from .. import chacha
+                    raw = chacha.xchacha20(self.crypt_key, _nonce(self.base_nonce, off, first_slice)).crypt(bytes(raw))
             self.key = key
             if not compressed or self.method == "stored":
                 out = bytes(raw)
@@ -1173,8 +1183,34 @@ def decode(data: bytes, ldr: dict, path: str, opts, rep, cov=None):
             H["password"] = "ok" if key else ("wrong" if tried else "not given")
             if key:
                 crypt = (key, kdf["base_nonce"])
+    elif crypt is None and ("password_sha1" in H or "password_md5" in H) and "Password" in H.get("options", []) \
+            and any("ChunkEncrypted" in e["flags"] for e in de):  # 4.2 - 6.3: ARC4, password hash in the header
+        crypt = _find_arc4(H, uni, opts)
+        H["password"] = "ok" if crypt else ("wrong" if [p for p in (getattr(opts, "passwords", ()) or ()) if p] else "not given")
     _files(data, info, de, L, ldr, path, opts, rep, cov, ends, crypt)
     return info, max(ends)
+
+
+def _find_arc4(H: dict, unicode: bool, opts):
+    """4.2.2 - 6.3: the header holds HASH("PasswordCheckHash" + 8-byte salt + password) (SHA-1 from 5.3.9, MD5 before);
+    the password bytes are UTF-16LE in Unicode setups, the ANSI code page otherwise. -> ("arc4", hash, bytes) | None."""
+    alg = "sha1" if "password_sha1" in H else "md5"
+    want, salt = bytes.fromhex(H["password_" + alg]), bytes.fromhex(H.get("password_salt", ""))
+    for pw in (p for p in (getattr(opts, "passwords", ()) or ()) if p):
+        cands = [pw.encode("utf-16-le")]
+        if not unicode:  # the compiling machine's ANSI code page is unknown: try the common ones
+            cands = []
+            for cp in ("cp1252", "cp1251", "cp1250", "cp932", "cp936", "utf-8"):
+                try:
+                    b = pw.encode(cp)
+                except UnicodeEncodeError:
+                    continue
+                if b not in cands:
+                    cands.append(b)
+        for b in cands:
+            if hashlib.new(alg, b"PasswordCheckHash" + salt + b).digest() == want:
+                return ("arc4", alg, b)
+    return None
 
 
 def _files(data, info, de, L, ldr, path, opts, rep, cov, ends, crypt=None):
@@ -1186,7 +1222,9 @@ def _files(data, info, de, L, ldr, path, opts, rep, cov, ends, crypt=None):
             rep.warn("Inno setup-1 data is external (DiskSpanning / setup-1.bin): file contents not available")
         return
     chunks = _Chunks(data, base, H["compression"], rep)
-    if crypt:
+    if crypt and crypt[0] == "arc4":
+        chunks.arc4 = crypt[1:]
+    elif crypt:
         chunks.crypt_key, chunks.base_nonce = crypt
     by_loc = {}
     for f in info["files"]:
@@ -1198,7 +1236,8 @@ def _files(data, info, de, L, ldr, path, opts, rep, cov, ends, crypt=None):
         compressed = "ChunkCompressed" in e["flags"]
         if L.lt(4, 2, 5):
             compressed = True
-        seen_chunks[e["chunk_offset"]] = max(seen_chunks.get(e["chunk_offset"], 0), e["chunk_compressed_size"])
+        arc4_salt = 8 if "ChunkEncrypted" in e["flags"] and L.lt(6, 4, 0) else 0  # salt between magic and data
+        seen_chunks[e["chunk_offset"]] = max(seen_chunks.get(e["chunk_offset"], 0), e["chunk_compressed_size"] + arc4_salt)
         targets = by_loc.get(e["index"], [])
         name = targets[0]["destination"] if targets else f"$inno_data/location_{e['index']}"
         if e["first_slice"] or e["last_slice"]:

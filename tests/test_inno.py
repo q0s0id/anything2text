@@ -357,3 +357,36 @@ def test_inno_iscc_643_encrypted_with_password():
         assert r.data["inno_setup"]["header"]["password"] == state
         assert any("4 file location(s) are in encrypted chunks" in w and why in w for w in r.warnings), r.warnings
         assert not any(c.source.get("inno_destination") for c in r.children)
+
+
+@pytest.mark.parametrize("name,ver", [("inno_iscc_553_arc4.exe", "Inno Setup Setup Data (5.5.0)"),
+                                      ("inno_iscc_558u_arc4.exe", "Inno Setup Setup Data (5.5.7) (u)"),
+                                      ("inno_iscc_622_arc4.exe", "Inno Setup Setup Data (6.1.0) (u)")])
+def test_inno_arc4_encrypted_with_password(name, ver):
+    """4.2 - 6.3 encryption: SHA-1("PasswordCheckHash" + salt + password) check, per-chunk 8-byte salt, ARC4 key =
+    SHA-1(salt + password) with 1000 keystream bytes dropped; ANSI (5.5.3) and Unicode (UTF-16LE password) setups,
+    solid and non-solid, a stored encrypted chunk (ISCC builds with Inno's ISCrypt.dll)."""
+    import hashlib
+    from a2t.core import Options
+    data = load(name)
+    r = convert_bytes(data, name, Options(passwords=("wrong", "a2t-test")))
+    n = r.data["inno_setup"]
+    assert not r.warnings, r.warnings
+    assert n["setup_data_version_id"] == ver and n["header"]["password"] == "ok"
+    assert len(n["data_entries"]) == 4 and all(e["decrypted"] and e["checksum_ok"] for e in n["data_entries"])
+    got = {c.source["inno_destination"]: c.source["sha256"] for c in r.children if c.source.get("inno_destination")}
+    assert got[r"{app}\license.txt"] == hashlib.sha256(b"MIT-like test license\r\n").hexdigest() and len(got) == 4
+    assert r.summary["overlay_bytes"] == 0
+    r = convert_bytes(data, name, Options(passwords=("wrong",)))
+    assert r.data["inno_setup"]["header"]["password"] == "wrong" and r.summary["overlay_bytes"] == 0
+    assert any("none of the given passwords" in w for w in r.warnings)
+
+
+def test_arc4_vectors(monkeypatch):
+    from a2t import arc4
+    for pure in ("", "1"):
+        monkeypatch.setenv("A2T_PURE_ARC4", pure) if pure else monkeypatch.delenv("A2T_PURE_ARC4", raising=False)
+        c = arc4.ARC4(bytes([1, 2, 3, 4, 5]))  # RFC 6229, 40-bit key, offsets 0 and 1008
+        assert c.crypt(bytes(8)).hex() + c.crypt(bytes(8)).hex() == "b2396305f03dc027ccc3524a0a1118a8"
+        c.discard(1008 - 16)
+        assert c.crypt(bytes(16)).hex() == "45129048e6a0ed0b56b490338f078da5"

@@ -1,6 +1,6 @@
 """Cross-check the Inno Setup decoder (a2t.formats.innosetup, via the PE converter) against innoextract.
 
-    python3 tools/crosscheck_inno.py [--innoextract BIN] FILE.exe ...   (default: tests/samples/exe/inno_*.exe)
+    python3 tools/crosscheck_inno.py [--fields] [--innoextract BIN] [--password PW] FILE.exe ...   (default: tests/samples/exe/inno_*.exe)
 
 Reference (only *called*): innoextract (1.9 from Debian handles setup data up to 6.1.0; a 1.10-dev build from
 git master handles 6.3 / 6.4.0.1; neither knows 6.4.2+. The unmerged PR #210 branch (dscho) reads 6.4.2 – 7.0.0.3,
@@ -19,7 +19,9 @@ the crazy-max fork up to 7.0.0.3; nothing reads 7.1.1 / 7.2.0). Checks, per inst
   option set, language IDs / font sizes and the file locations (chunk offset / size, offset in chunk, flags).
 
 When innoextract cannot read the installer (newer data version) only the self-checks run. Encrypted installers:
-Encryption=full only needs setup.e32 verified; Encryption=yes (files) compares the paths / fields, not the bytes.
+Encryption=full only needs setup.e32 verified; Encryption=yes (files) compares the paths / fields, not the bytes —
+unless ``--password PW`` (repeatable; passed to a2t, the first one to innoextract) decrypts them: then ARC4 setups
+(4.2 - 6.3) are byte-compared too, and 6.5+ XChaCha20 ones (which innoextract cannot decrypt) by stored checksums.
 Exit status 1 on any mismatch."""
 from __future__ import annotations
 

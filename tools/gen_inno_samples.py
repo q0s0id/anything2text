@@ -22,6 +22,11 @@ against innoextract with tools/crosscheck_inno.py.
   compiled by each Inno Setup release under 32-bit Wine and rewrapped small (see ``rewrap``). The full-size builds
   of all variants (lzma2 / zip / bzip / none / archive extraction / encryption) stay in WORKDIR for
   tools/crosscheck_inno.py.
+
+    python3 tools/gen_inno_samples.py --iscc-encrypted ~/.wine-inno/drive_c [WORKDIR]
+
+* inno_iscc_643_files_encrypted.exe (XChaCha20, KDF in the 6.4 setup header), inno_iscc_553_arc4.exe (ANSI),
+  inno_iscc_558u_arc4.exe, inno_iscc_622_arc4.exe (ARC4 + SHA-1 password hash): Password=a2t-test, Encryption=yes.
 """
 from __future__ import annotations
 
@@ -524,39 +529,51 @@ def main_iscc(argv):
                 print("  sample", name, len(b))
 
 
-def main_iscc643(argv):
-    """--iscc643 DRIVE_C [WORKDIR]: Inno Setup 6.4.3 (ISCC in DRIVE_C\\is643) with Password= + Encryption=yes, solid
-    LZMA2: 6.4.x keeps the XChaCha20 KDF salt / iterations / base nonce and the password test in the setup header.
-    Writes tests/samples/exe/inno_iscc_643_files_encrypted.exe (rewrapped; password "a2t-test")."""
+# Older releases built with Password= + Encryption=yes: (release folder under drive_c, sample name, solid, data version)
+# 6.4.3 = XChaCha20 with the KDF in the setup header; 5.5.3 (ANSI) / 5.5.8 (Unicode) / 6.2.2 = ARC4 + SHA-1, which
+# needs Inno Setup's ISCrypt.dll (https://jrsoftware.org/download.php/iscrypt.dll, SHA-1 bc8f404f...) next to ISCC.exe.
+ISCC_ENC = [("is643", "inno_iscc_643_files_encrypted.exe", True, "6.4.3"),
+            ("is553", "inno_iscc_553_arc4.exe", True, "5.5.0"),
+            ("is558u", "inno_iscc_558u_arc4.exe", False, "5.5.7"),
+            ("is622", "inno_iscc_622_arc4.exe", True, "6.1.0")]
+
+
+def main_iscc_encrypted(argv):
+    """--iscc-encrypted DRIVE_C [WORKDIR]: small password-protected setups ("a2t-test") from the ISCC_ENC releases
+    (``wine innosetup-X.exe /VERYSILENT /CURRENTUSER /PORTABLE=1 /DIR=C:\\<folder>``), rewrapped into samples."""
     import subprocess
     drive_c = argv[0]
-    work = argv[1] if len(argv) > 1 else "/tmp/a2t-inno-iscc/6.4.3"
+    work = argv[1] if len(argv) > 1 else "/tmp/a2t-inno-iscc/encrypted"
     os.makedirs(work, exist_ok=True)
     iscc_sources(work)
-    S = ["[Setup]", "AppName=A2T Inno 643 Encrypted", "AppVersion=6.4.3", "AppPublisher=q0s",
-         r"DefaultDirName={autopf}\A2T643", "OutputDir=out", "OutputBaseFilename=a2t_6.4.3_files_encrypted",
-         "Password=a2t-test", "Encryption=yes", "Compression=lzma2", "SolidCompression=yes",
-         "PrivilegesRequired=lowest", "", "[Files]", r'Source: "src\MyProg.exe"; DestDir: "{app}"',
-         r'Source: "src\readme.txt"; DestDir: "{app}"', r'Source: "src\sub\data.bin"; DestDir: "{app}\sub"',
-         r'Source: "src\license.txt"; DestDir: "{app}"; Flags: nocompression', ""]
-    with open(os.path.join(work, "a2t_6.4.3_files_encrypted.iss"), "w", encoding="utf-8-sig", newline="") as f:
-        f.write("\r\n".join(S))
-    env = dict(os.environ, WINEARCH="win32", WINEDEBUG="-all")
-    env.setdefault("WINEPREFIX", os.path.dirname(os.path.abspath(drive_c)))
-    subprocess.run(["wine", "C:\\is643\\ISCC.exe", "/Q", "a2t_6.4.3_files_encrypted.iss"], cwd=work, env=env,
-                   check=True, capture_output=True, timeout=600)
-    real = open(os.path.join(work, "out", "a2t_6.4.3_files_encrypted.exe"), "rb").read()
-    b = rewrap(real, "6.4.3")
-    with open(os.path.join(OUT, "inno_iscc_643_files_encrypted.exe"), "wb") as f:
-        f.write(b)
-    print("sample inno_iscc_643_files_encrypted.exe", len(b))
+    for folder, sample, solid, dv in ISCC_ENC:
+        if not os.path.exists(os.path.join(drive_c, folder, "ISCC.exe")):
+            print(f"skip {folder}: no ISCC.exe")
+            continue
+        base = f"a2t_{folder}_encrypted"
+        S = ["[Setup]", f"AppName=A2T Inno {folder} Encrypted", "AppVersion=1.0", "AppPublisher=q0s",
+             r"DefaultDirName={pf}\A2TEnc", "OutputDir=out", f"OutputBaseFilename={base}",
+             "Password=a2t-test", "Encryption=yes", "Compression=lzma2", f"SolidCompression={'yes' if solid else 'no'}",
+             "PrivilegesRequired=lowest", "", "[Files]", r'Source: "src\MyProg.exe"; DestDir: "{app}"',
+             r'Source: "src\readme.txt"; DestDir: "{app}"', r'Source: "src\sub\data.bin"; DestDir: "{app}\sub"',
+             r'Source: "src\license.txt"; DestDir: "{app}"; Flags: nocompression', ""]
+        with open(os.path.join(work, base + ".iss"), "w", encoding="utf-8-sig" if folder != "is553" else "cp1252", newline="") as f:
+            f.write("\r\n".join(S))
+        env = dict(os.environ, WINEARCH="win32", WINEDEBUG="-all")
+        env.setdefault("WINEPREFIX", os.path.dirname(os.path.abspath(drive_c)))
+        subprocess.run(["wine", f"C:\\{folder}\\ISCC.exe", "/Q", base + ".iss"], cwd=work, env=env,
+                       check=True, capture_output=True, timeout=600)
+        b = rewrap(open(os.path.join(work, "out", base + ".exe"), "rb").read(), dv)
+        with open(os.path.join(OUT, sample), "wb") as f:
+            f.write(b)
+        print("sample", sample, len(b))
 
 
 def main(argv):
     if argv[:1] == ["--iscc"]:
         return main_iscc(argv[1:])
-    if argv[:1] == ["--iscc643"]:
-        return main_iscc643(argv[1:])
+    if argv[:1] == ["--iscc-encrypted"]:
+        return main_iscc_encrypted(argv[1:])
     out = argv[0] if argv else OUT
     os.makedirs(out, exist_ok=True)
     for name, v in (("inno_643_lzma2.exe", True), ("inno_550_zlib_ansi.exe", False)):
