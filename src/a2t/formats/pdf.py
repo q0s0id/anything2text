@@ -972,6 +972,7 @@ class Doc:
         self.streams_used: set = set()   # stream nums decoded+interpreted
         self.stream_info: dict = {}
         self.resolving: set = set()
+        self._scan_index = None  # num -> offset of the last "num gen obj" (built when an xref entry is wrong)
         self.decoded_total = 0
         self.superseded = []    # (num, offset, section index) of older revisions
         self.opts = None
@@ -1218,10 +1219,26 @@ class Doc:
         try:
             if e[0] == "n":
                 try:
-                    n2, gen, obj, end = self.parse_indirect(e[1])
+                    off = e[1]
+                    try:
+                        n2, gen, obj, end = self.parse_indirect(off)
+                    except (PdfSyntax, ValueError, IndexError) as ex:
+                        alt = self._scanned_offset(num)
+                        if alt is None or alt == off:
+                            raise
+                        self.rep.warn(f"object {num}: xref offset {off} wrong ({ex}); object found by scanning at {alt}")
+                        off = alt
+                        n2, gen, obj, end = self.parse_indirect(off)
                     if n2 != num:
-                        self.rep.warn(f"xref for object {num} points at object {n2} (offset {e[1]})")
-                    self.cov.mark(e[1], end - e[1], f"object {num}")
+                        alt = self._scanned_offset(num)
+                        if alt is not None and alt != off:
+                            self.rep.warn(f"xref for object {num} points at object {n2} (offset {off}); "
+                                          f"object {num} found by scanning at {alt}")
+                            off = alt
+                            n2, gen, obj, end = self.parse_indirect(off)
+                        else:
+                            self.rep.warn(f"xref for object {num} points at object {n2} (offset {off})")
+                    self.cov.mark(off, end - off, f"object {num}")
                     if self.crypt and self.crypt.key and Ref(num, gen) != self.encrypt_ref:
                         obj = self._decrypt_strings(obj, num, gen)
                 except (PdfSyntax, ValueError, IndexError) as ex:
@@ -1233,6 +1250,27 @@ class Doc:
             self.resolving.discard(num)
         self.cache[num] = obj
         return obj
+
+    def find_catalog(self):
+        """Ref of a /Type /Catalog object with /Pages among the objects a file scan finds (trailer /Root missing or
+        pointing at another object, e.g. pdf.js issue9418 where every xref number is shifted), else None."""
+        self._scanned_offset(0)
+        for n in sorted(self._scan_index):
+            o = self.get(n)
+            if isinstance(o, dict) and o.get("Type") == "Catalog" and o.get("Pages") is not None:
+                return Ref(n, self.xref.get(n, ("n", 0, 0))[2] if self.xref.get(n, ("",))[0] == "n" else 0)
+        return None
+
+    def _scanned_offset(self, num: int):
+        """Offset of the last 'num gen obj' in the file (index built on first use) — the fallback when an xref entry
+        points at garbage or at another object (shifted offsets after an edit, wrong first number of a subsection)."""
+        if self._scan_index is None:
+            self._scan_index = {}
+            for m in re.finditer(rb"(?<![0-9])(\d{1,10})\s+(\d{1,5})\s+obj\b", self.b):
+                self._scan_index[int(m.group(1))] = m.start()
+                if len(self._scan_index) > MAX_OBJECTS:
+                    break
+        return self._scan_index.get(num)
 
     def _decrypt_strings(self, obj, num, gen, depth=0):
         if depth > MAX_DEPTH:
@@ -2608,6 +2646,11 @@ class PdfConverter:
             return 1.0
         if 0 < i < 1024:
             return 0.9
+        # no '%PDF-' header at all (pdf.js bug1606566: only the binary-marker comment, then objects) — readers accept
+        # it when indirect objects follow; the binary marker or a .pdf name says it is meant to be a PDF
+        if i < 0 and re.search(rb"(?<![0-9])\d{1,10}\s+\d{1,5}\s+obj\b", head[:1024]) and (
+                re.match(rb"%[\x80-\xff]{4}", head) or str(path or "").lower().endswith(".pdf")):
+            return 0.6
         return 0.0
 
     def convert(self, data, path, opts) -> Report:
@@ -2631,6 +2674,8 @@ class PdfConverter:
         for o in eofs:
             cov.mark(o, 5, "%%EOF")
         rep.data["header"] = {"offset": hi, "version": version, "eof_markers": eofs, "garbage_before_header": max(hi, 0)}
+        if hi < 0:
+            rep.warn("no '%PDF-' header in the first 1024 bytes; read as a PDF anyway (indirect objects present)")
         doc.load_xref()
         tr = doc.trailer
         # encryption
@@ -2656,6 +2701,13 @@ class PdfConverter:
                     doc.stream_info.clear()
         # version override in catalog
         root = doc.r(tr.get("Root"))
+        if not (isinstance(root, dict) and root.get("Pages") is not None):
+            cref = doc.find_catalog()
+            if cref is not None:
+                rep.warn(f"trailer /Root {_plain(doc, tr.get('Root'))} is not a catalog; using the /Type /Catalog "
+                         f"object {cref.num} found by scanning")
+                tr["Root"] = cref
+                root = doc.r(cref)
         root = root if isinstance(root, dict) else {}
         cat_ver = doc.r(root.get("Version"))
         # xref summary + incremental updates

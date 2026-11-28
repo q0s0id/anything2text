@@ -2,6 +2,7 @@
 full Adobe Glyph List + TeX names, Symbol / ZapfDingbats built-in encodings, predefined CJK CMaps, Adobe CID
 collections, ToUnicode usecmap / bogus codespace, code 32 without glyph, overprinted (fake bold) glyphs, damaged
 Flate streams. The PDFs are built in the tests (synthetic)."""
+import re
 import zlib
 
 from a2t.core import Options
@@ -218,3 +219,36 @@ def test_damaged_flate_content_keeps_the_good_part():
     assert t.startswith("Hello world")
     part = P._inflate_partial(bytes(z), 1 << 20)
     assert part.startswith(good[:200]) and len(part) >= len(good) // 2
+
+
+HELV = {"F1": b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"}
+
+
+def test_missing_pdf_header_still_read_as_pdf():
+    # pdf.js bug1606566: the file starts with the binary-marker comment, no '%PDF-' line
+    data = build_pdf(HELV, b"BT /F1 12 Tf 72 700 Td (No header) Tj ET").replace(b"%PDF-1.7\n", b"%\xe2\xe3\xcf\xd3\n", 1)
+    rep = convert_bytes(data, "x.bin", Options())
+    assert rep.format_id == "pdf" and rep.data["pages"][0]["text"] == "No header"
+    assert rep.data["header"]["offset"] == -1 and any("%PDF-" in w for w in rep.warnings)
+    # plain text that merely mentions 'obj' is not a PDF
+    assert convert_bytes(b"notes: 1 0 obj is fine\n", "n.txt", Options()).format_id != "pdf"
+
+
+def test_wrong_xref_offsets_and_root_recovered_by_scanning():
+    # pdf.js issue9418: every xref offset is wrong and trailer /Root names a non-catalog object
+    good = build_pdf(HELV, b"BT /F1 12 Tf 72 700 Td (Recovered) Tj ET", extra={5: b"<< /Producer (x) >>"})
+    i = good.index(b"xref\n")
+    body, tail = good[:i], good[i:]
+    tail = re.sub(rb"(\d{10}) 00000 n", lambda m: b"%010d 00000 n" % (int(m.group(1)) + 7), tail)
+    tail = tail.replace(b"/Root 1 0 R", b"/Root 5 0 R")
+    rep = convert_bytes(body + tail, "t.pdf", Options())
+    assert rep.data["pages"][0]["text"] == "Recovered"
+    assert any("found by scanning" in w for w in rep.warnings)
+    assert any("not a catalog" in w for w in rep.warnings)
+    # an xref entry pointing at another object: the scanned object with the right number wins
+    tail2 = good[i:]
+    o1 = re.findall(rb"(\d{10}) 00000 n", tail2)
+    tail2 = tail2.replace(o1[1], o1[2], 1)  # object 2 (Pages) -> offset of object 3 (Page)
+    rep = convert_bytes(body + tail2, "t.pdf", Options())
+    assert rep.data["pages"][0]["text"] == "Recovered"
+    assert any("points at object 3" in w and "found by scanning" in w for w in rep.warnings)
