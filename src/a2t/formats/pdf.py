@@ -1418,6 +1418,49 @@ def _inflate_partial(data: bytes, limit: int) -> bytes:
 
 # ------------------------------------------------------------------ fonts
 
+# ------------------------------------------------------------------ standard-14 metrics
+
+_STD14_W = {}
+
+
+def std14_name(base) -> str | None:
+    """Base font name -> the standard-14 font whose metrics apply (subset prefix stripped; Arial / Helvetica,
+    TimesNewRoman / Times, CourierNew / Courier with Bold / Italic / Oblique styles, Symbol, ZapfDingbats); None for
+    narrow / condensed variants and unrelated families."""
+    if not isinstance(base, str):
+        return None
+    n = base.split("+", 1)[-1]
+    low = n.lower().replace(" ", "")
+    if low.startswith("symbol"):
+        return "Symbol"
+    if "dingbat" in low:
+        return "ZapfDingbats"
+    if any(k in low for k in ("narrow", "condensed", "compressed", "unicode")):
+        return None  # Arial Narrow / Helvetica Condensed / Arial Unicode MS: other advances than the base-14 face
+    fam = ("Helvetica" if low.startswith(("helvetica", "arial")) else "Times" if low.startswith(("times", "timesnewroman"))
+           else "Courier" if low.startswith(("courier", "couriernew")) else None)
+    if fam is None:
+        return None
+    bold = "bold" in low or "black" in low or "heavy" in low
+    ital = "italic" in low or "oblique" in low
+    if fam == "Times":
+        return "Times-" + ("BoldItalic" if bold and ital else "Bold" if bold else "Italic" if ital else "Roman")
+    return fam + ("-BoldOblique" if bold and ital else "-Bold" if bold else "-Oblique" if ital else "")
+
+
+def std14_widths(name: str) -> dict:
+    """{glyph text: advance in 1/1000 em} of a standard-14 font (Adobe Core14 AFMs), parsed on first use."""
+    if name not in _STD14_W:
+        from . import std14_metrics
+        d = {}
+        for ln in "".join(std14_metrics.WIDTHS.get(name, ())).split("\n"):
+            if "\t" in ln:
+                u, w = ln.rsplit("\t", 1)
+                d[u.encode("ascii").decode("unicode_escape")] = float(w)
+        _STD14_W[name] = d
+    return _STD14_W[name]
+
+
 # ------------------------------------------------------------------ predefined CJK CMaps + Adobe CID collections
 
 _CS_UNI = {
@@ -1653,6 +1696,10 @@ class Font:
             self._diffs = diffs
             self._base_given = isinstance(enc, str) or (isinstance(enc, dict) and enc.get("BaseEncoding") is not None)
             self._apply_diffs()
+        self.width_guessed = False  # set once a glyph width had to be guessed (word-gap threshold loosened)
+        self.std14 = std14_name(self.base) if self.subtype in ("Type1", "TrueType", "MMType1") else None
+        self.has_widths = bool(self.widths) and not self.two_byte
+        self.missing_w = (_num(r(self.fd.get("MissingWidth")), 0.0) if isinstance(self.fd, dict) else 0.0)
         self.program = None
         self.builtin_encoding = None
         if isinstance(self.fd, dict):
@@ -1938,12 +1985,34 @@ class Font:
                     wkey = code - 31 if code - 31 in self.widths else -1
             if wkey == -1:
                 w = self.default_w / 2
+            elif not self.two_byte and wkey not in self.widths:
+                w = self._simple_fallback_width(code, u)
             else:
                 w = self.widths.get(wkey, self.default_w if self.two_byte else 0.0)
             if not w:
                 w = 500.0 if not self.two_byte else 1000.0
+                self.width_guessed = True
             out.append((u or "", w * self.scale, len(c) == 1 and code == 32))
         return out
+
+    def _simple_fallback_width(self, code: int, u: str) -> float:
+        """Width of a simple-font code missing from /Widths: the descriptor's MissingWidth when /Widths exists,
+        else the embedded program's advance, else the standard-14 AFM width of the glyph (fonts that omit /Widths,
+        Arial/TimesNewRoman/CourierNew aliases included), else 0 (the caller then guesses 500)."""
+        if self.has_widths and self.missing_w:
+            return self.missing_w
+        if self.code_map and code in self.code_map:
+            adv = self.code_map[code].get("program_advance")
+            if adv:
+                return float(adv)
+        if self.std14 and u:
+            ws = std14_widths(self.std14)
+            w = ws.get(u)
+            if w is None and len(u) > 1:
+                w = sum(ws.get(ch, 0.0) for ch in u) or None
+            if w is not None:
+                return w
+        return self.missing_w
 
     def _tu_by_int(self) -> dict:
         """ToUnicode entries whose source code has another byte length than the font's codes (<29> vs <0029>):
@@ -2257,11 +2326,15 @@ def _mat(a, b):
             a[2] * b[1] + a[3] * b[3], a[4] * b[0] + a[5] * b[2] + b[4], a[4] * b[1] + a[5] * b[3] + b[5]]
 
 
+WORD_GAP = 0.15  # a gap wider than this fraction of the glyph height between glyphs on a line reads as a word break
+WORD_GAP_LOOSE = 0.25  # Type 3 fonts and fonts whose widths had to be guessed (500/1000 units): advances unreliable
+
+
 class TextRun:
     def __init__(self, doc: Doc, page_ctx):
         self.doc = doc
         self.ctx = page_ctx
-        self.spans = []      # (x, y, size, text, x_end)
+        self.spans = []      # (x, y, size, text, x_end, synthetic, direction, y_end, word-gap factor)
         self.ops = 0
         self.images = []
         self.chars = 0
@@ -2369,7 +2442,8 @@ class TextRun:
                             continue
                         for u, w, is_sp in font.decode(it):
                             adv = (w * size + tc + (tw if is_sp else 0)) * th
-                            self._emit(tm, gs[-1], size, u, adv, rise, em=font.type3_em())
+                            self._emit(tm, gs[-1], size, u, adv, rise, em=font.type3_em(),
+                                       gap=WORD_GAP_LOOSE if font.subtype == "Type3" or font.width_guessed else WORD_GAP)
                             tm = _mat([1, 0, 0, 1, adv, 0], tm)
                 elif op == "Do" and operands:
                     nm = operands[-1]
@@ -2420,7 +2494,7 @@ class TextRun:
                 self.doc.rep.warn(f"content stream ({where}): operator {op}: {type(ex).__name__}: {ex}")
             operands = []
 
-    def _emit(self, tm, ctm, size, u, adv, rise, synthetic=False, em=1.0):
+    def _emit(self, tm, ctm, size, u, adv, rise, synthetic=False, em=1.0, gap=WORD_GAP_LOOSE):
         if not u or self.chars > MAX_TEXT_CHARS:
             return
         m = _mat([size, 0, 0, size, 0, rise], _mat(tm, ctm))
@@ -2433,7 +2507,7 @@ class TextRun:
         m2 = _mat([1, 0, 0, 1, adv, 0], _mat(tm, ctm))
         dx, dy = m[0], m[1]
         d = 0 if abs(dx) >= abs(dy) and dx >= 0 else 180 if abs(dx) >= abs(dy) else 90 if dy > 0 else 270
-        self.spans.append((x, y, h, u, m2[4], synthetic, d, m2[5]))
+        self.spans.append((x, y, h, u, m2[4], synthetic, d, m2[5], gap))
         self.chars += len(u)
 
 
@@ -2450,14 +2524,14 @@ def layout(spans, rotate=0, box=None, stats=None) -> list:
         dirs[s[6]] = dirs.get(s[6], 0) + 1
     rot = max(dirs, key=lambda k: (dirs[k], k == 0))
     pts = []
-    for x, y, h, u, xe, syn, d, ye in spans:
+    for x, y, h, u, xe, syn, d, ye, gap in spans:
         if rot == 90:
             x, y, xe = y, -x, ye
         elif rot == 180:
             x, y, xe = -x, -y, -xe
         elif rot == 270:
             x, y, xe = -y, x, -ye
-        pts.append((x, y, h, u, xe, syn))
+        pts.append((x, y, h, u, xe, syn, gap))
     pts.sort(key=lambda s: (-s[1], s[0]))
     lines = []
     for s in pts:
@@ -2468,10 +2542,27 @@ def layout(spans, rotate=0, box=None, stats=None) -> list:
     out = []
     for ln in lines:
         ss = sorted(ln["spans"], key=lambda s: s[0])
+        # letter-spaced lines (Tc / TJ kerning between every glyph, 'R E A S O N S'): when most gaps between
+        # consecutive glyphs already exceed the threshold, a word break needs a clearly wider gap than the typical one
+        gaps, le, wide = [], None, False
+        for x, y, h, u, xe, syn, gap in ss:
+            if syn or not u.strip():
+                le = None
+                wide = True  # a space glyph / TJ word-break marker: the line has wider gaps than its letter spacing
+                continue
+            if le is not None:
+                gaps.append((x - le) / (h or 1.0))
+            le = max(xe, x)
+        spaced = 0.0
+        if len(gaps) >= 4:
+            med = sorted(gaps)[len(gaps) // 2]
+            # only modest, bimodal letter spacing: uniform wide gaps are glyph grids / table cells and stay separated
+            if WORD_GAP < med < 0.35 and (wide or max(gaps) >= 1.5 * med):
+                spaced = med * 1.35
         txt = ""
         last_end = None
         recent = []
-        for x, y, h, u, xe, syn in ss:
+        for x, y, h, u, xe, syn, gap in ss:
             # the threshold is also capped by the glyph's own advance: h can be far larger than the glyph (Type 3
             # FontBBox em, anamorphic matrices), and a real double letter is one advance away
             adv = abs(xe - x)
@@ -2490,7 +2581,7 @@ def layout(spans, rotate=0, box=None, stats=None) -> list:
                 if txt and not txt.endswith(" "):
                     txt += " "
                 continue
-            if last_end is not None and x - last_end > 0.25 * h and not txt.endswith(" ") and u != " ":
+            if last_end is not None and x - last_end > max(gap, spaced) * h and not txt.endswith(" ") and u != " ":
                 txt += " "
             txt += u
             last_end = max(xe, x) if last_end is None or xe > last_end else last_end

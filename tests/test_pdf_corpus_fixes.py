@@ -149,11 +149,63 @@ def test_overprinted_glyphs_dropped():
     x = 0.0
     for ch in b"look":
         content += b"1 0 0 1 %.2f 700 Tm (%c) Tj 1 0 0 1 %.2f 700 Tm (%c) Tj " % (72 + x, ch, 72.3 + x, ch)
-        x += 7
+        x += P.std14_widths("Helvetica")[chr(ch)] * 12 / 1000  # Helvetica AFM advances (no /Widths in the font)
     content += b"ET"
     rep, t = text_of(build_pdf({"F1": b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"}, content))
     assert t == "look"
     assert rep.data["pages"][0]["overprinted_glyphs_dropped"] == 4
+
+
+def test_standard14_widths_without_widths_array():
+    assert P.std14_name("ABCDEF+Arial,BoldItalic") == "Helvetica-BoldOblique"
+    assert P.std14_name("TimesNewRomanPSMT") == "Times-Roman" and P.std14_name("CourierNewPS-BoldMT") == "Courier-Bold"
+    assert P.std14_name("Verdana") is None and P.std14_name("ArialNarrow-Bold") is None
+    assert P.std14_name("Helvetica-Condensed") is None and P.std14_name("ArialUnicodeMS") is None
+    assert P.std14_name("Times-BoldItalic") == "Times-BoldItalic" and P.std14_name("Courier") == "Courier"
+    w = P.std14_widths("Helvetica")
+    assert (w["A"], w[" "], w["é"], w["fi"]) == (667, 278, 556, 500)
+    assert P.std14_widths("Symbol")["α"] == 631 and P.std14_widths("ZapfDingbats")["✔"] == 846
+    # 'ill' in Helvetica is 222+222+278 = 722 units: a following word 1 pt after the true end is not glued on
+    content = b"BT /F1 10 Tf 72 700 Td (ill) Tj ET BT /F1 10 Tf %.2f 700 Td (x) Tj ET" % (72 + 7.22 + 3.5)
+    rep, t = text_of(build_pdf({"F1": b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"}, content))
+    assert t == "ill x"  # with the old 500-unit guess (15 pt) the gap looked negative -> 'illx'
+
+
+def test_std14_metrics_module_consistent():
+    from a2t.formats import std14_metrics as M
+    assert len(M.WIDTHS) == 14 and set(M.WIDTHS) == set(M.DEFAULT)
+    for fn in M.WIDTHS:
+        w = P.std14_widths(fn)
+        assert len(w) > 180, fn
+        if fn in M.DEFAULT:
+            assert w[" "] == M.DEFAULT[fn]
+        if fn.startswith("Courier"):
+            assert set(w.values()) == {600}
+    # the generator reproduces the committed module (AFMs from the download cache; skipped when offline)
+    import os
+    import subprocess
+    import sys
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if not os.path.isdir(os.path.expanduser("~/.cache/a2t-std14-afm")):
+        return
+    r = subprocess.run([sys.executable, os.path.join(root, "tools", "gen_std14_metrics.py"), "--check"],
+                       capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_word_gap_with_real_widths_and_letter_spacing():
+    helv = {"F1": b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"}
+    # 0.2 em gap after a correctly measured glyph is a word break (threshold 0.15 em when widths are known)
+    rep, t = text_of(build_pdf(helv, b"BT /F1 10 Tf 72 700 Td [(Ab) -200 (cd)] TJ ET"))
+    assert t == "Ab cd"
+    # letter-spaced caps: every gap 0.16 em, the word gap 0.28 em -> only the word gap breaks
+    rep, t = text_of(build_pdf(helv, b"BT /F1 10 Tf 72 700 Td [(R)-160(E)-160(A)-160(S)-160(O)-160(N)-160(S)-278(A)-160(N)"
+                                     b"-160(D)] TJ ET"))
+    assert t == "REASONS AND"
+    # a font without /Widths and without standard-14 metrics: widths are guessed, the looser 0.25 em threshold applies
+    odd = {"F1": b"<< /Type /Font /Subtype /Type1 /BaseFont /SomeUnknownFont >>"}
+    rep, t = text_of(build_pdf(odd, b"BT /F1 10 Tf 72 700 Td [(Ab) -200 (cd)] TJ ET"))
+    assert t == "Abcd"
 
 
 def test_damaged_flate_content_keeps_the_good_part():
