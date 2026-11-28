@@ -1,0 +1,8 @@
+<resources>
+    <style name="Theme.A2T" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@android:color/white</item>
+        <item name="android:statusBarColor">#FFFAFAFA</item>
+        <item name="android:navigationBarColor">#FFFAFAFA</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>

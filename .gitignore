@@ -6,3 +6,7 @@ bridges/*/target/
 /out-*/
 bin/
 /build-win/
+/packaging/android/.gradle/
+/packaging/android/local.properties
+/packaging/android/build/
+/packaging/android/app/build/
