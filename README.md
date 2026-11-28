@@ -22,7 +22,7 @@ Markdown output can be capped with `--max-md-bytes`; the JSON stays complete.
 
 ## What it reads
 
-There are **114 converters** (`python3 -m a2t --list-formats`). By family:
+There are **115 converters** (`python3 -m a2t --list-formats`). By family:
 
 - **q0idmation and related**: `.q0s`, `.q1s`, `.q0v`/`.qvs`, QVM bytecode and `.qir` bundles, `.q7s`, `.q0build`
 - **Music, animation, Flash**: MIDI, FL Studio (`.flp`), Adobe Animate/Flash `.fla` (XFL and legacy binary), `.swf`
@@ -39,7 +39,7 @@ There are **114 converters** (`python3 -m a2t --list-formats`). By family:
 - **Documents and mail**: PDF (encrypted ones too), DOCX/XLSX/PPTX/XLSB, ODF, legacy DOC/XLS/PPT (encrypted too), RTF,
   EPUB, HTML, CHM help files, EML/MBOX/MSG, TNEF (`winmail.dat`)
 - **Fonts**: TrueType/OpenType/WOFF/WOFF2, CFF, Type 1, AFM/PFM metrics, with glyph outlines as SVG paths
-- **Archives and data**: ZIP (password-protected too), 7-Zip `.7z` (incl. BCJ2 and password-protected), tar, gzip/bzip2/xz/zstd/brotli/LZ4/lzop, CAB (incl. LZX), cpio, SquashFS, OLE2, SQLite, JSON, CSV, XML, INI,
+- **Archives and data**: ZIP (password-protected too), 7-Zip `.7z` (incl. BCJ2 and password-protected), RAR 4 / 5 (full listing; stored members extracted), tar, gzip/bzip2/xz/zstd/brotli/LZ4/lzop, CAB (incl. LZX), cpio, SquashFS, OLE2, SQLite, JSON, CSV, XML, INI,
   TOML, YAML, Windows registry hives, browser caches, Android boot images, U-Boot images
 - **Anything else** (`.bin`, `.dat`, …): files hidden inside the blob are found and converted, and you get a map of
   empty/text/compressed regions, entropy, record-size guesses and strings with offsets.
@@ -87,7 +87,7 @@ python3 -m a2t serve [--host 127.0.0.1] [--port 8765]  # local web UI
 
 Options: `--blob-mode base64|hex|summary` (summary is NOT lossless), `--max-blob N`, `--md-preview N`,
 `--md-max-rows N`, `--pretty`, `-c <converter-id>` (force), `--no-bridge` (don't call q0dump),
-`--password PW` (password-protected Office 2007+ and 97–2003 files, PDFs (tried as user and owner password), 7-Zip archives (7zAES, encrypted headers too), ZIP entries (ZipCrypto, WinZip AES-128/192/256) and Inno Setup installers (ARC4 4.2 – 6.3, XChaCha20 6.4+); the
+`--password PW` (password-protected Office 2007+ and 97–2003 files, PDFs (tried as user and owner password), 7-Zip archives (7zAES, encrypted headers too), ZIP entries (ZipCrypto, WinZip AES-128/192/256), RAR 5 encrypted headers and stored members, and Inno Setup installers (ARC4 4.2 – 6.3, XChaCha20 6.4+); the
 password is never written into the output; the web UI has a password field sent as an `X-A2T-Password` header, not in
 the URL). AES is pure Python (`src/a2t/aes.py`); if the optional `cryptography` package is installed it is used for speed.
 `--progress` (per-file progress on stderr; automatic when stderr is a TTY). Exit codes: 0 ok, 1 some file
@@ -132,6 +132,7 @@ binds to localhost by default, limits uploads (`--max-bytes`, default 64 MiB) an
 | ani | .ani | Animated cursors / icons (RIFF ACON): anih header, INFO title/author, `rate` + `seq ` -> per-step timeline (frame, jiffies, ms), every frame (.cur/.ico or raw DIB) as a child; cross-checked against win2xcur + Pillow (tools/crosscheck_ani.py) |
 | wim | .wim .swm .esd | Windows Imaging Format: header (version, flags, chunk size, GUID, parts, boot index), XML image info, blob table (refcounts, SHA-1), per-image metadata (security descriptors with owner / group SIDs and ACE counts, full directory tree with names, short names, attributes, times, hard links, reparse points + symlink / junction targets, named data streams), integrity table verified; stored / XPRESS / LZX chunked and solid resources decompressed and SHA-1 checked, one child per unique file blob; LZMS resources listed, not decoded |
 | 7z | .7z | 7-Zip archives: signature header (start / next header CRCs), plain, packed or encrypted header, pack streams, folders with their coder graphs (LZMA, LZMA2, BCJ / PPC / IA64 / ARM / ARMT / SPARC / ARM64, Delta, BCJ2, Deflate, BZip2, zstd / Brotli from 7-Zip ZS, 7zAES with `--password`), sub-streams, every file record (name, size, mtime / ctime / atime, Windows + Unix attributes, empty files / directories / anti-items) and each file converted as a child with its CRC32 checked; PPMd / Deflate64 folders listed with their packed bytes kept raw |
+| rar | .rar .r00 .cbr | RAR 1.5 – 4.x and RAR 5 / 7: every block header with its CRC checked, archive flags (volume, solid, locked, recovery record, comment, encrypted headers), file and service records (names incl. the RAR 4 Unicode name encoding, sizes, host OS, attributes, DOS / Unix / Windows times with extended-time fractions, CRC32 / BLAKE2sp, method + dictionary size, solid / split flags, encryption parameters, symlinks / junctions / hard links / file copies, Unix owner, file versions), quick-open / recovery locators; stored members converted as children with CRC32 checked (RAR 5 AES-256 stored members and encrypted headers opened with `--password`); RAR-compressed data is listed but not decoded (packed bytes kept raw); listings identical to `7z l` on the libarchive RAR fixtures (`tools/crosscheck_rar.py`) |
 | ifps | .ifps .psb (any `IFPS` + build 12–40; Inno Setup's CompiledCode.bin) | RemObjects Pascal Script bytecode (Inno Setup [Code]): header, types (export names, records, arrays, sets, classes, proc pointers, attributes), imports (Inno `class:` property / method stubs and `dll:` imports with DLL, function, calling convention), exported procedures with signatures (parameter modes / types, result), globals, every procedure disassembled to a pseudo-Pascal listing (assignments, arithmetic, comparisons, calls by name, labelled jumps, try / except / finally frames, typed constants), all string constants; self-checks: each body decodes to its exact end, jump targets on instruction boundaries |
 | chm | .chm .chw .chi .its | Microsoft Compiled HTML Help: headers + full directory, LZX-compressed section decoded (clean-room LZX, damaged reset spans isolated), title/default topic/compiler from #SYSTEM, topic table, contents tree (.hhc) and keyword index (.hhk); every page converted as a child in table-of-contents order |
 | html | .html .htm .xhtml | HTML pages as Markdown + title/meta/links/images/tables/scripts/forms, charset detection, data: URIs as children |

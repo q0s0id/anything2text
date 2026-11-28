@@ -1,0 +1,157 @@
+"""RAR converter (a2t.formats.rar). Samples: libarchive test fixtures (tests/samples/rar/NOTICE). expected_7z.json
+is the `7z l -slt` listing (7-Zip 25.01, TZ=UTC) of each sample: name, size, packed size, CRC, mtime, directory.
+Reference cross-check: tools/crosscheck_rar.py."""
+import json
+import os
+import random
+import shutil
+
+import pytest
+
+from conftest import SAMPLES
+from a2t.core import Options, jsonable
+from a2t.formats import rar
+from a2t.markdown import render
+from a2t.registry import convert_bytes, convert_file
+
+D = os.path.join(SAMPLES, "rar")
+EXP = json.load(open(os.path.join(D, "expected_7z.json"), encoding="utf-8"))
+PW = "password"  # libarchive's test password
+
+
+def conv(name, pw=()):
+    return convert_file(os.path.join(D, name), Options(passwords=pw))
+
+
+def ours(rep):
+    out = []
+    for e in rep.data["entries"]:
+        if e.get("service"):
+            continue
+        out.append([e["name"], None if e.get("size") is None else str(e["size"]), str(e["packed_size"]),
+                    (e.get("crc32") or "").upper() or None, (e.get("mtime") or "")[:19].replace("T", " "),
+                    bool(e.get("directory"))])
+    return out
+
+
+@pytest.mark.parametrize("name", sorted(n for n in EXP if n != "rar4_encrypted_filenames.rar"))
+def test_listing_matches_7z(name):
+    rep = conv(name, (PW,) if "encrypted" in name else ())
+    assert rep.format_id == "rar"
+    got = ours(rep)
+    exp = EXP[name]
+    assert len(got) == len(exp)
+    for g, x in zip(got, exp):
+        assert g[0] == x[0]
+        assert g[1] == x[1] or x[1] in ("", None)
+        assert g[2] == x[2]
+        if x[3] and not (rep.data["entries"][got.index(g)].get("encryption") or {}).get("uses_mac_checksums"):
+            assert g[3] == x[3], g
+        if x[4]:
+            assert g[4] == x[4], (g, x)
+        assert g[5] == x[5]
+    js = json.dumps(jsonable(rep.to_json(Options()), Options()), default=str)
+    assert f': "{PW}"' not in js and f'"{PW}",' not in js  # the password value never appears (the key "password" does)
+    render(rep, Options())
+
+
+def test_stored_members_converted_and_crc_checked():
+    rep = conv("rar5_stored.rar")
+    e = rep.data["entries"][0]
+    assert e["crc_ok"] is True and rep.children[0].source["size"] == 29
+    assert rep.summary["format"] == "RAR 5" and rep.summary["methods"] == ["store"]
+    rep = conv("rar.rar")
+    assert rep.summary["format"] == "RAR 1.5 - 4.x" and rep.summary["converted"] == 3
+    assert all(e.get("crc_ok") for e in rep.data["entries"] if "child" in e)
+
+
+def test_unicode_names():
+    names = [e["name"] for e in conv("rar_unicode.rar").data["entries"]]
+    assert "表だよ/新しいフォルダ/新規テキスト ドキュメント.txt" in names
+    assert any("Ⓗⓐⓡⓓ" in e["name"] for e in conv("rar5_unicode.rar").data["entries"])
+
+
+def test_rar5_records():
+    ents = {e["name"]: e for e in conv("rar5_symlink.rar").data["entries"]}
+    assert ents["symlink.txt"]["redirection"] == {"type": "unix symlink", "target": "file.txt", "target_is_directory": False}
+    assert ents["symlink.txt"].get("link") and "child" not in ents["symlink.txt"]
+    ents = {e["name"]: e for e in conv("rar5_owner.rar").data["entries"]}
+    assert ents["root.txt"]["owner"] == {"user": "root", "group": "wheel"}
+    assert ents["numeric.txt"]["owner"] == {"uid": 9999, "gid": 8888}
+    e = conv("rar5_blake2.rar").data["entries"][0]
+    assert e["hash"]["type"] == "BLAKE2sp" and len(e["hash"]["hex"]) == 64
+    ents = {e["name"]: e for e in conv("rar5_hardlink.rar").data["entries"]}
+    assert ents["hardlink.txt"]["redirection"]["type"] == "hard link"
+    assert conv("rar5_zip_in_rar.rar").data["entries"][0]["detected"] == "zip"
+
+
+def test_compressed_members_listed_and_kept_raw():
+    rep = conv("rar5_compressed.rar")
+    e = rep.data["entries"][0]
+    assert e["decoded"] is False and "not implemented" in e["note"]
+    assert e["method"] == "best" and e["dictionary_size"] == 128 << 10
+    blob = [b for b in rep.unparsed if "test.bin" in (b.label or "")][0]
+    assert len(blob.data) == e["packed_size"] == 361
+    assert rep.summary["not_decoded"] == 1
+
+
+def test_rar5_encrypted_members_and_headers():
+    rep = conv("rar5_encrypted.rar", ("wrong", PW))
+    ents = {e["name"]: e for e in rep.data["entries"]}
+    assert ents["b.txt"]["encryption"]["kdf_log2_rounds"] == 15 and ents["b.txt"]["encryption"]["check_value_ok"]
+    rep = conv("rar5_encrypted_filenames.rar")
+    assert rep.summary["headers_encrypted"] and rep.summary["password"] == "not given" and rep.summary["files"] == 0
+    assert len(rep.unparsed) == 1 and "encrypted RAR headers" in rep.unparsed[0].label
+    rep = conv("rar5_encrypted_filenames.rar", ("nope",))
+    assert rep.summary["password"] == "wrong"
+    rep = conv("rar5_encrypted_filenames.rar", ("nope", PW))
+    assert rep.summary["password"] == "ok" and [e["name"] for e in rep.data["entries"]][:4] == ["a.txt", "b.txt", "c.txt", "d.txt"]
+    assert all(b.get("encrypted_header") for b in rep.data["blocks"][3:])
+
+
+def test_rar4_encrypted():
+    rep = conv("rar4_encrypted_filenames.rar")
+    assert rep.data["archive"]["headers_encrypted"] is True
+    assert any("headers are encrypted" in w for w in rep.warnings)
+    assert len(rep.unparsed) == 1
+    rep = conv("rar4_encrypted.rar")
+    enc = [e for e in rep.data["entries"] if e.get("encrypted")]
+    assert enc and all("not attempted" in e["note"] for e in enc)
+
+
+def test_truncated_and_volume():
+    rep = conv("rar_noeof.rar")
+    assert any("end-of-archive" in w for w in rep.warnings)
+    rep = conv("rar5_multiarchive.part01.rar")
+    assert rep.summary["volume"] is True and rep.data["entries"][0]["split_after"] is True
+    assert "split across volumes" in rep.data["entries"][0]["note"]
+
+
+def test_unicode_name_decoder():
+    # FHD_UNICODE: high byte 0x30, then flags 01 (code unit = low | high<<8) for 3 chars
+    enc = bytes([0x30, 0b01010100, 0x68, 0x69, 0x6E])
+    assert rar.decode_unicode_name(b"abc", enc) == "\u3068\u3069\u306e"
+
+
+def test_sniff_and_fuzz():
+    data = open(os.path.join(D, "rar5_stored.rar"), "rb").read()
+    assert convert_bytes(data, "noext", Options()).format_id == "rar"
+    rnd = random.Random(3)
+    for name in ("rar5_owner.rar", "rar_unicode.rar", "rar5_encrypted_filenames.rar", "rar4_encrypted.rar"):
+        d = open(os.path.join(D, name), "rb").read()
+        for _ in range(40):
+            b = bytearray(d)
+            for _ in range(rnd.randrange(1, 5)):
+                b[rnd.randrange(len(b))] = rnd.randrange(256)
+            convert_bytes(bytes(b), "f.rar", Options(passwords=(PW,)))
+        for cut in range(0, len(d), max(1, len(d) // 25)):
+            convert_bytes(d[:cut], "t.rar", Options(passwords=(PW,)))
+
+
+@pytest.mark.skipif(not shutil.which("7z"), reason="7z binary not installed")
+def test_crosscheck_tool():
+    import sys
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools"))
+    import crosscheck_rar
+    assert crosscheck_rar.check(os.path.join(D, "rar_unicode.rar"), None, verbose=False)
+    assert crosscheck_rar.check(os.path.join(D, "rar5_encrypted.rar"), PW, verbose=False)

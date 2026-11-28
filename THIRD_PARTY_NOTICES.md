@@ -26,6 +26,7 @@ third-party files used as regression fixtures; each directory has its own NOTICE
 | `tests/samples/fla/*.fla`, `tests/samples/swf/*.swf` | Ruffle test suite (and Mozilla Shumway tests) | MIT / Apache-2.0, see the NOTICE files there |
 | `tests/samples/qlik/qdf_*.qvs` | Qlik Deployment Framework | MIT, `QDF_LICENSE.txt` |
 | `tests/samples/brotli/reference/*` | google/brotli test data | MIT |
+| `tests/samples/rar/*.rar` | libarchive test suite (`libarchive/test/*.rar.uu`) | BSD-2-Clause, `tests/samples/rar/NOTICE` |
 | `tests/samples/fonts/pretendard_cid_subset.otf` | subset of Pretendard, Copyright 2023 Kil Hyung-jin | SIL Open Font License 1.1 |
 | `tests/samples/fonts/dejavu_subset*.{ttf,woff2}` | subsets of DejaVu Sans (Bitstream Vera + DejaVu changes) | Bitstream Vera / DejaVu license (free redistribution, permits subsets) |
 

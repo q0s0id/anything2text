@@ -165,7 +165,7 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--no-bridge", action="store_true", help="do not call native helpers like q0dump")
     c.add_argument("--extract", metavar="DIR", help="also write embedded files/blobs into DIR")
     c.add_argument("--password", action="append", metavar="PW",
-                   help="password for encrypted Office files (.docx/.xlsx/.pptx, .doc/.xls/.ppt), PDFs, 7-Zip / ZIP archives and encrypted Inno Setup installers (repeatable; 'VelvetSweatshop' and '' are always tried)")
+                   help="password for encrypted Office files (.docx/.xlsx/.pptx, .doc/.xls/.ppt), PDFs, 7-Zip / ZIP / RAR 5 archives and encrypted Inno Setup installers (repeatable; 'VelvetSweatshop' and '' are always tried)")
     c.set_defaults(func=cmd_convert)
 
     f = sub.add_parser("formats", help="list converters")
