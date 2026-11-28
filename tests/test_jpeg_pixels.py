@@ -210,3 +210,42 @@ def test_tiff_interchange_jpeg_thumbnail():
     from a2t.imaging import stats_and_preview
     assert img["pixels"]["top_colors"] == stats_and_preview(24, 16, ref.tobytes())["top_colors"]
     assert rep.summary["images_decoded"] == 1
+
+
+def test_mpo_entries_become_children():
+    """Multi-Picture Format (Pillow writes MPO): the MP index is decoded and the second image is a child JPEG."""
+    import io
+    a = PIL.new("RGB", (32, 24), (250, 10, 10))
+    b = PIL.new("RGB", (16, 12), (10, 10, 250))
+    buf = io.BytesIO()
+    a.save(buf, "MPO", save_all=True, append_images=[b], quality=95)
+    data = buf.getvalue()
+    rep = convert_bytes(data, "pair.mpo.jpg", Options())
+    mpf = rep.data["mpf"]
+    assert mpf["number_of_images"] == 2 and len(mpf["entries"]) == 2 and mpf["entries"][0]["file_offset"] == 0
+    e2 = mpf["entries"][1]
+    ref = PIL.open(io.BytesIO(data))
+    ref.seek(1)
+    after = rep.data["after_eoi"]
+    assert [x["offset"] for x in after] == [e2["file_offset"]] and after[0]["what"].startswith("MPF entry 2")
+    child = next(c for c in rep.children if c.source["path"].endswith("!/mpf_image2.jpg"))
+    assert child.data["frame"]["width"] == 16 and child.data["image"]["top_colors"][0]["rgba"].startswith("#0")
+    assert not [u for u in rep.unparsed if u.label == "bytes after EOI"]
+    assert "Images after the primary image" in render(rep, Options())
+
+
+def test_appended_jpegs_become_children():
+    import io
+    parts = []
+    for c in ((255, 0, 0), (0, 255, 0), (0, 0, 255)):
+        b = io.BytesIO()
+        PIL.new("RGB", (8, 8), c).save(b, "JPEG")
+        parts.append(b.getvalue())
+    data = parts[0] + b"\0\0" + parts[1] + parts[2] + b"tail"
+    rep = convert_bytes(data, "cat.jpg", Options())
+    after = rep.data["after_eoi"]
+    assert [(x["offset"], x["length"]) for x in after] == [(len(parts[0]) + 2, len(parts[1])),
+                                                           (len(parts[0]) + 2 + len(parts[1]), len(parts[2]) + 4)]
+    assert [u.label for u in rep.unparsed] == ["padding after EOI"]
+    last = next(c for c in rep.children if c.source["path"].endswith("!/appended2.jpg"))
+    assert [u.label for u in last.unparsed] == ["bytes after EOI"]

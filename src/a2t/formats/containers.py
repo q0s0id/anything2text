@@ -1138,6 +1138,54 @@ def parse_tiff_ifds(t: bytes, ifd1: dict | None = None) -> dict:
     return out
 
 
+MPF_TYPES = {0x030000: "baseline MP primary image", 0x010001: "large thumbnail (VGA)", 0x010002: "large thumbnail (full HD)",
+             0x020001: "multi-frame panorama", 0x020002: "multi-frame disparity (stereo)", 0x020003: "multi-frame multi-angle",
+             0x000000: "undefined (e.g. an Ultra HDR gain map or a depth map)"}
+
+
+def parse_mpf(t: bytes, base: int) -> dict:
+    """CIPA DC-007 Multi-Picture Format index (APP2 'MPF\\0'): version, image count and the MP entries (type, size,
+    absolute file offset; offsets in the file are relative to the MPF TIFF header at `base`, the first image is 0)."""
+    if len(t) < 8 or t[:4] not in (b"II*\0", b"MM\0*"):
+        return {"error": "no TIFF header"}
+    bo = "<" if t[:2] == b"II" else ">"
+    off = struct.unpack_from(bo + "I", t, 4)[0]
+    if off + 2 > len(t):
+        return {"error": "index IFD outside the segment"}
+    n = struct.unpack_from(bo + "H", t, off)[0]
+    out: dict = {"byte_order": "little-endian" if bo == "<" else "big-endian"}
+    for i in range(min(n, 64)):
+        e = off + 2 + i * 12
+        if e + 12 > len(t):
+            break
+        tag, typ, cnt = struct.unpack_from(bo + "HHI", t, e)
+        ov = struct.unpack_from(bo + "I", t, e + 8)[0]
+        if tag == 0xB000:
+            out["version"] = t[e + 8:e + 12].decode("latin-1")
+        elif tag == 0xB001:
+            out["number_of_images"] = ov
+        elif tag == 0xB002:
+            ents = []
+            for k in range(min(cnt // 16, 256)):
+                q = ov + k * 16
+                if q + 16 > len(t):
+                    break
+                attr, size, ioff, d1, d2 = struct.unpack_from(bo + "IIIHH", t, q)
+                ents.append({"index": k + 1, "type": MPF_TYPES.get(attr & 0xFFFFFF, f"0x{attr & 0xFFFFFF:06X}"),
+                             "type_code": f"0x{attr & 0xFFFFFF:06X}", "dependent_parent": bool(attr >> 31 & 1),
+                             "dependent_child": bool(attr >> 30 & 1), "representative": bool(attr >> 29 & 1),
+                             "format": "JPEG" if (attr >> 24 & 7) == 0 else attr >> 24 & 7, "size": size,
+                             "file_offset": base + ioff if ioff else 0, "dependent_images": [d1, d2]})
+            out["entries"] = ents
+        elif tag == 0xB003:
+            out["image_uid_list_offset"] = ov
+        elif tag == 0xB004:
+            out["total_frames"] = ov
+        else:
+            out[f"0x{tag:04X}"] = ov
+    return out
+
+
 def exif_thumbnail(t: bytes, ifd1: dict) -> bytes | None:
     """The JPEG thumbnail IFD1 points at (offsets relative to the TIFF header), when it is there and looks like one."""
     off, ln = ifd1.get("JPEGInterchangeFormat"), ifd1.get("JPEGInterchangeFormatLength")
@@ -1163,7 +1211,7 @@ class JpegConverter:
     def convert(self, data, path, opts) -> Report:
         rep = Report(self.id, self.name)
         p, segs, frame, exif, comments = 2, [{"offset": 0, "marker": "SOI"}], None, {}, []
-        thumb = None
+        thumb = mpf = None
         while p + 2 <= len(data):
             if data[p] != 0xFF:
                 nxt = data.find(b"\xff", p)
@@ -1208,6 +1256,10 @@ class JpegConverter:
                 s["decoded"] = {"comment": comments[-1]}
             elif m == 0xEE and body[:5] == b"Adobe":
                 s["decoded"] = {"adobe_transform": body[11] if len(body) > 11 else None}
+            elif m == 0xE2 and body[:4] == b"MPF\0":
+                s["decoded"] = {"mpf": parse_mpf(body[4:], p + 8)}
+                if mpf is None:
+                    mpf = s["decoded"]["mpf"]
             elif m == 0xE2 and body[:12] == b"ICC_PROFILE\0":
                 s["decoded"] = {"icc_chunk": body[12], "of": body[13]}
             if m not in (0xC4, 0xDB, 0xDA) and "decoded" not in s:
@@ -1227,8 +1279,7 @@ class JpegConverter:
                     break
                 segs.append({"offset": p, "marker": "scan data", "length": q - p})
                 p = q
-        if p < len(data):
-            rep.unparsed.append(Blob(data[p:], p, "bytes after EOI"))
+        extra = _after_eoi(data, p, mpf, path, opts, rep)
         image = _jpeg_pixels(data, frame, rep, exif.get("Orientation"))
         thumb_info = None
         if thumb:
@@ -1240,7 +1291,9 @@ class JpegConverter:
                     thumb_info["used_for_preview"] = True
             rep.children.append(convert_child(tb, f"{path}!/exif_thumbnail.jpg", opts))
         rep.data = {"frame": frame, "segments": segs, "exif": exif, "comments": comments, "image": image,
-                    **({"exif_thumbnail": thumb_info} if thumb_info else {}), "raw": Blob(data, 0, "whole file")}
+                    **({"exif_thumbnail": thumb_info} if thumb_info else {}),
+                    **({"mpf": mpf} if mpf else {}), **({"after_eoi": extra} if extra else {}),
+                    "raw": Blob(data, 0, "whole file")}
         rep.summary = {"size": f"{frame['width']}×{frame['height']}" if frame else None, "process": frame and frame["process"],
                        "components": frame and len(frame["components"]), "exif": {k: exif[k] for k in ("Make", "Model", "DateTimeOriginal", "Orientation") if k in exif},
                        "comments": comments, "segments": len(segs)}
@@ -1248,6 +1301,9 @@ class JpegConverter:
                                                          "decoded": str(s.get("decoded", ""))[:300]} for s in segs], opts)))
         if exif:
             rep.markdown_sections.append(("Exif", table([{"tag": k, "value": v} for k, v in exif.items()], opts)))
+        if extra:
+            rep.markdown_sections.append(("Images after the primary image", table(
+                [{"offset": e["offset"], "length": e["length"], "what": e["what"], "child": e["child"]} for e in extra], opts)))
         if image.get("ascii_preview"):
             lead = (f"{image['preview_source']} ({esc(image.get('note', ''))}); thumbnail decoded as {image['decoded_as']}"
                     if image.get("preview_source")
@@ -1261,6 +1317,43 @@ class JpegConverter:
             rep.markdown_sections.append(("Preview", esc(image["note"])))
         rep._md_skip_full = True
         return rep
+
+
+def _after_eoi(data: bytes, p: int, mpf, path: str, opts, rep) -> list:
+    """Images stored after the primary image's EOI: the Multi-Picture Format entries (phone / camera previews, stereo
+    pairs, Ultra HDR gain maps, depth maps) and plain appended JPEGs become children; the bytes in between stay in
+    `unparsed` as 'bytes after EOI'."""
+    found = []
+    for e in (mpf or {}).get("entries", []):
+        o, n = e.get("file_offset", 0), e.get("size", 0)
+        if o >= p and n > 0 and o + n <= len(data) and data[o:o + 3] == b"\xff\xd8\xff":
+            found.append((o, n, f"mpf_image{e['index']}.jpg", f"MPF entry {e['index']}: {e['type']}"))
+    found.sort()
+    out, pos, fi = [], p, 0
+    while pos < len(data):
+        while fi < len(found) and found[fi][0] < pos:  # overlapping / bogus entries
+            fi += 1
+        if fi < len(found) and found[fi][0] == pos:
+            o, n, name, what = found[fi]
+            fi += 1
+        else:
+            nxt = found[fi][0] if fi < len(found) else len(data)
+            gap = data[pos:nxt]
+            j = gap.find(b"\xff\xd8\xff")
+            if j < 0 or gap[:j].strip(b"\0\xff"):
+                rep.unparsed.append(Blob(gap, pos, "bytes after EOI"))
+                pos = nxt
+                continue
+            if j:
+                rep.unparsed.append(Blob(gap[:j], pos, "padding after EOI"))
+            o, what, name = pos + j, "JPEG appended after the primary image", f"appended{len(out) + 1}.jpg"
+            end = data.find(b"\xff\xd9\xff\xd8\xff", o + 3, nxt)  # the next appended stream starts a new child
+            n = (end + 2 if end > 0 else nxt) - o
+        child = f"{path}!/{name}"
+        out.append({"offset": o, "length": n, "what": what, "child": child})
+        rep.children.append(convert_child(data[o:o + n], child, opts))
+        pos = o + n
+    return out
 
 
 def _thumbnail_preview(tb: bytes, image: dict, orientation=None) -> None:
