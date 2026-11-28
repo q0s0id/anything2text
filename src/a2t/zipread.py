@@ -331,6 +331,15 @@ class ZipArchive:
                 if e.usize and len(out) < e.usize and len(out) >= cap:
                     out = budget.Inflated(out)
                     out.budget_hit, out.cap = True, cap
+            elif method == 98:
+                from .ppmd8 import decode_zip
+                cap = budget.inflate_cap(floor=e.usize)
+                want = min(e.usize, cap) if e.usize else cap
+                out = decode_zip(raw, want, stop_at_end=not e.usize)
+                budget.charge(len(out))
+                if e.usize and len(out) < e.usize:
+                    out = budget.Inflated(out)
+                    out.budget_hit, out.cap = True, cap
             elif method == 93:
                 out = budget.decompress_zstd(raw, max_out=e.usize if e.usize else None)
             elif method == 95:
