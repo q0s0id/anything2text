@@ -48,9 +48,12 @@ def norm(p: str) -> str:
     return p
 
 
+PASSWORDS: tuple = ()
+
+
 def ours(path):
     data = open(path, "rb").read()
-    rep = convert_bytes(data, os.path.basename(path), Options())
+    rep = convert_bytes(data, os.path.basename(path), Options(passwords=PASSWORDS))
     ino = rep.data.get("inno_setup") if isinstance(rep.data, dict) else None
     if ino and (ino.get("encryption_header") or {}).get("use") == "full" and "files" not in ino:
         return (ino, None, None), rep
@@ -81,7 +84,10 @@ def reference(path, exe, extract=True):
     if not extract:
         return paths, shas
     with tempfile.TemporaryDirectory() as d:
-        subprocess.run([exe, "-e", "-q", "--collisions=rename-all", "-d", d, path], check=True, capture_output=True)
+        pw = [a for p in PASSWORDS[:1] for a in ("--password", p)]
+        x = subprocess.run([exe, "-e", "-q", "--collisions=rename-all", *pw, "-d", d, path], capture_output=True)
+        if x.returncode != 0:  # e.g. innoextract cannot decrypt 6.5+ XChaCha20 setups
+            return paths, None
         for root, _dirs, files in os.walk(d):
             for n in files:
                 shas[hashlib.sha256(open(os.path.join(root, n), "rb").read()).hexdigest()] += 1
@@ -95,7 +101,7 @@ def _n(x: str) -> str:
 
 # innoextract's flag wording -> a2t's (both normalised to lower-case alphanumerics)
 ALIAS = {"uninstalldeletekeyifempty": "uninsdeleteentirekeyifempty", "uninstalldeletevalue": "uninsdeletevalue",
-         "uninstallclearvalue": "uninsclearvalue", "uninstallrestartdelete": "uninsrestartdelete",
+         "uninstallclearvalue": "uninsclearvalue", "uninstallrestartdelete": "uninsrestartdelete", "encrypted": "encryptionused",
          "customdestinationname": "customdestname", "neveruninstall": "uninsneveruninstall", "alwaysuninstall": "uninsalwaysuninstall",
          "uninstalldeletekey": "uninsdeleteentirekey", "recursesubdirectoriesexternal": "recursesubdirsexternal",
          "createalldirs": "createallsubdirs", "64bit": "64bit", "32bit": "32bit"}
@@ -208,6 +214,9 @@ def main(argv):
         fields, argv = True, argv[1:]
     if argv[:1] == ["--innoextract"]:
         exe, argv = argv[1], argv[2:]
+    global PASSWORDS
+    while argv[:1] == ["--password"]:
+        PASSWORDS, argv = PASSWORDS + (argv[1],), argv[2:]
     files = []
     for a in argv or [os.path.join(HERE, "..", "tests", "samples", "exe")]:
         files += sorted(glob.glob(os.path.join(a, "inno_*.exe"))) if os.path.isdir(a) else [a]
@@ -224,7 +233,7 @@ def main(argv):
         locs = ino.get("data_entries", [])
         enc = (ino.get("encryption_header") or {}).get("use")
         w = [x for x in rep.warnings if "Inno" in x and not OK_WARN.search(x) and not (enc and ENC_WARN.search(x))]
-        if enc == "full":  # Encryption=full: nothing past the block headers is readable without the password
+        if enc == "full" and "files" not in ino:  # Encryption=full: nothing past the block headers is readable without the password
             if ino.get("setup_e32") and not ino["setup_e32"].get("crc_ok"):
                 w.append("setup.e32 CRC not verified")
             print(("FAIL" if w else "ok  ") + f" {name} ({ino['setup_data_version_id']}): Encryption=full, "
@@ -232,8 +241,9 @@ def main(argv):
             bad += bool(w)
             continue
         if enc == "files":  # records are plain, chunk contents encrypted: no checksums / contents to compare
-            locs = [e for e in locs if not e.get("encrypted")]
-            shas = None
+            if not all(e.get("decrypted") for e in locs if e.get("encrypted")):
+                locs = [e for e in locs if not e.get("encrypted")]
+                shas = None
         if any(e.get("checksum_ok") is not True for e in locs):
             probs.append(f"{sum(e.get('checksum_ok') is not True for e in locs)} file checksum(s) not verified")
         if ino.get("setup_e32") and not ino["setup_e32"].get("crc_ok"):
@@ -257,16 +267,19 @@ def main(argv):
             if extra and not rp - paths and set(extra) <= twin_paths:
                 note_twins = f"; {sum(extra.values())} twin location(s) innoextract lists once"
                 rp = paths
-                if shas is not None and rs != shas and not rs - shas and sum((shas - rs).values()) <= sum(extra.values()):
+                if shas is not None and rs is not None and rs != shas and not rs - shas and sum((shas - rs).values()) <= sum(extra.values()):
                     rs = shas
             else:
                 note_twins = ""
             if rp != paths:
                 probs.append(f"paths differ: only ours {list((paths - rp).items())[:5]}, only innoextract {list((rp - paths).items())[:5]}")
+            if rs is None and shas is not None:
+                note_twins += "; innoextract could not extract (decrypt) it: contents by stored checksums only"
+                shas = None
             if shas is not None and rs != shas:
                 probs.append(f"contents differ: {sum((shas - rs).values())} only ours, {sum((rs - shas).values())} only innoextract")
             note = f"{sum(rp.values())} files identical to innoextract" if shas is not None else \
-                f"{sum(rp.values())} paths identical to innoextract (Encryption=yes: contents encrypted)"
+                f"{sum(rp.values())} paths identical to innoextract"
             note += note_twins
             if fields:
                 fr = ref_fields(p, exe)

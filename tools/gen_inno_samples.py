@@ -459,10 +459,11 @@ def _block_end(b, p, wide):
 def rewrap(real: bytes, dv: str) -> bytes:
     """Real ISCC setup.exe -> small sample: same setup-0 / setup-1 bytes, tiny stub + loader table + setup.e32."""
     o = real.index(LDR_ID)
-    rev, tot, oe, ue, ce, o0, o1 = struct.unpack_from("<IqqIiqq", real, o + 12)
-    assert rev == 2, rev
+    rev = struct.unpack_from("<I", real, o + 12)[0]
+    fmt = {1: "<IIIIiII", 2: "<IqqIiqq"}[rev]  # revision 1 (<= 6.4.x): 32-bit offsets; 2 (6.5+): 64-bit
+    rev, tot, oe, ue, ce, o0, o1 = struct.unpack_from(fmt, real, o + 12)
     wide = _vt(dv) >= (6, 7, 0)  # TCompressedBlockHeader.StoredSize is an Int64 from 6.7.0 on
-    p = o0 + 64 + 53  # ID + CRC32 + TSetupEncryptionHeader
+    p = o0 + 64 + (53 if _vt(dv) >= (6, 5, 0) else 0)  # ID (+ CRC32 + TSetupEncryptionHeader from 6.5)
     e0 = _block_end(real, _block_end(real, p, wide), wide)  # block headers are plain even with Encryption=full
     setup0 = real[o0:e0]
     setup1 = real[o1:tot] if o1 else b""
@@ -476,8 +477,8 @@ def rewrap(real: bytes, dv: str) -> bytes:
         n0 = n1 + len(setup1)
         ne = n0 + len(setup0)
         t = ne + len(e32blk)
-        body = LDR_ID + struct.pack("<IqqIiqqI", 2, t, ne, len(e32), zlib.crc32(e32) - (1 << 32 if zlib.crc32(e32) >= 1 << 31 else 0),
-                                    n0, n1 if setup1 else 0, 0)
+        body = LDR_ID + struct.pack(fmt + ("I" if rev == 2 else ""), rev, t, ne, len(e32), zlib.crc32(e32) - (1 << 32 if zlib.crc32(e32) >= 1 << 31 else 0),
+                                    n0, n1 if setup1 else 0, *((0,) if rev == 2 else ()))  # rev 2: padding
         return body + struct.pack("<I", zlib.crc32(body))
     stub = PE.build(False, False, with_rich=False, extra_resources=[(10, 11111, 0, table(0))])
     stub = PE.build(False, False, with_rich=False, extra_resources=[(10, 11111, 0, table(len(stub)))])
@@ -523,9 +524,39 @@ def main_iscc(argv):
                 print("  sample", name, len(b))
 
 
+def main_iscc643(argv):
+    """--iscc643 DRIVE_C [WORKDIR]: Inno Setup 6.4.3 (ISCC in DRIVE_C\\is643) with Password= + Encryption=yes, solid
+    LZMA2: 6.4.x keeps the XChaCha20 KDF salt / iterations / base nonce and the password test in the setup header.
+    Writes tests/samples/exe/inno_iscc_643_files_encrypted.exe (rewrapped; password "a2t-test")."""
+    import subprocess
+    drive_c = argv[0]
+    work = argv[1] if len(argv) > 1 else "/tmp/a2t-inno-iscc/6.4.3"
+    os.makedirs(work, exist_ok=True)
+    iscc_sources(work)
+    S = ["[Setup]", "AppName=A2T Inno 643 Encrypted", "AppVersion=6.4.3", "AppPublisher=q0s",
+         r"DefaultDirName={autopf}\A2T643", "OutputDir=out", "OutputBaseFilename=a2t_6.4.3_files_encrypted",
+         "Password=a2t-test", "Encryption=yes", "Compression=lzma2", "SolidCompression=yes",
+         "PrivilegesRequired=lowest", "", "[Files]", r'Source: "src\MyProg.exe"; DestDir: "{app}"',
+         r'Source: "src\readme.txt"; DestDir: "{app}"', r'Source: "src\sub\data.bin"; DestDir: "{app}\sub"',
+         r'Source: "src\license.txt"; DestDir: "{app}"; Flags: nocompression', ""]
+    with open(os.path.join(work, "a2t_6.4.3_files_encrypted.iss"), "w", encoding="utf-8-sig", newline="") as f:
+        f.write("\r\n".join(S))
+    env = dict(os.environ, WINEARCH="win32", WINEDEBUG="-all")
+    env.setdefault("WINEPREFIX", os.path.dirname(os.path.abspath(drive_c)))
+    subprocess.run(["wine", "C:\\is643\\ISCC.exe", "/Q", "a2t_6.4.3_files_encrypted.iss"], cwd=work, env=env,
+                   check=True, capture_output=True, timeout=600)
+    real = open(os.path.join(work, "out", "a2t_6.4.3_files_encrypted.exe"), "rb").read()
+    b = rewrap(real, "6.4.3")
+    with open(os.path.join(OUT, "inno_iscc_643_files_encrypted.exe"), "wb") as f:
+        f.write(b)
+    print("sample inno_iscc_643_files_encrypted.exe", len(b))
+
+
 def main(argv):
     if argv[:1] == ["--iscc"]:
         return main_iscc(argv[1:])
+    if argv[:1] == ["--iscc643"]:
+        return main_iscc643(argv[1:])
     out = argv[0] if argv else OUT
     os.makedirs(out, exist_ok=True)
     for name, v in (("inno_643_lzma2.exe", True), ("inno_550_zlib_ansi.exe", False)):

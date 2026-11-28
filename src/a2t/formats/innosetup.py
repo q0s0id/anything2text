@@ -152,8 +152,9 @@ def _lzma2_raw(b: bytes, cap: int):
     return out, dec.eof
 
 
-def read_block(data: bytes, off: int, ver, what: str, rep, wide: bool = False):
-    """setup-0 / setup.e32 block -> (decompressed bytes, end offset, info). ``wide``: 6.5+ 64-bit stored size."""
+def read_block(data: bytes, off: int, ver, what: str, rep, wide: bool = False, crypt=None):
+    """setup-0 / setup.e32 block -> (decompressed bytes, end offset, info). ``wide``: 6.5+ 64-bit stored size.
+    ``crypt``: XChaCha20 stream (Encryption=full) applied to the CRC-checked chunk payloads before decompression."""
     hl = 13 if wide else 9
     if off + hl > len(data):
         raise InnoError(f"{what}: block header past the end of the file")
@@ -179,6 +180,9 @@ def read_block(data: bytes, off: int, ver, what: str, rep, wide: bool = False):
     if bad:
         rep.warn(f"Inno {what}: {bad} of {len(parts)} 4 KiB chunk CRC32 mismatches (data damaged)")
     raw = b"".join(parts)
+    if crypt is not None:
+        raw = crypt.crypt(raw)
+        info["decrypted"] = True
     cap = budget.inflate_cap()
     if not comp:
         out, done = raw, True
@@ -717,6 +721,34 @@ def unfilter_calls(b: bytes, flip: bool, old4108: bool = False, block: int = 0x1
 
 
 # ------------------------------------------------------------------------------------------------------- chunks
+# ------------------------------------------------------------------------------------------------------- crypto
+# Inno Setup 6.4+ (Shared.EncryptionFunc.pas): key = PBKDF2-HMAC-SHA256(password as UTF-16LE, 16-byte salt,
+# iterations, 32 bytes); per-chunk XChaCha20 nonce = the 24-byte base nonce with its first Int64 XORed with the
+# chunk's start offset and the following Int32 with its first slice; special contexts use start offset 0 and
+# first slice -1 (password test: 4 zero bytes encrypted), -2 (setup-0 block 1), -3 (block 2) for Encryption=full.
+def _nonce(base: bytes, start_offset: int, first_slice: int) -> bytes:
+    a = struct.unpack_from("<Q", base, 0)[0] ^ (start_offset & 0xFFFFFFFFFFFFFFFF)
+    b = struct.unpack_from("<I", base, 8)[0] ^ (first_slice & 0xFFFFFFFF)
+    return struct.pack("<QI", a, b) + base[12:24]
+
+
+def _find_key(kdf: dict, opts, rep, what: str):
+    """-> (32-byte key, None) when one of the user's passwords passes the password test, else (None, tried count)."""
+    from .. import chacha
+    pws = [p for p in (getattr(opts, "passwords", ()) or ()) if p]
+    if not pws:
+        return None, 0
+    salt, iters, base = kdf["salt"], kdf["iterations"], kdf["base_nonce"]
+    if not 0 < iters <= 10_000_000 or len(salt) != 16 or len(base) != 24:
+        rep.warn(f"Inno {what}: implausible KDF parameters (iterations {iters}): password not tried")
+        return None, 0
+    for pw in pws:
+        key = hashlib.pbkdf2_hmac("sha256", pw.encode("utf-16-le"), salt, iters, 32)
+        if chacha.xchacha20(key, _nonce(base, 0, -1)).crypt(b"\0\0\0\0") == kdf["password_test"]:
+            return key, None
+    return None, len(pws)
+
+
 class _Chunks:
     """setup-1 chunk reader. Solid chunks are decoded incrementally: one streaming decompressor per chunk is kept and
     only extended as far as the file locations need (locations come in chunk order), so a big solid chunk is decoded
@@ -726,6 +758,7 @@ class _Chunks:
     def __init__(self, data, base, method, rep):
         self.data, self.base, self.method, self.rep = data, base, method, rep
         self.key, self.state = None, None  # state: [decoder | None, output bytearray, done, pending input]
+        self.crypt_key = self.base_nonce = None  # XChaCha20 (6.4+) when the password is known
 
     def _decoder(self, raw: bytes):
         m = self.method
@@ -752,7 +785,7 @@ class _Chunks:
             return bz2.BZ2Decompressor(), raw
         raise InnoError(f"unknown compression {m}")
 
-    def get(self, off: int, csize: int, need: int, compressed: bool, encrypted: bool):
+    def get(self, off: int, csize: int, need: int, compressed: bool, encrypted: bool, first_slice: int = 0):
         key = (off, compressed)
         st = self.state if self.key == key else None
         if st is None:
@@ -763,7 +796,10 @@ class _Chunks:
             if len(raw) < csize:
                 raise InnoError(f"chunk at {p} truncated ({len(raw)} of {csize} bytes)")
             if encrypted:
-                raise InnoError("chunk is encrypted (password-protected installer)")
+                if self.crypt_key is None:
+                    raise InnoError("chunk is encrypted (password-protected installer)")
+                from .. import chacha
+                raw = chacha.xchacha20(self.crypt_key, _nonce(self.base_nonce, off, first_slice)).crypt(bytes(raw))
             self.key = key
             if not compressed or self.method == "stored":
                 out = bytes(raw)
@@ -938,6 +974,7 @@ def decode(data: bytes, ldr: dict, path: str, opts, rep, cov=None):
                  "setup-header strings are reported; setup records and files are not decoded")
     p0 = s0 + 64
     full_enc = False
+    crypt = None  # (key, base nonce) once a password passed the password test
     if _v4(ver) >= (6, 5, 0, 0):  # TSetupEncryptionHeader, CRC32-protected, before the blocks
         if p0 + 53 > len(data):
             raise InnoError("setup-0 encryption header truncated")
@@ -954,13 +991,23 @@ def decode(data: bytes, ldr: dict, path: str, opts, rep, cov=None):
             rep.warn("Inno setup-0 encryption header CRC32 mismatch")
         p0 += 53
         ends.append(p0)
-        if info["encryption_header"]["use"] == "files":
-            rep.warn("Inno installer uses Encryption=yes (XChaCha20, PBKDF2-SHA256 key): file chunks are encrypted "
-                     "and need the password; records are decoded, file contents are not")
-        if info["encryption_header"]["use"] == "full":
-            full_enc = True
-            rep.warn("Inno setup-0 is fully encrypted (Encryption=full, XChaCha20): headers and files need the "
-                     "password; only the loader, setup.e32 and the block extents are decoded")
+        use_s = info["encryption_header"]["use"]
+        if use_s in ("files", "full"):
+            kdf = {"salt": eh[1:17], "iterations": struct.unpack_from("<i", eh, 17)[0], "base_nonce": eh[21:45],
+                   "password_test": eh[45:49]}
+            crypt_key, tried = _find_key(kdf, opts, rep, "setup-0")
+            info["encryption_header"]["password"] = "ok" if crypt_key else ("wrong" if tried else "not given")
+            if crypt_key:
+                crypt = (crypt_key, kdf["base_nonce"])
+            miss = f" ({tried} password(s) tried, none passed the password test)" if tried else " (use --password)"
+            if use_s == "files" and not crypt_key:
+                rep.warn("Inno installer uses Encryption=yes (XChaCha20, PBKDF2-SHA256 key): file chunks are encrypted "
+                         f"and need the password{miss}; records are decoded, file contents are not")
+            if use_s == "full":
+                full_enc = not crypt_key
+                if not crypt_key:
+                    rep.warn("Inno setup-0 is fully encrypted (Encryption=full, XChaCha20): headers and files need the "
+                             f"password{miss}; only the loader, setup.e32 and the block extents are decoded")
     b1 = b2 = i2 = None
     e2 = p0
     if full_enc:  # the block headers (CRC32, size, compressed flag) are plain; their contents are not
@@ -984,8 +1031,12 @@ def decode(data: bytes, ldr: dict, path: str, opts, rep, cov=None):
         if cov is not None and e2 > p0:
             cov.mark(s0 + 64, e2 - s0 - 64, "Inno setup-0 blocks (encrypted)")
     else:
+        from .. import chacha
+        full_dec = crypt is not None and info["encryption_header"]["use"] == "full"
+        c1 = chacha.xchacha20(crypt[0], _nonce(crypt[1], 0, -2)) if full_dec else None
+        c2 = chacha.xchacha20(crypt[0], _nonce(crypt[1], 0, -3)) if full_dec else None
         try:
-            b1, e1, i1 = read_block(data, p0, ver, "setup-0 block 1 (headers)", rep, wide)
+            b1, e1, i1 = read_block(data, p0, ver, "setup-0 block 1 (headers)", rep, wide, c1)
         except (InnoError, lzma.LZMAError, zlib.error) as ex:
             if supported:
                 raise
@@ -998,7 +1049,7 @@ def decode(data: bytes, ldr: dict, path: str, opts, rep, cov=None):
         ends.append(e1)
         e2 = e1
         try:
-            b2, e2, i2 = read_block(data, e1, ver, "setup-0 block 2 (file locations)", rep, wide)
+            b2, e2, i2 = read_block(data, e1, ver, "setup-0 block 2 (file locations)", rep, wide, c2)
             ends.append(e2)
         except (InnoError, lzma.LZMAError, zlib.error) as ex:
             rep.warn(f"Inno setup-0 block 2 not read: {ex}")
@@ -1113,11 +1164,20 @@ def decode(data: bytes, ldr: dict, path: str, opts, rep, cov=None):
         if r2.p != len(b2):
             rep.warn(f"Inno file-location block: {len(b2) - r2.p} bytes left after {len(de)} entries (layout mismatch?)")
     info["data_entries"] = de
-    _files(data, info, de, L, ldr, path, opts, rep, cov, ends)
+    if crypt is None and "encryption_kdf" in H and "Password" in H.get("options", []):  # 6.4.x: KDF in the header
+        k = H["encryption_kdf"]
+        kdf = {"salt": bytes.fromhex(k["salt"]), "iterations": k["iterations"], "base_nonce": bytes.fromhex(k["base_nonce"]),
+               "password_test": bytes.fromhex(H["password_test"])}
+        if any("ChunkEncrypted" in e["flags"] for e in de):
+            key, tried = _find_key(kdf, opts, rep, "header")
+            H["password"] = "ok" if key else ("wrong" if tried else "not given")
+            if key:
+                crypt = (key, kdf["base_nonce"])
+    _files(data, info, de, L, ldr, path, opts, rep, cov, ends, crypt)
     return info, max(ends)
 
 
-def _files(data, info, de, L, ldr, path, opts, rep, cov, ends):
+def _files(data, info, de, L, ldr, path, opts, rep, cov, ends, crypt=None):
     from .containers import convert_child
     H = info["header"]
     base = ldr.get("setup1_offset") or 0
@@ -1126,6 +1186,8 @@ def _files(data, info, de, L, ldr, path, opts, rep, cov, ends):
             rep.warn("Inno setup-1 data is external (DiskSpanning / setup-1.bin): file contents not available")
         return
     chunks = _Chunks(data, base, H["compression"], rep)
+    if crypt:
+        chunks.crypt_key, chunks.base_nonce = crypt
     by_loc = {}
     for f in info["files"]:
         by_loc.setdefault(f["location"], []).append(f)
@@ -1142,7 +1204,9 @@ def _files(data, info, de, L, ldr, path, opts, rep, cov, ends):
         if e["first_slice"] or e["last_slice"]:
             rep.warn(f"Inno file location {e['index']} is in disk slice {e['first_slice']}..{e['last_slice']}: not read")
             continue
-        if "ChunkEncrypted" in e["flags"]:
+        if "ChunkEncrypted" in e["flags"] and crypt:
+            e["encrypted"] = e["decrypted"] = True
+        elif "ChunkEncrypted" in e["flags"]:
             e["encrypted"] = True
             for f in targets:
                 f["encrypted"], f["size"], f["timestamp"] = True, e["size"], e["timestamp"]
@@ -1150,7 +1214,7 @@ def _files(data, info, de, L, ldr, path, opts, rep, cov, ends):
             continue
         try:
             ck = chunks.get(e["chunk_offset"], e["chunk_compressed_size"], e["offset_in_chunk"] + e["size"],
-                            compressed, "ChunkEncrypted" in e["flags"])
+                            compressed, "ChunkEncrypted" in e["flags"], e["first_slice"])
         except (InnoError, lzma.LZMAError, zlib.error, OSError, EOFError) as ex:
             rep.warn(f"Inno {name!r}: chunk not decoded: {type(ex).__name__}: {ex}")
             continue
@@ -1176,8 +1240,10 @@ def _files(data, info, de, L, ldr, path, opts, rep, cov, ends):
             f["timestamp"] = e["timestamp"]
         done[e["index"]] = e
     if enc:
-        rep.warn(f"Inno: {enc} file location(s) are in encrypted chunks (password needed; ARC4 / XChaCha20 not "
-                 "decrypted): contents not extracted")
+        pw = H.get("password") or (info.get("encryption_header") or {}).get("password")
+        why = "none of the given passwords passed the password test" if pw == "wrong" else \
+            "password needed, use --password" if pw == "not given" else "not decrypted"
+        rep.warn(f"Inno: {enc} file location(s) are in encrypted chunks ({why}): contents not extracted")
     end1 = base
     for o, cs in seen_chunks.items():
         end1 = max(end1, base + o + 4 + cs)
@@ -1206,7 +1272,9 @@ def markdown(info: dict, opts, rep) -> None:
             ("loader table CRC", L.get("crc_ok")), ("app", H.get("app_name")), ("version", H.get("app_version")),
             ("publisher", H.get("app_publisher")), ("app id", H.get("app_id")), ("default dir", H.get("default_dir_name")),
             ("group", H.get("default_group_name")), ("compression", H.get("compression")),
-            ("privileges", H.get("privileges_required")), ("options", ", ".join(H.get("options", [])) or None),
+            ("privileges", H.get("privileges_required")),
+            ("encryption", (lambda e: e and e.get("use") != "none" and f"{e['use']} (password {e.get('password', 'not given')})")(info.get("encryption_header"))
+             or (H.get("password") and f"files (password {H['password']})")), ("options", ", ".join(H.get("options", [])) or None),
             ("files", len(info.get("files", [])) or None), ("file locations", len(info.get("data_entries", [])) or None),
             ("languages", ", ".join(x["name"] for x in info.get("languages", [])) or None)]
     rep.markdown_sections.append(("Inno Setup installer", table([{"field": k, "value": v} for k, v in rows if v not in (None, "")], opts)))

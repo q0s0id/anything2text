@@ -288,3 +288,72 @@ def test_inno_solid_chunk_decoded_incrementally(method, monkeypatch):
             pos += n
         assert pos == len(payload) and made == [1]
         assert budget._state().inflated <= len(payload)
+
+
+def test_inno_iscc_encrypted_with_password():
+    """6.5+ XChaCha20: PBKDF2-SHA256 key from the password, password test, per-chunk nonces, Encryption=full blocks."""
+    from a2t.core import Options
+    plain = convert_bytes(load("inno_iscc_670.exe"), "p.exe")
+    want = sorted((c.source["inno_destination"], c.source["sha256"]) for c in plain.children if c.source.get("inno_destination"))
+    for name in ("inno_iscc_670_full_encrypted.exe", "inno_iscc_711_files_encrypted.exe"):
+        r = convert_bytes(load(name), name, Options(passwords=("nope", "a2t-test")))
+        n = r.data["inno_setup"]
+        assert not r.warnings, r.warnings
+        assert n["encryption_header"]["password"] == "ok" and len(n["files"]) == 9
+        assert all(e["encrypted"] and e["decrypted"] and e["checksum_ok"] for e in n["data_entries"])
+        got = sorted((c.source["inno_destination"], c.source["sha256"]) for c in r.children if c.source.get("inno_destination"))
+        assert got == want
+        if "full" in name:
+            assert all(b.get("decrypted") for b in n["blocks"]) and n["header"]["app_name"] == "A2T Inno Sample"
+        r = convert_bytes(load(name), name, Options(passwords=("wrong",)))
+        assert r.data["inno_setup"]["encryption_header"]["password"] == "wrong"
+        assert any("1 password(s) tried, none passed" in w for w in r.warnings)
+
+
+def test_chacha_vectors():
+    import os
+    from a2t import chacha
+    # draft-irtf-cfrg-xchacha-03 2.2.1 HChaCha20 test vector
+    k = bytes(range(32))
+    assert chacha.hchacha20(k, bytes.fromhex("000000090000004a0000000031415927")).hex() == \
+        "82413b4227b27bfed30e42508a877d73a0f9e4d58a74a853c12ec41326d3ecdc"
+    # RFC 8439 2.3.2 block function (counter 1, nonce 000000090000004a00000000): original layout = counter words
+    # 12..13 = 1, 0x09000000 then nonce 0x4a000000, 0
+    old = os.environ.get("A2T_PURE_CHACHA")
+    os.environ["A2T_PURE_CHACHA"] = "1"
+    try:
+        c = chacha.ChaCha20(k, bytes.fromhex("0000004a00000000"), counter=1 | 0x09000000 << 32)
+        assert c.crypt(bytes(16)).hex() == "10f1e7e4d13b5915500fdd1fa32071c4"
+        pure = chacha.xchacha20(bytes(range(0x80, 0xA0)), bytes(range(0x40, 0x58)))
+        a = pure.crypt(bytes(100)) + pure.crypt(bytes(1000))
+    finally:
+        if old is None:
+            os.environ.pop("A2T_PURE_CHACHA")
+        else:
+            os.environ["A2T_PURE_CHACHA"] = old
+    other = chacha.xchacha20(bytes(range(0x80, 0xA0)), bytes(range(0x40, 0x58)))
+    assert other.crypt(bytes(1100)) == a  # fast backend (if installed) == pure, and the stream continues across calls
+
+
+def test_inno_iscc_643_encrypted_with_password():
+    """6.4.x XChaCha20: KDF salt / iterations / base nonce + password test live in the setup header (no 6.5 encryption
+    header); ISCC 6.4.3 build, solid LZMA2 + a stored encrypted chunk."""
+    import hashlib
+    from a2t.core import Options
+    data = load("inno_iscc_643_files_encrypted.exe")
+    r = convert_bytes(data, "e.exe", Options(passwords=("a2t-test",)))
+    n = r.data["inno_setup"]
+    assert not r.warnings, r.warnings
+    assert n["setup_data_version_id"] == "Inno Setup Setup Data (6.4.3)" and n["header"]["password"] == "ok"
+    assert len(n["data_entries"]) == 4
+    assert all(e["encrypted"] and e["decrypted"] and e["checksum_ok"] for e in n["data_entries"])
+    got = {c.source["inno_destination"]: c.source["sha256"] for c in r.children if c.source.get("inno_destination")}
+    assert got[r"{app}\license.txt"] == hashlib.sha256(b"MIT-like test license\r\n").hexdigest()
+    assert len(got) == 4
+    md = "\n".join(t for _h, t in r.markdown_sections)
+    assert "files (password ok)" in md and "a2t-test" not in md and "a2t-test" not in str(r.data)
+    for pw, state, why in (((), "not given", "use --password"), (("nope",), "wrong", "none of the given passwords")):
+        r = convert_bytes(data, "e.exe", Options(passwords=pw))
+        assert r.data["inno_setup"]["header"]["password"] == state
+        assert any("4 file location(s) are in encrypted chunks" in w and why in w for w in r.warnings), r.warnings
+        assert not any(c.source.get("inno_destination") for c in r.children)
