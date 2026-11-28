@@ -1,5 +1,5 @@
 """Archive / firmware pieces met inside unknown binaries (and as files): cpio (newc / crc / odc / old binary),
-Microsoft Cabinet (.cab; stored + MSZIP folders decompressed, LZX / Quantum listed), flattened device tree
+Microsoft Cabinet (.cab; stored + MSZIP + LZX folders decompressed, Quantum listed), flattened device tree
 (.dtb / .dtbo: header, memory reservations, node tree with decoded properties, DTS text) and SquashFS 4
 images (superblock here; tables, file tree and file data in a2t.formats.squashfs_fs). Stdlib only. The ``*_walk`` / ``*_length``
 helpers are shared with the binary carver (a2t.formats.binscan)."""
@@ -250,8 +250,10 @@ def cab_parse(d: bytes):
 
 
 def cab_folder_data(d: bytes, f: dict, cfd: int, max_out: int):
-    """Decompress a stored / MSZIP folder -> bytes (raises FwError)."""
+    """Decompress a stored / MSZIP / LZX folder -> bytes (raises FwError)."""
     p = f["data_offset"]
+    if f["compression"] == "LZX":
+        return _cab_lzx(d, f, cfd, max_out)
     out = bytearray()
     window = b""
     for i in range(f["data_blocks"]):
@@ -282,14 +284,40 @@ def cab_folder_data(d: bytes, f: dict, cfd: int, max_out: int):
     return bytes(out)
 
 
+def _cab_lzx(d: bytes, f: dict, cfd: int, max_out: int):
+    """LZX folder: the bitstream runs on across CFDATA blocks; each block's uncompressed size adds to the output."""
+    from .. import lzx
+    p = f["data_offset"]
+    parts, total = [], 0
+    for i in range(f["data_blocks"]):
+        if p + 8 > len(d):
+            raise FwError(f"data block {i} header truncated")
+        csum, cb, ucb = struct.unpack_from("<IHH", d, p)
+        p += 8 + cfd
+        blk = d[p:p + cb]
+        p += cb
+        if len(blk) < cb:
+            raise FwError(f"data block {i} truncated")
+        if ucb > 32768:
+            raise FwError(f"data block {i} claims {ucb} uncompressed bytes (max 32768)")
+        parts.append(blk)
+        total += ucb
+    if total > max_out:
+        raise FwError("folder larger than the decompression budget")
+    try:
+        return lzx.decompress(b"".join(parts), total, f.get("lzx_window_bits", 0))
+    except lzx.LzxError as ex:
+        raise FwError(f"LZX: {ex}")
+
+
 @register
 class CabConverter:
     id = "cab"
     name = "Microsoft Cabinet"
     extensions = (".cab",)
     description = ("Cabinet header (size, version, set, chained cabinets, reserves), folders (compression, data blocks), files "
-                   "(name, size, DOS time, attributes); stored + MSZIP folders decompressed -> converted child per file "
-                   "(LZX / Quantum listed, data kept raw).")
+                   "(name, size, DOS time, attributes); stored, MSZIP and LZX (clean-room decoder) folders decompressed -> "
+                   "converted child per file (Quantum listed, data kept raw).")
 
     def sniff(self, head, path):
         try:
