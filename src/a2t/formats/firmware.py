@@ -543,8 +543,8 @@ class SquashfsConverter:
     extensions = (".squashfs", ".sqsh", ".sfs", ".snap")
     description = ("SquashFS 4.x: superblock, compressor options, id / fragment / export / xattr tables, full file tree (path, "
                    "mode, uid/gid, mtime, size, symlink target, device numbers, xattrs, hard links) from the inode + directory "
-                   "tables, file data (blocks, sparse blocks, fragments) converted as children; gzip / xz / lzma / lz4 / zstd "
-                   "decoded (LZO only when stored uncompressed).")
+                   "tables, file data (blocks, sparse blocks, fragments) converted as children; gzip / xz / lzma / lz4 / zstd / "
+                   "lzo decoded.")
 
     def sniff(self, head, path):
         try:

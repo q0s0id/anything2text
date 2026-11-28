@@ -86,6 +86,8 @@ def test_file_bytes_through_children(monkeypatch):
     ("small_lzma.squashfs", "lzma", None),
     ("small_lz4.squashfs", "lz4", {"version": 1, "flags": ["hc"]}),
     ("small_zstd.squashfs", "zstd", {"compression_level": 19}),
+    ("small_lzo.squashfs", "lzo", None),
+    ("small_lzo999.squashfs", "lzo", {"algorithm": "lzo1x_999", "compression_level": 9}),
     ("lzo_uncompressed.squashfs", "lzo", None)])
 def test_compressors(name, comp, opts):
     r = conv(name)
@@ -98,12 +100,23 @@ def test_compressors(name, comp, opts):
     assert t["/dev/ttyS300"]["device"] == {"major": 4, "minor": 300}
 
 
-def test_lzo_compressed_is_reported_unsupported():
-    r = conv("small_lzo.squashfs")
-    assert not r.errors and r.data["tree"] == []
-    assert any("compressor lzo is not supported" in w for w in r.warnings)
-    assert not any("decompression not supported" in w for w in r.warnings)     # one warning, not one per table
-    assert r.unparsed and r.data["superblock"]["compression"] == "lzo"
+@pytest.mark.parametrize("name", ["small_lzo.squashfs", "small_lzo999.squashfs"])
+def test_lzo_compressed_files_are_exact(name):
+    import hashlib
+    r = conv(name)
+    t = tree(r)
+    assert r.children[t["/usr/share/doc/big.bin"]["child"]].source["sha256"] == hashlib.sha256(BIG).hexdigest()
+    assert r.children[t["/etc/motd"]["child"]].source["sha256"] == hashlib.sha256(TEXT).hexdigest()
+
+
+def test_lzo_damaged_block_is_a_problem_not_a_crash():
+    d = bytearray(open(os.path.join(D, "small_lzo.squashfs"), "rb").read())
+    inot = struct.unpack_from("<Q", d, 64)[0]
+    h = struct.unpack_from("<H", d, inot)[0]
+    assert not h & 0x8000                                  # compressed inode metadata block
+    d[inot + 2:inot + 2 + (h & 0x7FFF)] = b"\xff" * (h & 0x7FFF)
+    r = convert_bytes(bytes(d), "x.squashfs")
+    assert not r.errors and r.warnings and any("inode" in w or "metadata" in w for w in r.warnings)
 
 
 def test_carving_finds_and_decodes_image():

@@ -11,7 +11,8 @@ and PySquashfsImage 0.9.0 (dev venv).
 (2) N random trees (random sizes incl. multi-block / sparse / empty files, nested dirs, symlinks, hard links,
     700-entry dirs) packed by mksquashfs with random compressor (gzip / xz / lzma / lz4 / zstd), block size
     (4K..1M) and options (-noI / -noD / -noF / -no-fragments / -always-use-fragments / -no-duplicates / -noX)
-    -> same checks. LZO images are only compared when stored uncompressed (a2t has no LZO decoder).
+    -> same checks (LZO images too: a2t's clean-room LZO1X decoder; PySquashfsImage reads them through a ctypes shim
+    over the system liblzo2 when python-lzo is missing).
 Prints mismatches and "OK"; exits 1 on any.
 """
 import os
@@ -26,9 +27,20 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 try:
     import lzo  # noqa: F401
-except ImportError:   # uncompressed LZO images never call it; PySquashfsImage only imports it in the constructor
+except ImportError:   # python-lzo does not build here: PySquashfsImage gets a ctypes shim over the system liblzo2
+    import ctypes
+    import ctypes.util
     import types
-    sys.modules["lzo"] = types.SimpleNamespace(decompress=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no lzo")))
+
+    def _liblzo_decompress(src, header=False, outsize=0):
+        lib = ctypes.CDLL(ctypes.util.find_library("lzo2") or "liblzo2.so.2")
+        dst = ctypes.create_string_buffer(outsize)
+        n = ctypes.c_size_t(outsize)
+        r = lib.lzo1x_decompress_safe(bytes(src), ctypes.c_size_t(len(src)), dst, ctypes.byref(n), None)
+        if r not in (0, -8):   # LZO_E_OK / LZO_E_INPUT_NOT_CONSUMED
+            raise RuntimeError(f"liblzo2 lzo1x_decompress_safe: {r}")
+        return dst.raw[:n.value]
+    sys.modules["lzo"] = types.SimpleNamespace(decompress=_liblzo_decompress)
 from PySquashfsImage import SquashFsImage, compressor as _pc  # noqa: E402
 
 
@@ -56,12 +68,8 @@ def a2t(img):
     return r, {t["path"]: t for t in r.data.get("tree", [])}
 
 
-def check(img, label, errs, unsq, lzo_compressed=False):
+def check(img, label, errs, unsq):
     r, tree = a2t(img)
-    if lzo_compressed:
-        if not any("lzo is not supported" in w for w in r.warnings):
-            errs.append(f"{label}: no LZO warning")
-        return 0
     if r.warnings or r.errors:
         errs.append(f"{label}: warnings {r.warnings[:3]} errors {r.errors[:2]}")
     with tempfile.TemporaryDirectory() as td:
@@ -187,7 +195,7 @@ def main(argv):
     files = 0
     for name in sorted(os.listdir(S)):
         img = open(os.path.join(S, name), "rb").read()
-        files += check(img, name, errs, unsq, lzo_compressed=name == "small_lzo.squashfs")
+        files += check(img, name, errs, unsq)
     rnd = random.Random(11)
     for i in range(n):
         with tempfile.TemporaryDirectory() as td:
@@ -198,7 +206,8 @@ def main(argv):
                 if rnd.random() < 0.2:
                     opts.append(o)
             if comp == "lzo":
-                opts += ["-noI", "-noD", "-noF", "-noX", "-noId"]
+                opts += rnd.choice([[], ["-Xalgorithm", "lzo1x_1"], ["-Xalgorithm", "lzo1x_1_15"],
+                                    ["-Xalgorithm", "lzo1x_999", "-Xcompression-level", str(rnd.randint(1, 9))]])
             out = os.path.join(td, "img")
             subprocess.run([mksq, os.path.join(td, "root"), out, "-comp", comp, "-noappend", "-no-progress", "-quiet",
                             "-processors", "1", "-all-root", *opts], check=True, stdout=subprocess.DEVNULL)

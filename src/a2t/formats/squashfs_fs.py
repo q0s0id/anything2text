@@ -4,8 +4,8 @@ id (uid/gid) table, xattr table (user / trusted / security, out-of-line values),
 and file data (block lists, sparse blocks, fragments).
 
 Decompressors: gzip (zlib), xz + lzma (stdlib lzma), lz4 (raw blocks via a2t.lz4frame's block decoder), zstd
-(pure-Python a2t.zstd). LZO is not decoded (no pure-Python LZO decoder in the project): the tables of an LZO image
-can only be read when they are stored uncompressed.
+(pure-Python a2t.zstd), lzo (clean-room pure-Python LZO1X decoder a2t.lzo; bytes after a block's end marker are a
+problem, not a failure).
 
 Every damaged structure becomes a ``problems`` entry instead of an exception; ``Sqfs.walk()`` never raises for
 malformed images once the superblock parsed."""
@@ -96,6 +96,11 @@ class Sqfs:
         elif c == "zstd":
             from .. import zstd
             out = zstd.decompress(src, max_output=limit + 1)
+        elif c == "lzo":
+            from ..lzo import decompress as _lzo
+            out, used = _lzo(src, limit)
+            if used != len(src):
+                self.problem(f"lzo block: {len(src) - used} byte(s) after the end-of-stream marker")
         else:
             self.unsupported = c
             raise SqfsError(f"{c} decompression not supported (no pure-Python decoder)")

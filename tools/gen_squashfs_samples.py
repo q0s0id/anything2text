@@ -8,6 +8,7 @@ full_gzip.squashfs   gzip (compressor options), 4 KB blocks: text / PNG / multi-
                      security. on etc/motd + its hard link, user. on dev/ -> extended file + dir inodes), a 700-entry directory (several dir headers +
                      extended-dir index), setuid / sticky modes, uids / gids 0 / 1000 / 100 / 65534
 small_<c>.squashfs   the same small tree (no big dir) with xz (+ x86 BCJ), lzma, lz4 (hc), zstd, lzo
+small_lzo999.squashfs      the small tree with lzo1x_999 level 9 (compressor options block)
 lzo_uncompressed.squashfs  LZO image with every table + data stored uncompressed (-noI -noD -noF -noX -noId)
 Timestamps are fixed (-mkfs-time / -all-time) so the output is reproducible.
 """
@@ -90,6 +91,7 @@ def main(argv):
     build(mksq, f"{OUT}/small_zstd.squashfs", "zstd", ["-Xcompression-level", "19"])
     build(mksq, f"{OUT}/small_lzo.squashfs", "lzo")
     build(mksq, f"{OUT}/lzo_uncompressed.squashfs", "lzo", ["-noI", "-noD", "-noF", "-noX", "-noId"])
+    build(mksq, f"{OUT}/small_lzo999.squashfs", "lzo", ["-Xalgorithm", "lzo1x_999", "-Xcompression-level", "9"])
 
 
 if __name__ == "__main__":

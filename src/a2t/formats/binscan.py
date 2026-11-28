@@ -5,7 +5,8 @@
   (ZIP via EOCD, PNG chunk walk, JPEG segment walk to EOI, gzip/zlib/bzip2/xz by decompressing,
   zstd frame/block walk, 7z start header, ELF/PE headers, RIFF size, Ogg page walk, ID3+MPEG frame
   walk, SQLite page count, CSO index, ISO 9660 volume size, SWF header length, SquashFS bytes_used, cpio walk to
-  TRAILER!!!, CAB cbCabinet, lzma-alone by decompressing, LZ4 frame block walk, FDT totalsize, ...). Formats whose
+  TRAILER!!!, CAB cbCabinet, lzma-alone by decompressing, LZ4 frame block walk, FDT totalsize, lzop header
+  checksum + block walk, ...). Formats whose
   end cannot be computed run to the next accepted hit / end of file (``length_source: "to-next"``).
   Budgets: candidates per signature, accepted hits, decompressed bytes per probe. Scans are
   ``bytes.find`` loops (linear, C speed).
@@ -586,6 +587,15 @@ def _v_lz4(d, o, p):
     return {"length": ln, "info": {k: info[k] for k in ("blocks", "block_max_size", "content_size") if k in info}}
 
 
+def _v_lzop(d, o, p):
+    from .lzop import walk, LzopError
+    try:
+        ln, info = walk(d, o)
+    except (LzopError, struct.error, IndexError):
+        return None
+    return {"length": ln, "info": info}
+
+
 def _v_dtb(d, o, p):
     from .firmware import dtb_header, FwError
     try:
@@ -638,6 +648,7 @@ SIGNATURES = [
     *[(b"\x5d" + struct.pack("<I", 1 << k), "lzma", "LZMA (lzma-alone) stream", _v_lzma) for k in range(16, 27)],
     (b"\x04\x22\x4d\x18", "lz4", "LZ4 frame", _v_lz4),
     (b"\xd0\x0d\xfe\xed", "dtb", "Flattened device tree", _v_dtb),
+    (b"\x89LZO\x00\r\n\x1a\n", "lzo", "lzop file", _v_lzop),
 ]
 
 
