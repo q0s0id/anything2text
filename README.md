@@ -1,24 +1,85 @@
 # anything2text (`a2t`)
 
-Convert files into complete, AI-readable text: **JSON** (complete, lossless) and **Markdown**
-(readable summary first, then every detail). Undecoded bytes are never dropped — they are carried
-as blobs (base64/hex + offset + sha256).
+**Convert (almost) any file into complete, AI-readable JSON and Markdown, losslessly.**
+By [q0s0id](https://github.com/q0s0id).
+
+`a2t` opens a file, works out what it is by looking at its bytes (not just the extension), decodes everything it
+understands, and writes a structured report: **JSON** with every field, and **Markdown** with a readable summary
+first and the details after it. Files that contain other files (archives, disc images, APKs, Unity bundles, PDFs with
+embedded fonts, …) are unpacked and each part is converted in turn. It is written in plain Python with no required
+dependencies, and everything runs locally.
+
+> Status: early (v0.1.0). Many decoders are checked against reference tools, but several have only been tested on
+> files generated for the test suite; see [Known limits](#known-limits).
+
+## The lossless principle
+
+Nothing is silently dropped. Bytes a converter cannot explain are kept as raw blobs (base64 or hex, with their offset,
+length and SHA-256), so the JSON output can always be traced back to every byte of the input. Things that look wrong
+(bad checksums, truncated tables, unknown record types) are reported as warnings instead of being skipped. The
+Markdown output can be capped with `--max-md-bytes`; the JSON stays complete.
+(`--blob-mode summary` and `--summary-only` are explicitly *not* lossless.)
+
+## What it reads
+
+There are **105 converters** (`python3 -m a2t --list-formats`). By family:
+
+- **q0idmation and related**: `.q0s`, `.q1s`, `.q0v`/`.qvs`, QVM bytecode and `.qir` bundles, `.q7s`, `.q0build`
+- **Music, animation, Flash**: MIDI, FL Studio (`.flp`), Adobe Animate/Flash `.fla` (XFL and legacy binary), `.swf`
+  (shapes as SVG, fonts, ActionScript 1/2/3 pseudocode)
+- **Audio, video, images**: WAV (incl. ATRAC3plus), MP3, FLAC, Ogg, MP4/MOV/3GP, FLV, AVI, MKV/WebM, PNG, GIF, JPEG
+- **Art and 3D**: PSD/PSB, Aseprite, Blender, glTF/GLB/VRM, FBX, OBJ, STL, PLY, COLLADA, 3DS
+- **Executables and apps**: PE (`.exe`/`.dll`, …), ELF, Mach-O, Android APK (manifest, resources, DEX), iOS IPA
+- **Discs and consoles**: ISO 9660/UDF, raw CD `.bin`, PSP UMD/CSO/ZSO, `PARAM.SFO`, `EBOOT`/`PBP`, savedata
+- **Game data**: Unity bundles and assets (textures to PNG, audio to WAV, meshes to OBJ, sprites), RPG Maker archives,
+  Ren'Py `.rpa`, Godot `.pck`, GameMaker `data.win`, FMOD `.fsb`
+- **Documents and mail**: PDF (encrypted ones too), DOCX/XLSX/PPTX/XLSB, ODF, legacy DOC/XLS/PPT (encrypted too), RTF,
+  EPUB, HTML, EML/MBOX/MSG, TNEF (`winmail.dat`)
+- **Fonts**: TrueType/OpenType/WOFF/WOFF2, CFF, Type 1, AFM/PFM metrics, with glyph outlines as SVG paths
+- **Archives and data**: ZIP, tar, gzip/bzip2/xz/zstd/brotli/LZ4, CAB, cpio, SquashFS, OLE2, SQLite, JSON, CSV, XML, INI,
+  TOML, YAML, Windows registry hives, browser caches, Android boot images, U-Boot images
+- **Anything else** (`.bin`, `.dat`, …): files hidden inside the blob are found and converted, and you get a map of
+  empty/text/compressed regions, entropy, record-size guesses and strings with offsets.
+
+The full table is under [Format reference](#format-reference).
+
+## Run it
+
+You need Python 3.10 or newer; there is nothing to install.
 
 ```bash
-cd /workspace/anything2text
-export PYTHONPATH=$PWD/src            # or: pip install -e .
-python3 -m a2t.cli convert song.mid                    # Markdown to stdout
-python3 -m a2t.cli convert project.flp -f both -o out/ # out/project.flp.json + .md
-python3 -m a2t.cli convert some_dir/ -o out/           # one report per file (unpacked XFL folders = one doc)
-python3 -m a2t.cli convert some_dir/ --bundle -o out/  # one report for the whole folder
-python3 -m a2t.cli formats                             # list converters
-python3 -m a2t.cli sniff file.bin                      # which converter would be used
-python3 -m a2t convert x.swf -f html -o out/           # self-contained collapsible HTML (-f all = json+md+html)
+git clone https://github.com/q0s0id/anything2text
+cd anything2text
+export PYTHONPATH=$PWD/src                    # or: pip install -e .
+
+python3 -m a2t convert song.mid               # Markdown to the screen
+python3 -m a2t convert game.iso -f all -o out # out/game.iso.json, .md and .html
+python3 -m a2t convert some_dir/ -o out       # one report per file
+python3 -m a2t serve                          # web UI on http://127.0.0.1:8765
+```
+
+- **Web UI**: `python3 -m a2t serve` starts a local page where you drop a file and get Markdown, JSON or HTML back
+  (uploads up to 64 MiB by default, deleted after conversion, bound to localhost).
+- **Windows**: a zip with `a2t.exe` and double-click launchers (`a2t-web.bat`, `a2t-drop.bat`) is attached to each
+  [release](https://github.com/q0s0id/anything2text/releases). Unzip the whole folder. It is unsigned, so SmartScreen
+  will warn you ("More info" > "Run anyway").
+- **Android**: an offline APK (Python built in, arm64 and x86_64, Android 7+) with the same web UI, the system file
+  picker, and "Open with / Share to" support, also on the releases page. It is self-signed, so Android will warn about
+  an unknown developer.
+- Release downloads come with `SHA256SUMS.txt`.
+
+## Command-line reference
+
+```bash
+python3 -m a2t convert project.flp -f both -o out/     # out/project.flp.json + .md
+python3 -m a2t convert some_dir/ --bundle -o out/      # one report for the whole folder
+python3 -m a2t formats                                 # list converters
+python3 -m a2t sniff file.bin                          # which converter would be used
+python3 -m a2t convert x.swf -f html -o out/           # self-contained collapsible HTML
 python3 -m a2t convert x.flp --summary-only            # just identification + summary
 python3 -m a2t convert x.fla --max-md-bytes 200000     # cap Markdown (marked truncation; JSON stays complete)
-python3 -m a2t convert locked.docx --password secret   # encrypted .docx/.xlsx/.xlsb/.pptx, .doc/.xls/.ppt, PDF (repeatable; defaults always tried)
-python3 -m a2t --list-formats                          # converters with extensions + descriptions
-python3 -m a2t serve [--host 127.0.0.1] [--port 8765]  # local web UI: drop a file, get MD/JSON/HTML
+python3 -m a2t convert locked.docx --password secret   # encrypted Office files and PDFs (repeatable)
+python3 -m a2t serve [--host 127.0.0.1] [--port 8765]  # local web UI
 ```
 
 Options: `--blob-mode base64|hex|summary` (summary is NOT lossless), `--max-blob N`, `--md-preview N`,
@@ -30,7 +91,7 @@ the URL). AES is pure Python (`src/a2t/aes.py`); if the optional `cryptography` 
 had conversion errors, 2 usage error / missing input, 3 unexpected failure. The web UI uses only the stdlib,
 binds to localhost by default, limits uploads (`--max-bytes`, default 64 MiB) and deletes them after conversion.
 
-## Formats
+## Format reference
 
 | id | extensions | what you get |
 |---|---|---|
@@ -75,13 +136,29 @@ binds to localhost by default, limits uploads (`--max-bytes`, default 64 MiB) an
 | font_pfm | .pfm | Windows Printer Font Metrics: PFMHEADER, width table, PFMEXTENSION, device / face names, EXTTEXTMETRIC, extent table (per-code widths), pair + track kerning, PostScript font name; unexplained bytes kept raw |
 | generic | anything | magic sniffing, entropy, text decoding, strings, full content blob |
 
+## Known limits
+
+- The Windows build has only been tested under Wine and the Android build only on an emulator, not on real devices.
+- A number of converters were validated on generated samples (and, where a reference tool exists, cross-checked against
+  it) rather than on large sets of real files. Real-world files will find bugs; please open an issue with a sample.
+- Encrypted payloads are not decrypted unless the format has a public key scheme (e.g. PDF/Office passwords). PSP
+  `EBOOT.BIN` modules and similar are kept as raw bytes.
+- See [`PROGRESS.md`](PROGRESS.md) for the detailed status, gaps and TODO list.
+
 ## Layout
 
 - `src/a2t/core.py` – Report/Blob/Options/BinReader; `registry.py` – plug-in registry; `markdown.py` – renderer; `cli.py`
 - `src/a2t/formats/*.py` – one module per format; `cfb.py` (OLE2) and `zipread.py` (tolerant ZIP) readers; `imaging.py`
 - `src/a2t/vendor/fla_decoder/` – vendored MIT decoder for legacy binary FLA (see its LICENSE/NOTICE)
-- `bridges/q0dump/` – Rust bridge (build: `tools/build_q0dump.sh`, binaries land in ignored `bin/`)
+- `bridges/q0dump/` – optional Rust bridge to the real `q0s-format` crate (build: `tools/build_q0dump.sh`, binaries land in ignored `bin/`); the native Python decoder is used when it is absent
 - `tools/` – sample generators and cross-checkers (`crosscheck_flp.py` needs `/workspace/venv310` with PyFLP)
 - `tests/` – pytest suite on real and spec-built samples (`python3 -m pytest -q tests/`)
 
 See `PROGRESS.md` for status, gaps and the prioritized TODO.
+
+## License and credits
+
+anything2text is released under the [MIT License](LICENSE). Third-party code, data tables and test files keep their
+own licenses; see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md). Releases: see [`RELEASING.md`](RELEASING.md).
+
+Made by q0s0id.
