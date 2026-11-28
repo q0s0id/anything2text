@@ -84,3 +84,29 @@ def tiled(path, mode, w, h, tw=16, th=16, compression=1, predictor=1):
 
 tiled(f"{OUT}/tiled_rgb_deflate_pred.tif", "RGB", 37, 23, compression=8, predictor=2)
 tiled(f"{OUT}/tiled_gray_raw.tif", "L", 40, 33)
+
+# Deeper layouts written with tifffile (high bit depths, predictors, planar, CMYK, sub-byte) into tiff_deep/.
+try:
+    import numpy as np
+    import tifffile
+except ImportError:
+    print("tifffile/numpy missing: tiff_deep samples not regenerated")
+else:
+    DEEP = os.path.join(OUT, "..", "tiff_deep")
+    os.makedirs(DEEP, exist_ok=True)
+    rnd = np.random.default_rng(7)
+    yy, xx = np.mgrid[0:23, 0:37]
+    u16 = ((xx * 1771 + yy * 2833) % 65536).astype("uint16")
+    tifffile.imwrite(f"{DEEP}/gray16_lzw_pred.tif", u16, compression="lzw", predictor="horizontal")
+    tifffile.imwrite(f"{DEEP}/rgb16_be_deflate_pred.tif", np.stack([u16, u16[::-1], u16.T[:23, :23].repeat(2, 1)[:, :37]], -1),
+                     compression="zlib", predictor="horizontal", byteorder=">", photometric="rgb")
+    tifffile.imwrite(f"{DEEP}/rgb_planar_lzw.tif", rnd.integers(0, 255, (3, 23, 37), dtype="uint8"),
+                     photometric="rgb", planarconfig="separate", compression="lzw")
+    tifffile.imwrite(f"{DEEP}/cmyk.tif", rnd.integers(0, 255, (23, 37, 4), dtype="uint8"), photometric="separated")
+    tifffile.imwrite(f"{DEEP}/gray4.tif", (xx + yy).astype("uint8") % 16, photometric="minisblack", bitspersample=4)
+    tifffile.imwrite(f"{DEEP}/gray2_miniswhite.tif", (xx // 3 + yy).astype("uint8") % 4, photometric="miniswhite", bitspersample=2)
+    tifffile.imwrite(f"{DEEP}/float32_deflate_fpred.tif", (np.sin(xx / 5.0) * np.cos(yy / 3.0) * 1000).astype("float32"),
+                     compression="zlib", predictor="floatingpoint")
+    tifffile.imwrite(f"{DEEP}/int16_tiled.tif", (u16.astype("int32") - 32768).astype("int16")[:, :32].repeat(2, 0)[:32],
+                     tile=(16, 16), compression="packbits")
+    print(sorted(os.listdir(DEEP)))

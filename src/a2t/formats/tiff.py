@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import struct
 import zlib
+from array import array
 
 from ..core import Blob, Report
 from ..imaging import encode_png_rgba, stats_and_preview
@@ -205,8 +206,29 @@ def _ints(v):
     return v if isinstance(v, list) else [v]
 
 
-def decode_image(t: Tiff, raw: dict):
-    """Return (width, height, rgba, notes) or raise ValueError with the reason it is not decoded."""
+def _unpack(buf: bytes, n: int, bits: int, fmt: int, bo: str) -> list:
+    """n samples from a row buffer: MSB-first packing below 8 bits, file byte order for 16 / 32 / 64 bits."""
+    if bits == 8:
+        v = list(buf[:n])
+        return [x - 256 if x > 127 else x for x in v] if fmt == 2 else v
+    if bits < 8:
+        per, mask = 8 // bits, (1 << bits) - 1
+        return [(buf[i // per] >> (8 - bits * (i % per + 1))) & mask for i in range(n)]
+    code = {(16, 1): "H", (16, 2): "h", (32, 1): "I", (32, 2): "i", (32, 3): "f", (64, 3): "d"}[(bits, fmt)]
+    return list(struct.unpack(f"{bo}{n}{code}", buf[:n * bits // 8]))
+
+
+def _fp_unshuffle(row: bytearray, wc: int, bps: int, stride: int) -> bytes:
+    """Predictor 3 (floating point, libtiff fpAcc): byte-wise horizontal sums, then the byte planes (most significant
+    first) are interleaved back into big-endian samples."""
+    for i in range(stride, wc * bps):
+        row[i] = (row[i] + row[i - stride]) & 255
+    return bytes(row[k * wc + c] for c in range(wc) for k in range(bps))
+
+
+def decode_samples(t: Tiff, raw: dict):
+    """The image's samples at full precision -> (w, h, spp, bits, sample format, photometric, flat chunky array);
+    raises ValueError with the reason when the layout is not decoded."""
     g = lambda tag, dflt=None: raw[tag][2] if tag in raw else dflt
     w, h = g(256), g(257)
     if not isinstance(w, int) or not isinstance(h, int) or w <= 0 or h <= 0:
@@ -216,84 +238,137 @@ def decode_image(t: Tiff, raw: dict):
     comp, phot = g(259, 1), g(262)
     spp, bps = g(277, 1), _ints(g(258, 1))
     pred, planar = g(317, 1), g(284, 1)
+    fmt = _ints(g(339, 1))[0]
     if comp not in (1, 5, 8, 32946, 32773):
         raise ValueError(f"compression {COMPRESSION.get(comp, comp)} not decoded")
-    if planar != 1:
-        raise ValueError("planar configuration 2 not decoded")
-    if any(b != bps[0] for b in bps) or bps[0] not in (1, 8):
-        raise ValueError(f"bits per sample {bps} not decoded")
+    if planar not in (1, 2):
+        raise ValueError(f"planar configuration {planar} not decoded")
     bits = bps[0]
-    if phot not in (0, 1, 2, 3) or (phot == 2 and spp < 3):
+    if any(b != bits for b in bps) or (bits, fmt) not in ((1, 1), (2, 1), (4, 1), (8, 1), (8, 2), (16, 1), (16, 2),
+                                                          (32, 1), (32, 2), (32, 3), (64, 3)):
+        raise ValueError(f"bits per sample {bps} (sample format {fmt}) not decoded")
+    if phot not in (0, 1, 2, 3, 5) or (phot == 2 and spp < 3) or (phot == 5 and (spp < 4 or g(332, 1) != 1)):
         raise ValueError(f"photometric {PHOTOMETRIC.get(phot, phot)} / {spp} samples not decoded")
-    if bits == 1 and (spp != 1 or phot not in (0, 1)):
-        raise ValueError("1-bit images only for bilevel gray")
+    if phot == 3 and (spp != 1 or bits > 16 or fmt != 1):
+        raise ValueError("palette image with more than one sample / over 16 bits")
+    if fmt == 3 and pred not in (1, 3) or fmt != 3 and pred not in (1, 2):
+        raise ValueError(f"predictor {pred} not decoded for sample format {fmt}")
     if 322 in raw:
         tw, th = g(322), g(323)
         offs, cnts = _ints(g(324)), _ints(g(325))
-        across = (w + tw - 1) // tw
-        pieces = [(offs[i], cnts[i], (i % across) * tw, (i // across) * th, tw, th) for i in range(len(offs))]
+        across, down = (w + tw - 1) // tw, (h + th - 1) // th
+        per_plane = across * down
+        geo = lambda i: ((i % across) * tw, (i // across) * th, tw, th)
     else:
         rps = min(g(278, h) or h, h)
         offs, cnts = _ints(g(273)), _ints(g(279))
-        pieces = [(offs[i], cnts[i], 0, i * rps, w, min(rps, h - i * rps)) for i in range(len(offs))]
-    row_bytes = lambda pw: (pw * spp * bits + 7) // 8
-    img = bytearray(row_bytes(w) * h)
-    for off, cnt, x0, y0, pw, ph in pieces:
-        if y0 >= h:
+        per_plane = (h + rps - 1) // rps
+        geo = lambda i: (0, i * rps, w, min(rps, h - i * rps))
+    nps = spp if planar == 1 else 1  # samples per pixel inside one piece
+    # typed array instead of a list: 1 / 2 / 4 / 8 bytes per sample (a 4096x4096 RGBA image would be ~540 MB as a list)
+    tc = {1: "B", 2: "b"}[fmt] if bits <= 8 else {(16, 1): "H", (16, 2): "h", (32, 1): "I", (32, 2): "i", (32, 3): "f",
+                                                   (64, 3): "d"}[(bits, fmt)]
+    if array(tc).itemsize * 8 < max(bits, 8):
+        tc = {"I": "L", "i": "l"}[tc]
+    vals = array(tc, bytes(array(tc).itemsize * w * h * spp))
+    for i in range(min(len(offs), len(cnts), per_plane * (spp if planar == 2 else 1))):
+        plane, k = divmod(i, per_plane) if planar == 2 else (0, i)
+        x0, y0, pw, ph = geo(k)
+        if y0 >= h or x0 >= w:
             continue
-        src = t.d[t.base + off:t.base + off + cnt]
-        need = row_bytes(pw) * ph
+        src = t.d[t.base + offs[i]:t.base + offs[i] + cnts[i]]
+        rb = (pw * nps * bits + 7) // 8
+        need = rb * ph
         if comp == 1:
             buf = src
         elif comp == 5:
             buf = lzw_decode(src, need)
         elif comp == 32773:
             buf = packbits_decode(src, need)
+
         else:
             buf = zlib.decompressobj().decompress(src, need)
         buf = bytearray(buf[:need].ljust(need, b"\0"))
-        rb = row_bytes(pw)
-        if pred == 2 and bits == 8:
-            for y in range(ph):
-                r = y * rb
-                for i in range(spp, rb):
-                    buf[r + i] = (buf[r + i] + buf[r + i - spp]) & 255
-        elif pred not in (1, None):
-            raise ValueError(f"predictor {pred} not decoded")
-        full_rb = row_bytes(w)
         for y in range(min(ph, h - y0)):
-            if bits == 8:
-                n = min(pw, w - x0) * spp
-                img[(y0 + y) * full_rb + x0 * spp:(y0 + y) * full_rb + x0 * spp + n] = buf[y * rb:y * rb + n]
+            row = buf[y * rb:(y + 1) * rb]
+            if pred == 3:
+                v = list(struct.unpack(f">{pw * nps}{'f' if bits == 32 else 'd'}",
+                                       _fp_unshuffle(bytearray(row), pw * nps, bits // 8, nps)))
             else:
-                img[(y0 + y) * full_rb:(y0 + y + 1) * full_rb] = buf[y * rb:y * rb + full_rb]
+                v = _unpack(bytes(row), pw * nps, bits, fmt, t.bo)
+                if pred == 2:
+                    m = (1 << bits) - 1
+                    for j in range(nps, len(v)):
+                        v[j] = (v[j] + v[j - nps]) & m
+                    if fmt == 2:
+                        v = [x - (1 << bits) if x >= 1 << (bits - 1) else x for x in v]
+            n = min(pw, w - x0)
+            base = ((y0 + y) * w + x0) * spp
+            if planar == 1:
+                vals[base:base + n * spp] = array(tc, v[:n * spp])
+            else:
+                vals[base + plane:base + n * spp:spp] = array(tc, v[:n])
+    return w, h, spp, bits, fmt, phot, vals
+
+
+def decode_image(t: Tiff, raw: dict):
+    """Return (width, height, rgba, notes) or raise ValueError with the reason it is not decoded."""
+    g = lambda tag, dflt=None: raw[tag][2] if tag in raw else dflt
+    w, h, spp, bits, fmt, phot, vals = decode_samples(t, raw)
+    notes = {}
+    # display mapping to 8 bits
+    if bits == 8 and fmt == 1:
+        disp = vals
+    elif fmt == 1 and bits < 8:
+        disp = vals if phot == 3 else [x * 255 // ((1 << bits) - 1) for x in vals]
+    elif phot == 3:
+        disp = vals
+    else:
+        lo, hi = min(vals), max(vals)
+        notes["sample_range"] = [lo, hi]
+        if fmt == 3:
+            if not all(x == x and abs(x) != float("inf") for x in (lo, hi)):
+                fin = [x for x in vals if x == x and abs(x) != float("inf")]
+                lo, hi = (min(fin), max(fin)) if fin else (0.0, 1.0)
+            span = (hi - lo) or 1.0
+            disp = [0 if x != x else max(0, min(255, int((x - lo) * 255 / span + 0.5))) for x in vals]
+            notes["display_mapping"] = f"float samples scaled linearly from [{lo}, {hi}] to 0..255"
+        else:
+            off = (1 << (bits - 1)) if fmt == 2 else 0
+            sh = bits - 8
+            disp = [(x + off) >> sh for x in vals]
+            notes["display_mapping"] = f"{bits}-bit {'signed' if fmt == 2 else 'unsigned'} samples >> {sh} for the 8-bit preview"
     rgba = bytearray(w * h * 4)
-    cmap = _ints(g(320, [])) if phot == 3 else None
-    if phot == 3 and len(cmap) < 3 * 256:
-        raise ValueError("palette image without a full ColorMap")
-    full_rb = row_bytes(w)
-    for y in range(h):
-        for x in range(w):
-            o = (y * w + x) * 4
-            if bits == 1:
-                bit = (img[y * full_rb + (x >> 3)] >> (7 - (x & 7))) & 1
-                v = 255 if bit else 0
-                if phot == 0:
-                    v = 255 - v
-                rgba[o:o + 4] = bytes((v, v, v, 255))
-                continue
-            p = (y * w + x) * spp
-            if phot in (0, 1):
-                v = img[p] if phot == 1 else 255 - img[p]
-                a = img[p + 1] if spp > 1 else 255
-                rgba[o:o + 4] = bytes((v, v, v, a))
-            elif phot == 2:
-                a = img[p + 3] if spp > 3 else 255
-                rgba[o:o + 4] = bytes((img[p], img[p + 1], img[p + 2], a))
-            else:
-                i = img[p]
-                rgba[o:o + 4] = bytes((cmap[i] >> 8, cmap[256 + i] >> 8, cmap[512 + i] >> 8, 255))
-    return w, h, bytes(rgba)
+    if phot == 3:
+        cmap = _ints(g(320, []))
+        nc = 1 << bits
+        if len(cmap) < 3 * nc:
+            raise ValueError("palette image without a full ColorMap")
+        lut = [bytes((cmap[i] >> 8, cmap[nc + i] >> 8, cmap[2 * nc + i] >> 8, 255)) for i in range(nc)]
+        rgba = b"".join(lut[i] for i in disp)
+        return w, h, bytes(rgba), notes
+    if phot in (0, 1):
+        gray = disp[0::spp] if spp > 1 else disp
+        if phot == 0:
+            gray = [255 - x for x in gray]
+        rgba[0::4] = rgba[1::4] = rgba[2::4] = bytes(gray)
+        rgba[3::4] = bytes(disp[1::spp]) if spp > 1 else b"\xff" * (w * h)
+    elif phot == 2:
+        for c in range(3):
+            rgba[c::4] = bytes(disp[c::spp])
+        rgba[3::4] = bytes(disp[3::spp]) if spp > 3 else b"\xff" * (w * h)
+    else:  # CMYK -> RGB as Pillow does (nk - c * nk / 255, rounded)
+        def mul(a, b):
+            t_ = a * b + 128
+            return ((t_ >> 8) + t_) >> 8
+        for i in range(w * h):
+            c, m, y_, k = disp[i * spp:i * spp + 4]
+            nk = 255 - k
+            rgba[4 * i:4 * i + 4] = bytes((nk - mul(c, nk), nk - mul(m, nk), nk - mul(y_, nk), 255))
+        notes["display_mapping"] = "CMYK converted to RGB (Pillow's formula; no ICC profile applied)"
+    if 338 in raw and _ints(g(338))[0] == 1:
+        notes["alpha"] = "associated (premultiplied) alpha, kept as stored"
+    return w, h, bytes(rgba), notes
 
 
 @register
@@ -302,8 +377,9 @@ class TiffConverter:
     name = "TIFF / BigTIFF / DNG image"
     extensions = (".tif", ".tiff", ".dng", ".btf", ".tf8", ".nef", ".cr2", ".arw", ".pef", ".orf", ".srw", ".3fr", ".erf")
     description = ("Every IFD (chain, SubIFDs, Exif / GPS / Interop) with all tags, typed values and names (baseline, "
-                   "Exif, DNG); strips / tiles of 1/8-bit gray, RGB(A), palette images (none / LZW / Deflate / "
-                   "PackBits, predictor 2) decoded to pixel stats + PNG children.")
+                   "Exif, DNG); strips / tiles (chunky or planar) of 1/2/4/8/16/32-bit integer and 32/64-bit float gray, "
+                   "RGB(A), palette and CMYK images (none / LZW / Deflate / PackBits, predictors 2 and 3) decoded to "
+                   "pixel stats + 8-bit PNG children.")
 
     def sniff(self, head, path):
         if head[:4] in (b"II*\0", b"MM\0*", b"II+\0", b"MM\0+"):
@@ -347,8 +423,10 @@ class TiffConverter:
                         "new_subfile_type": g(254, 0)}
                 ifd["image"] = info
                 try:
-                    w, h, rgba = decode_image(t, raw)
+                    w, h, rgba, notes = decode_image(t, raw)
                     info["pixels"] = stats_and_preview(w, h, rgba)
+                    if notes:
+                        info["decode_notes"] = notes
                     images += 1
                     rep.children.append(convert_child(encode_png_rgba(w, h, rgba), f"{path}!/{label}.png", opts))
                 except Exception as ex:
