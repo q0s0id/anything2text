@@ -4,7 +4,7 @@ Last updated: 2026-11-28 22:37 MSK (latest: **lossy WebP decoded (pure-Python VP
 
 ## Done
 
-- Lossy WebP decoded (2026-11-28 22:16–22:37 MSK, commit SEE_GIT_LOG; suite 1456 passed, 3 skipped): new
+- Lossy WebP decoded (2026-11-28 22:16–22:37 MSK, commit d21d7e2; suite 1456 passed, 3 skipped): new
   src/a2t/vp8.py, a pure-Python VP8 key-frame decoder (RFC 6386): boolean decoder in libwebp's representation, segment /
   loop-filter / quantiser headers, coefficient-probability updates, 1 – 8 token partitions, 16x16 + all ten 4x4 + chroma
   intra modes with libwebp's edge rules (127 / 129 borders, replicated top-right), WHT / IDCT, int16 coefficient stores,
