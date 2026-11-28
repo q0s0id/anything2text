@@ -1070,33 +1070,42 @@ EXIF_TAGS = {0x010F: "Make", 0x0110: "Model", 0x0112: "Orientation", 0x011A: "XR
              0x010E: "ImageDescription", 0xA420: "ImageUniqueID", 0x9286: "UserComment"}
 
 
-def parse_tiff_ifds(t: bytes) -> dict:
+EXIF_TEXT_UNDEFINED = {"ExifVersion", "FlashpixVersion", "InteroperabilityVersion", "GPSProcessingMethod"}
+
+
+def parse_tiff_ifds(t: bytes, ifd1: dict | None = None) -> dict:
+    """Exif / TIFF tags of IFD0 + its Exif and GPS IFDs as one flat {name: value} dict (tag names from the TIFF / Exif /
+    GPS tables, unknown tags as 0xNNNN). Pass a dict as `ifd1` to also get the next IFD (IFD1, the thumbnail IFD:
+    JPEGInterchangeFormat / ...Length) without it overwriting IFD0's values."""
     if len(t) < 8:
         return {}
+    from .tiff import GPS_TAGS, TAGS
     bo = "<" if t[:2] == b"II" else ">"
     out: dict = {}
 
     def val(typ, cnt, off_or_val, raw4):
-        size = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1, 9: 4, 10: 8}.get(typ, 1) * cnt
+        size = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1, 8: 2, 9: 4, 10: 8}.get(typ, 1) * cnt
         b = raw4[:size] if size <= 4 else t[off_or_val:off_or_val + size]
         if typ == 2:
             return b.split(b"\0")[0].decode("latin-1", "replace")
-        if typ == 3:
-            v = list(struct.unpack(bo + f"{cnt}H", b[:2 * cnt]))
+        if typ in (3, 8):
+            v = list(struct.unpack(bo + f"{len(b) // 2}{'H' if typ == 3 else 'h'}", b[:len(b) // 2 * 2]))
         elif typ in (4, 9):
-            v = list(struct.unpack(bo + f"{cnt}{'I' if typ == 4 else 'i'}", b[:4 * cnt]))
+            v = list(struct.unpack(bo + f"{len(b) // 4}{'I' if typ == 4 else 'i'}", b[:len(b) // 4 * 4]))
         elif typ in (5, 10):
-            nums = struct.unpack(bo + f"{2 * cnt}{'I' if typ == 5 else 'i'}", b[:8 * cnt])
+            nums = struct.unpack(bo + f"{len(b) // 8 * 2}{'I' if typ == 5 else 'i'}", b[:len(b) // 8 * 8])
             v = [round(nums[i] / nums[i + 1], 6) if nums[i + 1] else None for i in range(0, len(nums), 2)]
         elif typ == 1:
             v = list(b)
         else:
             return b.hex()[:200]
+        if not v:
+            return None
         return v[0] if len(v) == 1 else v
 
-    def ifd(off, depth=0):
+    def ifd(off, depth=0, kind="main", dst=out):
         if off + 2 > len(t) or depth > 4:
-            return
+            return 0
         n = struct.unpack_from(bo + "H", t, off)[0]
         for i in range(min(n, 500)):
             e = off + 2 + i * 12
@@ -1105,17 +1114,38 @@ def parse_tiff_ifds(t: bytes) -> dict:
             tag, typ, cnt = struct.unpack_from(bo + "HHI", t, e)
             raw4 = t[e + 8:e + 12]
             ov = struct.unpack_from(bo + "I", raw4)[0]
+            if kind == "gps":
+                name = GPS_TAGS.get(tag) or EXIF_TAGS.get(tag) or f"GPS 0x{tag:04X}"
+            else:
+                name = (EXIF_TAGS.get(tag) if tag > 6 else None) or TAGS.get(tag) or f"0x{tag:04X}"
+            if name in ("ExifIFD", "GPSIFD") and kind != "gps":
+                ifd(ov, depth + 1, "gps" if name == "GPSIFD" else "exif", dst)
+                continue
             try:
                 v = val(typ, cnt, ov, raw4)
+                if typ == 7 and name in EXIF_TEXT_UNDEFINED and cnt <= 64:
+                    v = bytes.fromhex(v).rstrip(b"\0").decode("latin-1")
             except Exception:
                 v = None
-            name = EXIF_TAGS.get(tag, f"0x{tag:04X}")
-            if name in ("ExifIFD", "GPSIFD"):
-                ifd(ov, depth + 1)
-            elif not (isinstance(v, list) and len(v) > 64):
-                out[name] = v
-    ifd(struct.unpack_from(bo + "I", t, 4)[0])
+            if not (isinstance(v, list) and len(v) > 64):
+                dst[name] = v
+        nxt = off + 2 + n * 12
+        return struct.unpack_from(bo + "I", t, nxt)[0] if nxt + 4 <= len(t) and n <= 500 else 0
+    first = struct.unpack_from(bo + "I", t, 4)[0]
+    nxt = ifd(first)
+    if ifd1 is not None and nxt and nxt != first:
+        ifd(nxt, 1, "ifd1", ifd1)
     return out
+
+
+def exif_thumbnail(t: bytes, ifd1: dict) -> bytes | None:
+    """The JPEG thumbnail IFD1 points at (offsets relative to the TIFF header), when it is there and looks like one."""
+    off, ln = ifd1.get("JPEGInterchangeFormat"), ifd1.get("JPEGInterchangeFormatLength")
+    if isinstance(off, int) and isinstance(ln, int) and 0 < off < len(t) and ln > 4:
+        b = t[off:off + ln]
+        if b[:3] == b"\xff\xd8\xff":
+            return b
+    return None
 
 
 @register
@@ -1133,6 +1163,7 @@ class JpegConverter:
     def convert(self, data, path, opts) -> Report:
         rep = Report(self.id, self.name)
         p, segs, frame, exif, comments = 2, [{"offset": 0, "marker": "SOI"}], None, {}, []
+        thumb = None
         while p + 2 <= len(data):
             if data[p] != 0xFF:
                 nxt = data.find(b"\xff", p)
@@ -1162,8 +1193,14 @@ class JpegConverter:
                 v1, v2, u, xd, yd = struct.unpack_from(">BBBHH", body, 5)
                 s["decoded"] = {"jfif": f"{v1}.{v2:02d}", "density_unit": ["none", "dpi", "dpcm"][u] if u < 3 else u, "x_density": xd, "y_density": yd}
             elif m == 0xE1 and body[:6] == b"Exif\0\0":
-                exif = parse_tiff_ifds(body[6:])
+                ifd1: dict = {}
+                exif = parse_tiff_ifds(body[6:], ifd1)
                 s["decoded"] = {"exif_tags": len(exif)}
+                if ifd1:
+                    s["decoded"]["ifd1"] = ifd1
+                    tb = exif_thumbnail(body[6:], ifd1)
+                    if tb and thumb is None:
+                        thumb = (tb, p + 10 + ifd1["JPEGInterchangeFormat"])
             elif m == 0xE1 and body.startswith(b"http://ns.adobe.com/xap/1.0/\0"):
                 s["decoded"] = {"xmp": body[29:].decode("utf-8", "replace")}
             elif m == 0xFE:
@@ -1193,8 +1230,17 @@ class JpegConverter:
         if p < len(data):
             rep.unparsed.append(Blob(data[p:], p, "bytes after EOI"))
         image = _jpeg_pixels(data, frame, rep, exif.get("Orientation"))
+        thumb_info = None
+        if thumb:
+            tb, toff = thumb
+            thumb_info = {"offset": toff, "length": len(tb), "child": f"{path}!/exif_thumbnail.jpg"}
+            if not image.get("ascii_preview"):
+                _thumbnail_preview(tb, image, exif.get("Orientation"))
+                if image.get("preview_source"):
+                    thumb_info["used_for_preview"] = True
+            rep.children.append(convert_child(tb, f"{path}!/exif_thumbnail.jpg", opts))
         rep.data = {"frame": frame, "segments": segs, "exif": exif, "comments": comments, "image": image,
-                    "raw": Blob(data, 0, "whole file")}
+                    **({"exif_thumbnail": thumb_info} if thumb_info else {}), "raw": Blob(data, 0, "whole file")}
         rep.summary = {"size": f"{frame['width']}×{frame['height']}" if frame else None, "process": frame and frame["process"],
                        "components": frame and len(frame["components"]), "exif": {k: exif[k] for k in ("Make", "Model", "DateTimeOriginal", "Orientation") if k in exif},
                        "comments": comments, "segments": len(segs)}
@@ -1203,7 +1249,10 @@ class JpegConverter:
         if exif:
             rep.markdown_sections.append(("Exif", table([{"tag": k, "value": v} for k, v in exif.items()], opts)))
         if image.get("ascii_preview"):
-            rep.markdown_sections.append(("Preview", f"Decoded as {image['decoded_as']}"
+            lead = (f"{image['preview_source']} ({esc(image.get('note', ''))}); thumbnail decoded as {image['decoded_as']}"
+                    if image.get("preview_source")
+                    else f"Decoded as {image['decoded_as']}")
+            rep.markdown_sections.append(("Preview", lead
                                           + (f", scale {image['scale'].split(':')[0]}" if image.get("scale") else "")
                                           + (", upright per Exif Orientation" if image.get("orientation") else "") + ". Top colours: "
                                           + ", ".join(f"{c['rgba']} ({c['share']:.0%})" for c in image["top_colors"][:6])
@@ -1212,6 +1261,29 @@ class JpegConverter:
             rep.markdown_sections.append(("Preview", esc(image["note"])))
         rep._md_skip_full = True
         return rep
+
+
+def _thumbnail_preview(tb: bytes, image: dict, orientation=None) -> None:
+    """Fallback preview from the Exif thumbnail when the main image is not decoded (over the budget, arithmetic /
+    lossless / 12-bit): stats + ASCII preview of the thumbnail, upright per the main image's Orientation."""
+    from .. import jpegdec
+    from ..imaging import ORIENTATION, apply_orientation
+    try:
+        w, h, mode, px = jpegdec.Decoder(tb).decode()
+    except Exception:
+        return
+    rgba = jpegdec.to_rgba(w, h, mode, px)
+    if isinstance(orientation, list):
+        orientation = orientation[0] if orientation else None
+    if orientation in (2, 3, 4, 5, 6, 7, 8):
+        w, h, rgba = apply_orientation(w, h, rgba, orientation)
+        image["orientation"] = (f"Exif Orientation {orientation} ({ORIENTATION[orientation]}) applied to the "
+                                f"thumbnail preview ({w}x{h})")
+    st = stats_and_preview(w, h, rgba)
+    if st:
+        image["preview_source"] = f"Preview from the Exif thumbnail ({w}x{h}), the main image is not decoded"
+        image["decoded_as"] = {"L": "grayscale", "RGB": "RGB", "CMYK": "CMYK (shown as RGB without ICC)"}[mode]
+        image.update(st)
 
 
 def _jpeg_pixels(data: bytes, frame, rep, orientation=None) -> dict:

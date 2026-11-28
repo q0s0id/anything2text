@@ -110,3 +110,101 @@ def test_exif_orientation_applied_to_preview(orientation):
     rep = convert_bytes(data, "o.jpg", Options())
     assert rep.data["exif"].get("Orientation") == orientation
     assert ("orientation" in rep.data["image"]) == (orientation != 1)
+
+
+def _exif_with_thumbnail(thumb: bytes, orientation: int = 1) -> bytes:
+    """A hand-built little-endian Exif block: IFD0 (Make, Orientation, ExifIFD, GPSIFD) -> Exif IFD (ExifVersion as
+    UNDEFINED, LensModel) + GPS IFD (GPSTimeStamp, GPSDateStamp) + IFD1 (old-JPEG thumbnail pointer)."""
+    import struct
+
+    def ifd(entries, nxt, base):  # entries: (tag, type, count, value bytes); data area after the IFD
+        n = len(entries)
+        data_off = base + 2 + n * 12 + 4
+        head, data = struct.pack("<H", n), b""
+        for tag, typ, cnt, val in entries:
+            if len(val) <= 4:
+                head += struct.pack("<HHI", tag, typ, cnt) + val.ljust(4, b"\0")
+            else:
+                head += struct.pack("<HHII", tag, typ, cnt, data_off + len(data))
+                data += val + b"\0" * (len(val) & 1)
+        return head + struct.pack("<I", nxt) + data
+
+    make = b"a2t thumb cam\0"
+    # fixed layout: IFD0 at 8, Exif IFD at 200, GPS IFD at 300, IFD1 at 400, thumbnail at 500
+    ifd0 = ifd([(0x010F, 2, len(make), make), (0x0112, 3, 1, struct.pack("<H", orientation)),
+                (0x8769, 4, 1, struct.pack("<I", 200)), (0x8825, 4, 1, struct.pack("<I", 300))], 400, 8)
+    lens = b"a2t lens\0"
+    exif_ifd = ifd([(0x9000, 7, 4, b"0232"), (0xA434, 2, len(lens), lens)], 0, 200)
+    gps = ifd([(7, 5, 3, struct.pack("<6I", 12, 1, 34, 1, 56, 1)), (29, 2, 11, b"2026:11:29\0")], 0, 300)
+    ifd1 = ifd([(0x0103, 3, 1, struct.pack("<H", 6)), (0x0201, 4, 1, struct.pack("<I", 500)),
+                (0x0202, 4, 1, struct.pack("<I", len(thumb)))], 0, 400)
+    t = bytearray(b"II*\0" + struct.pack("<I", 8))
+    for off, part in ((8, ifd0), (200, exif_ifd), (300, gps), (400, ifd1), (500, thumb)):
+        assert len(t) <= off
+        t += b"\0" * (off - len(t)) + part
+    return bytes(t)
+
+
+def _jpeg_with_thumbnail(orientation=1, size=(64, 40)):
+    import io
+    big = PIL.new("RGB", size)
+    big.putdata([((x * 4) % 256, (y * 6) % 256, 128) for y in range(size[1]) for x in range(size[0])])
+    small = big.resize((16, 10))
+    tb = io.BytesIO()
+    small.save(tb, "JPEG", quality=90)
+    b = io.BytesIO()
+    big.save(b, "JPEG", quality=90, exif=b"Exif\0\0" + _exif_with_thumbnail(tb.getvalue(), orientation))
+    return b.getvalue(), tb.getvalue()
+
+
+def test_exif_ifds_named_and_thumbnail_child():
+    data, tb = _jpeg_with_thumbnail()
+    rep = convert_bytes(data, "t.jpg", Options())
+    ex = rep.data["exif"]
+    assert ex["Make"] == "a2t thumb cam" and ex["ExifVersion"] == "0232" and ex["LensModel"] == "a2t lens"
+    assert ex["GPSTimeStamp"] == [12.0, 34.0, 56.0] and ex["GPSDateStamp"] == "2026:11:29"
+    assert "Compression" not in ex  # IFD1 tags do not overwrite IFD0
+    app1 = next(s for s in rep.data["segments"] if s["marker"] == "APP1")
+    assert app1["decoded"]["ifd1"]["JPEGInterchangeFormatLength"] == len(tb)
+    th = rep.data["exif_thumbnail"]
+    assert data[th["offset"]:th["offset"] + th["length"]] == tb and "used_for_preview" not in th
+    child = rep.children[0]
+    assert child.source["path"].endswith("!/exif_thumbnail.jpg") and child.data["frame"]["width"] == 16
+    assert rep.data["image"]["ascii_preview"] and "preview_source" not in rep.data["image"]
+
+
+@pytest.mark.parametrize("orientation", [1, 6])
+def test_exif_thumbnail_is_fallback_preview(monkeypatch, orientation):
+    from PIL import ImageOps
+    from a2t.imaging import stats_and_preview
+    import io
+    data, tb = _jpeg_with_thumbnail(orientation)
+    monkeypatch.setattr(jpegdec, "MAX_PIXELS", 100)
+    monkeypatch.setattr(jpegdec, "MAX_DC_PIXELS", 200)
+    rep = convert_bytes(data, "t.jpg", Options())
+    img = rep.data["image"]
+    assert "over the pure-Python JPEG decode budget" in img["note"]
+    assert img["preview_source"].startswith("Preview from the Exif thumbnail")
+    ref = PIL.open(io.BytesIO(tb)).convert("RGBA")
+    if orientation == 6:
+        ref = ref.transpose(PIL.Transpose.ROTATE_270)
+    assert img["ascii_preview"] == stats_and_preview(*ref.size, ref.tobytes())["ascii_preview"]
+    assert ("orientation" in img) == (orientation == 6) and rep.data["exif_thumbnail"]["used_for_preview"]
+    assert "Preview from the Exif thumbnail" in render(rep, Options())
+
+
+def test_tiff_interchange_jpeg_thumbnail():
+    """A TIFF / Exif IFD1 that only points at a JPEG stream (JPEGInterchangeFormat, compression 6) is decoded."""
+    import io
+    big = PIL.new("RGB", (24, 16), (200, 30, 60))
+    tb = io.BytesIO()
+    big.save(tb, "JPEG", quality=95)
+    data = _exif_with_thumbnail(tb.getvalue())
+    rep = convert_bytes(data, "thumb.tif", Options())
+    ifd1 = next(i for i in rep.data["ifds"] if i["label"] == "IFD1")
+    img = ifd1["image"]
+    assert (img["width"], img["height"]) == (24, 16) and img["decode_notes"]["source"].startswith("JPEGInterchangeFormat")
+    ref = PIL.open(io.BytesIO(tb.getvalue())).convert("RGBA")
+    from a2t.imaging import stats_and_preview
+    assert img["pixels"]["top_colors"] == stats_and_preview(24, 16, ref.tobytes())["top_colors"]
+    assert rep.summary["images_decoded"] == 1

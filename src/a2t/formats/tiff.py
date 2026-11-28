@@ -341,9 +341,40 @@ def _jpeg_piece(src: bytes, tables, phot: int, pw: int, ph: int, nps: int, notes
     return b"".join(rows)
 
 
+def _interchange_jpeg(t: Tiff, raw: dict):
+    """Old-style JPEG (compression 6) / thumbnail IFDs whose JPEGInterchangeFormat (513) points at a complete JPEG
+    stream (Exif IFD1 thumbnails, DNG / NEF / CR2 previews): decoded through a2t.jpegdec, 1/8 DC scale when the full
+    decode is over its budget."""
+    off, ln = raw[513][2], raw[514][2] if 514 in raw else None
+    if not isinstance(off, int) or off <= 0:
+        raise ValueError("JPEGInterchangeFormat without a usable offset")
+    start = t.base + off
+    src = bytes(t.d[start:start + ln] if isinstance(ln, int) and ln > 0 else t.d[start:])
+    if src[:2] != b"\xff\xd8":
+        raise ValueError("old-style JPEG: JPEGInterchangeFormat does not point at a JPEG stream (SOI)")
+    dec = jpegdec.Decoder(src, max_pixels=jpegdec.MAX_PIXELS)
+    notes = {"source": f"JPEGInterchangeFormat stream at offset {off}, {len(src)} bytes, decoded as a whole JPEG"}
+    try:
+        w, h, mode, px = dec.decode()
+    except jpegdec.JpegError as ex:
+        if "exceeds" not in str(ex):
+            raise ValueError(f"old-style JPEG: {ex}")
+        dec = jpegdec.Decoder(src, max_pixels=jpegdec.MAX_DC_PIXELS // 64, dc_only=True)
+        try:
+            w, h, mode, px = dec.decode()
+        except jpegdec.JpegError as ex2:
+            raise ValueError(f"old-style JPEG: {ex2}")
+        notes["scale"] = f"1/8 ({w}x{h}): DC coefficients only (the full-size decode is over the pure-Python budget)"
+    for n in dict.fromkeys(dec.notes):
+        notes.setdefault("problems", []).append(f"JPEG: {n}")
+    return w, h, jpegdec.to_rgba(w, h, mode, px), notes
+
+
 def decode_image(t: Tiff, raw: dict):
     """Return (width, height, rgba, notes) or raise ValueError with the reason it is not decoded."""
     g = lambda tag, dflt=None: raw[tag][2] if tag in raw else dflt
+    if 513 in raw and (g(259, 6) == 6 or 273 not in raw and 324 not in raw):
+        return _interchange_jpeg(t, raw)
     notes = {}
     w, h, spp, bits, fmt, phot, vals = decode_samples(t, raw, notes)
     # display mapping to 8 bits
@@ -409,7 +440,8 @@ class TiffConverter:
     description = ("Every IFD (chain, SubIFDs, Exif / GPS / Interop) with all tags, typed values and names (baseline, "
                    "Exif, DNG); strips / tiles (chunky or planar) of 1/2/4/8/16/32-bit integer and 32/64-bit float gray, "
                    "RGB(A), YCbCr-JPEG, palette and CMYK images (none / LZW / Deflate / PackBits / zstd / JPEG, predictors 2 and 3; bilevel "
-                   "CCITT RLE, T.4 / Group 3 1-D and 2-D, T.6 / Group 4 fax) decoded to pixel stats + 8-bit PNG children.")
+                   "CCITT RLE, T.4 / Group 3 1-D and 2-D, T.6 / Group 4 fax; old-style JPEG / thumbnail IFDs through "
+                   "JPEGInterchangeFormat) decoded to pixel stats + 8-bit PNG children.")
 
     def sniff(self, head, path):
         if head[:4] in (b"II*\0", b"MM\0*", b"II+\0", b"MM\0+"):
@@ -445,7 +477,7 @@ class TiffConverter:
                 for i, so in enumerate(_ints(raw[330][2])):
                     if isinstance(so, int):
                         queue.append((so, f"{label}.SubIFD{i}", TAGS, "subifd"))
-            if kind in ("main", "subifd") and 256 in raw:
+            if kind in ("main", "subifd") and (256 in raw or 513 in raw):
                 g = lambda k, dflt=None: raw[k][2] if k in raw else dflt
                 info = {"width": g(256), "height": g(257), "bits_per_sample": g(258, 1), "samples_per_pixel": g(277, 1),
                         "compression": COMPRESSION.get(g(259, 1), g(259, 1)),
@@ -454,6 +486,8 @@ class TiffConverter:
                 ifd["image"] = info
                 try:
                     w, h, rgba, notes = decode_image(t, raw)
+                    if info["width"] is None or "source" in notes:
+                        info["width"], info["height"] = (info["width"] or w), (info["height"] or h)
                     o = _ints(raw[274][2])[0] if 274 in raw and _ints(raw[274][2]) else 1
                     if o in (2, 3, 4, 5, 6, 7, 8):
                         pw, ph, prgba = apply_orientation(w, h, rgba, o)
