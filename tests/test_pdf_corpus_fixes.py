@@ -5,6 +5,8 @@ Flate streams. The PDFs are built in the tests (synthetic)."""
 import re
 import zlib
 
+import pytest
+
 from a2t.core import Options
 from a2t.formats import pdf as P
 from a2t.registry import convert_bytes
@@ -292,3 +294,65 @@ def test_many_wrong_xref_entries_warn_once_each_up_to_20():
     fixed = [w for w in rep.warnings if "found by scanning" in w]
     assert len(fixed) == 20 and any("more xref entries" in w for w in rep.warnings)
     assert rep.data["xref"]["entries_repaired_by_scan"] == 59
+
+
+def _gen_pdf_samples():
+    import importlib.util
+    import os
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "gen_pdf_samples.py")
+    spec = importlib.util.spec_from_file_location("gen_pdf_samples", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.mark.parametrize("indirect_cf", [False, True])
+def test_v4_crypt_filters_strf_stmf_eff_and_named_crypt(indirect_cf):
+    # pdf.js crypt_filters.pdf: StmF AESV2, StrF RC4 (V2), EFF Identity, a stream with /Crypt /Name /RC4CF.
+    # Strings used to be decrypted with the stream method (garbage field names / values) and named /Crypt
+    # filters were treated as Identity (that Form XObject's text was lost).
+    import hashlib
+    from a2t import aes
+    G = _gen_pdf_samples()
+    P_ = -1340
+    O = G._O_entry()
+    key = G._key_r3(O, P_)
+    U = G._U_entry(key)
+
+    def aes_enc(n, data):
+        iv = hashlib.md5(b"iv%d" % n).digest()
+        padn = 16 - len(data) % 16
+        return iv + aes.cbc_encrypt(G._obj_key(key, n, True), iv, data + bytes([padn]) * padn)
+
+    def rc4_enc(n, data):
+        return G.rc4(G._obj_key(key, n), data)
+
+    w = G.W("1.6")
+    w.add(1, b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [8 0 R] >> /Names << /EmbeddedFiles << /Names "
+             b"[(a.txt) 10 0 R] >> >> >>")
+    w.add(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    w.add(3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Annots [8 0 R] "
+             b"/Resources << /Font << /F1 5 0 R >> /XObject << /X1 9 0 R >> >> >>")
+    w.add(4, G.stream(b"", aes_enc(4, b"BT /F1 14 Tf 72 700 Td (AES content) Tj ET /X1 Do\n")))
+    w.add(5, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    w.add(8, b"<< /Type /Annot /Subtype /Widget /FT /Tx /P 3 0 R /Rect [20 20 300 50] /T <%s> /V <%s> >>" % (
+        rc4_enc(8, b"field").hex().encode(), rc4_enc(8, b"RC4 string").hex().encode()))
+    w.add(9, G.stream(b"/Type /XObject /Subtype /Form /BBox [0 0 595 842] /Resources << /Font << /F1 5 0 R >> >> "
+                      b"/Filter /Crypt /DecodeParms << /Name /RC4CF >>",
+                      rc4_enc(9, b"BT /F1 14 Tf 72 600 Td (Named crypt filter) Tj ET")))
+    w.add(10, b"<< /Type /Filespec /F (a.txt) /EF << /F 11 0 R >> >>")
+    w.add(11, G.stream(b"/Type /EmbeddedFile", b"plain embedded bytes"))
+    cf = b"<< /StdCF << /CFM /AESV2 /Length 16 >> /RC4CF 13 0 R >>"
+    w.add(13, b"<< /CFM /V2 /Length 16 >>")
+    if indirect_cf:  # pdf.js issue7665: /CF 7 0 R (indirect) used to be ignored -> content not decrypted
+        w.add(12, cf)
+        cf = b"12 0 R"
+    w.add(7, b"<< /Filter /Standard /V 4 /R 4 /Length 128 /CF " + cf + b" /StmF /StdCF /StrF /RC4CF /EFF /Identity /O <" + O.hex().encode() + b"> /U <"
+             + U.hex().encode() + b"> /P %d >>" % P_)
+    data = w.classic(1, None, b" /Encrypt 7 0 R /ID [<%s> <%s>]" % (G.FILE_ID.hex().encode(), G.FILE_ID.hex().encode()))
+    rep = convert_bytes(data, "t.pdf", Options())
+    assert rep.data["encryption"]["decrypted"] and rep.data["encryption"]["crypt_filter"]["StrF_CFM"] == "V2"
+    assert rep.data["pages"][0]["text"] == "AES content\nNamed crypt filter"
+    f = rep.data["acroform"]["fields"][0]
+    assert (f["name"], f["value"]) == ("field", "RC4 string")
+    assert rep.children[0].data["text"] == "plain embedded bytes"

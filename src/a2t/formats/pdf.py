@@ -505,13 +505,26 @@ class Crypt:
         self.info = {"filter": flt, "V": V, "R": R, "length_bits": length, "P": _int(enc.get("P")),
                      "encrypt_metadata": enc.get("EncryptMetadata", True) is not False}
         self.stmf = "Identity"
+        self.strf = "Identity"
+        self.eff = "Identity"
+        self.filter_methods = {"Identity": "Identity"}  # crypt filter name -> method (V4/V5 /CF dictionary)
         if V >= 4:
             cf = enc.get("CF") if isinstance(enc.get("CF"), dict) else {}
             self.stmf = enc.get("StmF", "Identity")
+            self.strf = enc.get("StrF", "Identity")
+            self.eff = enc.get("EFF", self.stmf)
+            for name, d in cf.items():
+                if isinstance(d, dict) and name != "Identity":
+                    cfm = d.get("CFM")
+                    self.filter_methods[name] = {"AESV2": "AES-128", "AESV3": "AES-256", "V2": "RC4",
+                                                 "None": "Identity"}.get(cfm, str(cfm))
             m = (cf.get(self.stmf) or {}).get("CFM") if isinstance(cf.get(self.stmf), dict) else None
             self.method = {"AESV2": "AES-128", "AESV3": "AES-256", "V2": "RC4"}.get(m, str(m))
-            self.info["crypt_filter"] = {"StmF": self.stmf, "StrF": enc.get("StrF"), "CFM": m}
-            if m == "AESV2":
+            ms = (cf.get(self.strf) or {}).get("CFM") if isinstance(cf.get(self.strf), dict) else None
+            self.info["crypt_filter"] = {"StmF": self.stmf, "StrF": self.strf, "CFM": m}
+            if ms != m:
+                self.info["crypt_filter"]["StrF_CFM"] = ms
+            if m == "AESV2" or ms == "AESV2":
                 length = 128
         self.info["method"] = self.method
         if flt != "Standard":
@@ -605,14 +618,30 @@ class Crypt:
         k = self.key + struct.pack("<I", num)[:3] + struct.pack("<I", gen)[:2] + (b"sAlT" if aes else b"")
         return hashlib.md5(k).digest()[:min(16, len(self.key) + 5)]
 
-    def decrypt(self, data: bytes, num, gen) -> bytes:
+    def method_of(self, name) -> str:
+        """Method of a named crypt filter (StmF / StrF / a stream's /Crypt /Name): V4+ /CF entry, 'Identity' for
+        Identity or an unknown name; before V4 every object uses the document method."""
+        if self.info.get("V", 0) < 4:
+            return self.method
+        if name not in self.filter_methods:
+            return self.method  # a name missing from /CF: the document method (what readers fall back to)
+        m = self.filter_methods[name]
+        if m == "AES-128" and self.method == "AES-256":
+            return "AES-256"  # R5/R6 documents: the file key is the 32-byte AES-256 key
+        return m
+
+    def decrypt(self, data: bytes, num, gen, method: str | None = None) -> bytes:
+        """Decrypt with the stream method (default), or the given method (strings: method_of(StrF))."""
         if self.key is None:
             return data
-        if self.method == "AES-256":
+        method = method or self.method
+        if method == "Identity":
+            return data
+        if method == "AES-256":
             return aes_cbc_decrypt(self.key, data)
-        if self.method == "AES-128":
+        if method == "AES-128":
             return aes_cbc_decrypt(self.obj_key(num, gen, True), data)
-        if self.method in ("RC4", "None") or self.method.startswith("RC4"):
+        if method in ("RC4", "None") or method.startswith("RC4"):
             return rc4(self.obj_key(num, gen, False), data)
         return data
 
@@ -1287,7 +1316,7 @@ class Doc:
             return obj
         if isinstance(obj, PStr):
             try:
-                s = PStr(self.crypt.decrypt(bytes(obj), num, gen))
+                s = PStr(self.crypt.decrypt(bytes(obj), num, gen, self.crypt.method_of(self.crypt.strf)))
             except FilterError:
                 return obj
             s.hexform = obj.hexform
@@ -1371,10 +1400,14 @@ class Doc:
                 info["problem"] = "encrypted (no key)"
                 return None
             fl0 = self.r(st.dict.get("Filter"))
-            if not (fl0 == "Crypt" or (isinstance(fl0, list) and "Crypt" in fl0)) and self.crypt.stmf != "Identity" or self.crypt.info["V"] < 4:
+            has_crypt = fl0 == "Crypt" or (isinstance(fl0, list) and "Crypt" in fl0)
+            # V4+: StmF (embedded files: EFF) unless the stream names its own crypt filter (/Crypt, handled below)
+            method = (self.crypt.method if self.crypt.info["V"] < 4 else
+                      self.crypt.method_of(self.crypt.eff if st.dict.get("Type") == "EmbeddedFile" else self.crypt.stmf))
+            if not has_crypt and method != "Identity":
                 if not (st.dict.get("Type") == "Metadata" and not self.crypt.info["encrypt_metadata"]):
                     try:
-                        data = self.crypt.decrypt(data, num or 0, gen or 0)
+                        data = self.crypt.decrypt(data, num or 0, gen or 0, method)
                     except FilterError as ex:
                         info["problem"] = f"decrypt: {ex}"
                         return None
@@ -1401,6 +1434,13 @@ class Doc:
                 elif f == "RunLengthDecode":
                     data = run_length(data)
                 elif f == "Crypt":
+                    # /DecodeParms << /Name /RC4CF >> picks a /CF entry; no name = Identity (data left as is)
+                    if crypt and self.crypt is not None and self.crypt.key is not None:
+                        nm = self.r(parms.get("Name")) if isinstance(parms, dict) else None
+                        m = self.crypt.method_of(nm or "Identity")
+                        if m != "Identity":
+                            data = self.crypt.decrypt(data, num or 0, gen or 0, m)
+                            info["crypt_filter"] = nm
                     continue
                 elif f in IMAGE_FILTERS and stop_at_image:
                     info["image_filter"] = f
@@ -2696,6 +2736,12 @@ class PdfConverter:
             ids = tr.get("ID")
             fid = bytes(ids[0]) if isinstance(ids, list) and ids and isinstance(ids[0], bytes) else b""
             if isinstance(enc, dict):
+                # /CF and its filter dictionaries may be indirect objects (pdf.js issue7665: /CF 7 0 R)
+                cf = doc.r(enc.get("CF"))
+                if isinstance(cf, dict):
+                    enc = dict(enc)
+                    enc["CF"] = {k: ({kk: doc.r(vv) for kk, vv in v.items()} if isinstance(v, dict) else v)
+                                 for k, v in ((k, doc.r(v)) for k, v in cf.items())}
                 try:
                     doc.crypt = Crypt(enc, fid, getattr(opts, "passwords", ()) or ())
                 except Exception as ex:  # noqa: BLE001
