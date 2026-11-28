@@ -162,3 +162,45 @@ def test_detection_does_not_steal():
                 assert pick(fh.read(), p).id not in ("elf", "pe", "sqlite"), p
     assert pick(b"MZ is a text file" + b"x" * 100, "readme.txt").id != "pe"
     assert pick(b"\x7fELF", "a").id == "elf"
+
+
+def test_wix_burn_bundle_containers_manifest_and_payload_names():
+    # tools/gen_burn_sample.py: tiny64.exe + .wixburn section + UX / attached cabinets around a placeholder signature
+    b = load("burn_bundle.exe")
+    r = convert_bytes(b, "burn_bundle.exe")
+    assert r.format_id == "pe" and not r.warnings
+    assert r.summary["wix_burn_bundle"] == {"name": "q0s Sample Bundle", "version": "1.2.3.0", "containers": 2, "packages": 2}
+    wb = r.data["wix_burn"]
+    assert wb["bundle_id"] == "{A2A2A2A2-0B0B-4C4C-8D8D-123456789ABC}" and wb["container_format"] == "cabinet"
+    assert wb["stub_size"] == 4608 and wb["original_signature"]["size"] == 64
+    c0, c1 = wb["containers"]
+    assert (c0["offset"], c0["kind"]) == (4608, "UX container")
+    assert c1["offset"] == wb["original_signature"]["offset"] + 64 and b[c1["offset"]:c1["offset"] + 4] == b"MSCF"
+    ux, att = r.children[c0["child"]], r.children[c1["child"]]
+    names = [(f["name"], f.get("burn_file_path"), f["detected"]) for f in att.data["files"]]
+    assert names == [("a0", "sample.msi", "msi"), ("a1", "docs\\readme.txt", "generic"), ("a2", "data\\prices.csv", "csv")]
+    assert att.children[0].summary["product"] == "q0s Sample Product"
+    assert ux.data["files"][0]["burn_file_path"] == "(Burn manifest)" and ux.data["files"][1]["burn_file_path"] == "q0sBA.txt"
+    m = wb["manifest"]
+    pk = {p["id"]: p for p in m["packages"]}
+    assert pk["SampleMsi"]["product_code"] == "{11111111-2222-3333-4444-555555555555}" and pk["SampleMsi"]["payloads"] == ["sample.msi"]
+    pay = {p["id"]: p for p in m["payloads"]}
+    assert pay["web"]["download_url"].endswith("extra.msi") and pay["sample.msi"]["packages"] == ["SampleMsi"]
+    assert m["registration"]["ProviderKey"] == "q0s.sample" and m["variables"] == 1
+    assert r.summary["overlay_bytes"] == 0 and "overlay" not in r.data
+    md = render(r)
+    assert "WiX Burn bundle" in md and "q0s Sample Bundle" in md and "sample.msi" in md
+
+
+def test_wix_burn_damaged():
+    b = load("burn_bundle.exe")
+    r = convert_bytes(b[:-1500], "cut.exe")  # attached container cut short
+    assert any("container 1 truncated" in w for w in r.warnings) and r.data["wix_burn"]["containers"][1]["size"] < 2909
+    bad = bytearray(b)
+    i = bad.index(struct.pack("<I", 0x00F14300))
+    bad[i] ^= 0xFF
+    r = convert_bytes(bytes(bad), "bad.exe")
+    assert "wix_burn" not in r.data and any(".wixburn section present" in w for w in r.warnings)
+    assert r.data["overlay"]["length"] > 3000  # everything after the image kept as overlay
+    for cut in range(4096, len(b), 333):
+        convert_bytes(b[:cut], "t.exe")

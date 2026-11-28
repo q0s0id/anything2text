@@ -639,6 +639,102 @@ def pe_resources(pe: _PE, rva, rep, path, opts) -> dict:
     return {"tree": tree, "leaf_count": len(leaves), "version_info": version, "manifest": manifest}
 
 
+def _wix_burn(data, secs, out, rep, path, opts, cov) -> int:
+    """WiX Burn bundle: containers after the stub converted as cabinet children, manifest decoded, payload names
+    attached to the cabinet members. Returns the end offset of the last container (0 when not a Burn bundle)."""
+    from . import wixburn as W
+    from .containers import convert_child
+    sec = next((s for s in secs if s["name"] == ".wixburn" and s["raw_size"]), None)
+    if sec is None:
+        return 0
+    h = W.burn_header(data[sec["raw_pointer"]:sec["raw_pointer"] + sec["raw_size"]])
+    if h is None:
+        rep.warn(".wixburn section present but its header is not valid")
+        return 0
+    out["wix_burn"] = h
+    end, conts, manifest = 0, [], None
+    sig = h.get("original_signature")
+    if sig and sig["offset"] + sig["size"] <= len(data):
+        cov.mark(sig["offset"], sig["size"], "Burn engine original signature")
+        h["original_signature"]["bytes"] = Blob(data[sig["offset"]:sig["offset"] + sig["size"]], sig["offset"],
+                                                "engine's original Authenticode signature (PKCS#7)")
+    for i, off, n in W.container_layout(h, len(data)):
+        c = {"index": i, "kind": "UX container" if i == 0 else "attached container", "offset": off, "size": n}
+        if n < h["container_sizes"][i]:
+            rep.warn(f"Burn container {i} truncated ({n} of {h['container_sizes'][i]} bytes)")
+        body = data[off:off + n]
+        ch = convert_child(body, f"{path}!/burn/{'ux' if i == 0 else f'container{i}'}.cab", opts)
+        c["child"], c["detected"] = len(rep.children), ch.format_id
+        rep.children.append(ch)
+        cov.mark(off, n, f"Burn container {i} (child)")
+        end = max(end, off + n)
+        conts.append((c, ch))
+        if i == 0 and isinstance(ch.data, dict):
+            m = next((f for f in ch.data.get("files", []) if f.get("name") == "0" and "child" in f), None)
+            if m is not None:
+                try:
+                    from .firmware import cab_folder_data, cab_parse
+                    hh, folders, files, cfd = cab_parse(body)
+                    fi = next(f for f in files if f["name"] == "0")
+                    mb = cab_folder_data(body, folders[fi["folder"]], cfd, 64 << 20)[fi["folder_offset"]:fi["folder_offset"] + fi["size"]]
+                    manifest = W.burn_manifest(mb)
+                except Exception as ex:  # noqa: BLE001  a damaged manifest must not lose the containers
+                    rep.warn(f"Burn manifest not decoded: {type(ex).__name__}: {ex}")
+    h["containers"] = [c for c, _ in conts]
+    if manifest:
+        h["manifest"] = manifest
+        by_src = {(p.get("container"), p.get("source_path")): p for p in manifest["payloads"]}
+        attached = [x.get("id") for x in sorted(manifest["containers"], key=lambda x: int(x.get("attachedindex") or 0))]
+        for c, ch in conts:
+            cid = None if c["index"] == 0 else (attached[c["index"] - 1] if c["index"] - 1 < len(attached) else None)
+            redo = None
+            for f in (ch.data.get("files", []) if isinstance(ch.data, dict) else []):
+                if c["index"] == 0 and f.get("name") == "0":
+                    f["burn_file_path"] = "(Burn manifest)"
+                    continue
+                p = by_src.get((cid, f.get("name")))
+                if p is None and c["index"] == 0:
+                    p = next((q for q in manifest["payloads"] if q.get("source_path") == f.get("name") and q.get("packaging") == "embedded"
+                              and not q.get("container")), None)
+                if p is None:
+                    continue
+                f["burn_file_path"], f["burn_payload"] = p["file_path"], p["id"]
+                if "child" not in f or f["child"] >= len(ch.children):
+                    continue
+                if ch.children[f["child"]].format_id == "generic" and "." in (p["file_path"] or "").rsplit("\\", 1)[-1]:
+                    # detected by content only under its container name (a1...): convert again under the real name
+                    try:
+                        from .firmware import cab_folder_data, cab_parse
+                        if redo is None:
+                            hh, folders, files, cfd = cab_parse(data[c["offset"]:c["offset"] + c["size"]])
+                            redo = (folders, cfd, {})
+                        folders, cfd, cache = redo
+                        if f["folder"] not in cache:
+                            cache[f["folder"]] = cab_folder_data(data[c["offset"]:c["offset"] + c["size"]], folders[f["folder"]],
+                                                                 cfd, 64 << 20)
+                        piece = cache[f["folder"]][f["folder_offset"]:f["folder_offset"] + f["size"]]
+                        new = convert_child(piece, f"{ch.source.get('path', path)}!/{p['file_path'].replace(chr(92), '/')}", opts)
+                        if new.format_id != "generic":
+                            ch.children[f["child"]] = new
+                            f["detected"] = new.format_id
+                    except Exception:  # noqa: BLE001  keep the first conversion
+                        pass
+                try:
+                    ch.children[f["child"]].source["burn_file_path"] = p["file_path"]
+                except (IndexError, AttributeError):
+                    pass
+        arp = manifest.get("arp", {})
+        rep.markdown_sections.append(("WiX Burn bundle", table([{"field": k, "value": v} for k, v in (
+            ("bundle_id", h["bundle_id"]), ("name", arp.get("DisplayName")), ("version", arp.get("DisplayVersion")),
+            ("publisher", arp.get("Publisher")), ("containers", len(conts)), ("payloads", len(manifest["payloads"])),
+            ("packages", len(manifest["packages"]))) if v is not None], opts)))
+        rep.markdown_sections.append(("Burn packages", table([{k: p.get(k) for k in ("type", "id", "product_code", "version",
+                                                                                   "install_condition")} for p in manifest["packages"]], opts)))
+        rep.markdown_sections.append(("Burn payloads", table([{k: p.get(k) for k in ("id", "file_path", "size", "source_path",
+                                                                                   "container", "packaging")} for p in manifest["payloads"]], opts)))
+    return end
+
+
 def convert_pe(data: bytes, path: str, opts, rep: Report) -> None:
     cov = Coverage(len(data))
     out: dict = {}
@@ -799,6 +895,14 @@ def convert_pe(data: bytes, path: str, opts, rep: Report) -> None:
     overlay_start = end_img
     if has("SECURITY") and dd["SECURITY"]["rva"] == end_img:  # signature directly after the image is not overlay
         overlay_start = end_img + dd["SECURITY"]["size"]
+    burn_end = _wix_burn(data, secs, out, rep, path, opts, cov)
+    if burn_end:
+        overlay_start = max(overlay_start, burn_end)
+    if has("SECURITY"):  # only zero padding + the certificate table left: no overlay
+        co, cs = dd["SECURITY"]["rva"], dd["SECURITY"]["size"]
+        if overlay_start <= co and co + cs >= len(data) and not data[overlay_start:co].strip(b"\0"):
+            cov.mark(overlay_start, co - overlay_start, "padding before the certificate table")
+            overlay_start = len(data)
     if overlay_start < len(data):
         ov = data[overlay_start:]
         info = {"offset": overlay_start, "length": len(ov), "sha256": _sha(ov)}
@@ -829,6 +933,12 @@ def convert_pe(data: bytes, path: str, opts, rep: Report) -> None:
         "rich_header": bool(rich and rich.get("entries")), "overlay_bytes": len(data) - overlay_start if overlay_start < len(data) else 0,
         "checksum_ok": opt["checksum"] in (0, opt["checksum_computed"]), "valid_pe": True,
     }
+    wb = out.get("wix_burn")
+    if wb:
+        arp = (wb.get("manifest") or {}).get("arp", {})
+        rep.summary["wix_burn_bundle"] = {"name": arp.get("DisplayName"), "version": arp.get("DisplayVersion"),
+                                          "containers": len(wb.get("containers", [])),
+                                          "packages": len((wb.get("manifest") or {}).get("packages", []))}
     rep.markdown_sections.append(("Sections", table([{k: s.get(k) for k in ("name", "virtual_address", "virtual_size", "raw_pointer", "raw_size", "characteristics_raw")} for s in secs], opts)))
     if out.get("imports"):
         rep.markdown_sections.append(("Imports", table([{"dll": d["dll"], "function": f.get("name") or f"#{f.get('ordinal')}"} for d in out["imports"] for f in d["functions"]], opts)))
