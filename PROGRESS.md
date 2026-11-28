@@ -4,6 +4,10 @@ Last updated: 2026-11-28 18:01 MSK (latest: **Deflate64 decoded (ZIP method 9, 7
 
 ## Done
 
+- Tiled TIFF verified (2026-11-28 19:44–19:50 MSK, commit 0beca01; suite 1392 passed, 3 skipped): tools/gen_tiff_samples.py now builds
+  tiled TIFFs by hand (Pillow writes no tiles; tifffile not installed): tiled_rgb_deflate_pred.tif (37x23 RGB, 16x16 tiles,
+  partial edge tiles, Deflate + predictor 2) and tiled_gray_raw.tif (40x33 gray, uncompressed); tests/test_tiff.py::test_tiled
+  checks the Tile* tags and that decoded pixels equal Pillow's (the tile path needed no fix). Full suite before: 1387 passed, 3 skipped.
 - TIFF / BigTIFF / DNG (2026-11-28 19:25–19:35 MSK, commit a805a23; suite 1387 passed, 3 skipped): new
   src/a2t/formats/tiff.py (`tiff` converter; TIFF used to fall to generic). Classic + BigTIFF headers, the whole IFD
   chain (pages), SubIFDs (330), Exif / GPS / Interop IFDs, every tag with its name (baseline, Exif, DNG tables) and
@@ -1053,7 +1057,7 @@ Last updated: 2026-11-28 18:01 MSK (latest: **Deflate64 decoded (ZIP method 9, 7
 
 | format | status | verified by |
 |---|---|---|
-| TIFF / BigTIFF / DNG (.tif/.tiff/.dng/.btf + TIFF-based raws by extension) | new 2026-11-28 19:35 MSK (src/a2t/formats/tiff.py): all IFDs + SubIFDs + Exif/GPS/Interop, named typed tags; 1/8-bit gray, RGB(A), palette strips/tiles (none/LZW/Deflate/PackBits, predictor 2) → PNG children | 12 Pillow/libtiff samples, pixels identical to Pillow (tiles not verified: Pillow writes none) |
+| TIFF / BigTIFF / DNG (.tif/.tiff/.dng/.btf + TIFF-based raws by extension) | new 2026-11-28 19:35 MSK (src/a2t/formats/tiff.py): all IFDs + SubIFDs + Exif/GPS/Interop, named typed tags; 1/8-bit gray, RGB(A), palette strips/tiles (none/LZW/Deflate/PackBits, predictor 2) → PNG children | 12 Pillow/libtiff samples + 2 hand-built tiled samples, pixels identical to Pillow (tiles verified 2026-11-28) |
 | 7-Zip (.7z, .7z.001 + volumes, carved) | new 2026-11-28 17:25 MSK (src/a2t/formats/sevenzip.py): full header (plain / packed / 7zAES), coder graphs, LZMA / LZMA2 / BCJ family / Delta / ARM64 / BCJ2 / Deflate / Deflate64 (since 18:02 MSK) / BZip2 / zstd / Brotli / 7zAES decoded, every file a child with CRC32; PPMd listed, raw | 14 samples + 9 built archives + a 39 MB -mx9 tree identical to `7z x` (tools/crosscheck_7z.py) |
 | ZIP encryption (ZipCrypto, WinZip AES) | new 2026-11-28 17:31 MSK (src/a2t/zipcrypt.py): decrypted with --password, status per entry; strong encryption unsupported | 5 samples from 7-Zip 25.01 identical to `7z x` + hand-built streamed / AE-1 cases |
 | RAR (.rar, .rNN, .partN.rar, SFX overlay) | new 2026-11-28 17:40 MSK (src/a2t/formats/rar.py, src/a2t/rar5unpack.py): RAR 4 + RAR 5 headers fully listed; stored + RAR 5 compressed members decoded (solid, AES, volumes); RAR 4 compressed / RAR 3.x AES / RAR 7 algorithm listed, raw | listings vs `7z l` on libarchive fixtures (tools/crosscheck_rar.py); decoded data by CRC32 / BLAKE2sp (local 7z lacks the RAR codec) |
@@ -1397,7 +1401,7 @@ glTF only count-checked (keyframe values not compared); no real ODF, OBJ/MTL or 
 - FLP: PyFLP can build models for only 2 box samples (FL 20.8.4.flp, multi-channel.flp); PyFLP drops plugins from insert slots it cannot attribute (a2t keeps them: 2 inserts in FL 20.8.4.flp) and normalises bool bytes (0x03 -> 0x01; a2t keeps the file byte).
 
 ## Prioritized TODO (next sessions)
-- (TIFF, 2026-11-28 19:35 MSK) next: a tiled sample (tifffile / tiffcp -t) to verify the tile path; 16-bit / float
+- (TIFF, 2026-11-28 19:35 MSK) next (tiled path verified 2026-11-28 19:50 MSK): 16-bit / float
   samples, planar configuration 2, CMYK / YCbCr / CIELab, JPEG-in-TIFF (7) and DNG lossless JPEG (CFA raws → stats of
   the mosaic), CCITT G3/G4 fax, zstd / WebP compression; MakerNote decoding (Nikon / Canon / Sony); real camera DNG /
   NEF / CR2 cross-check vs exiftool / rawpy; carve TIFF inside unknown binaries.
