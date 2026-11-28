@@ -4,6 +4,14 @@ Last updated: 2026-11-28 18:01 MSK (latest: **Deflate64 decoded (ZIP method 9, 7
 
 ## Done
 
+- TIFF / BigTIFF / DNG (2026-11-28 19:25–19:35 MSK, commit a805a23; suite 1387 passed, 3 skipped): new
+  src/a2t/formats/tiff.py (`tiff` converter; TIFF used to fall to generic). Classic + BigTIFF headers, the whole IFD
+  chain (pages), SubIFDs (330), Exif / GPS / Interop IFDs, every tag with its name (baseline, Exif, DNG tables) and
+  typed value (all 18 field types; long arrays capped at 64 shown values), compression / photometric meanings, XMP as
+  text, DNG version + UniqueCameraModel in the summary. Strips and tiles of 1-bit bilevel and 8-bit gray(+alpha), RGB(A)
+  and palette images decoded (none / LZW / Deflate / PackBits, horizontal predictor 2) → pixel stats + PNG children.
+  12 samples from Pillow + libtiff (tools/gen_tiff_samples.py), decoded pixels identical to Pillow's RGBA on every page
+  (tests/test_tiff.py, 26 tests).
 - Deflate64 (2026-11-28 17:55–18:01 MSK, commit 2c2436e; suite 1325 passed, 5 skipped): new src/a2t/inflate64.py,
   pure-Python Deflate64 decoder (64 KiB window, length code 285 = base 3 + 16 extra bits, distance codes 30 / 31),
   wired into ZIP method 9 (budget-capped like Deflate) and 7z method 040109. Verification: tests/samples/deflate64
@@ -1045,6 +1053,7 @@ Last updated: 2026-11-28 18:01 MSK (latest: **Deflate64 decoded (ZIP method 9, 7
 
 | format | status | verified by |
 |---|---|---|
+| TIFF / BigTIFF / DNG (.tif/.tiff/.dng/.btf + TIFF-based raws by extension) | new 2026-11-28 19:35 MSK (src/a2t/formats/tiff.py): all IFDs + SubIFDs + Exif/GPS/Interop, named typed tags; 1/8-bit gray, RGB(A), palette strips/tiles (none/LZW/Deflate/PackBits, predictor 2) → PNG children | 12 Pillow/libtiff samples, pixels identical to Pillow (tiles not verified: Pillow writes none) |
 | 7-Zip (.7z, .7z.001 + volumes, carved) | new 2026-11-28 17:25 MSK (src/a2t/formats/sevenzip.py): full header (plain / packed / 7zAES), coder graphs, LZMA / LZMA2 / BCJ family / Delta / ARM64 / BCJ2 / Deflate / Deflate64 (since 18:02 MSK) / BZip2 / zstd / Brotli / 7zAES decoded, every file a child with CRC32; PPMd listed, raw | 14 samples + 9 built archives + a 39 MB -mx9 tree identical to `7z x` (tools/crosscheck_7z.py) |
 | ZIP encryption (ZipCrypto, WinZip AES) | new 2026-11-28 17:31 MSK (src/a2t/zipcrypt.py): decrypted with --password, status per entry; strong encryption unsupported | 5 samples from 7-Zip 25.01 identical to `7z x` + hand-built streamed / AE-1 cases |
 | RAR (.rar, .rNN, .partN.rar, SFX overlay) | new 2026-11-28 17:40 MSK (src/a2t/formats/rar.py, src/a2t/rar5unpack.py): RAR 4 + RAR 5 headers fully listed; stored + RAR 5 compressed members decoded (solid, AES, volumes); RAR 4 compressed / RAR 3.x AES / RAR 7 algorithm listed, raw | listings vs `7z l` on libarchive fixtures (tools/crosscheck_rar.py); decoded data by CRC32 / BLAKE2sp (local 7z lacks the RAR codec) |
@@ -1388,6 +1397,10 @@ glTF only count-checked (keyframe values not compared); no real ODF, OBJ/MTL or 
 - FLP: PyFLP can build models for only 2 box samples (FL 20.8.4.flp, multi-channel.flp); PyFLP drops plugins from insert slots it cannot attribute (a2t keeps them: 2 inserts in FL 20.8.4.flp) and normalises bool bytes (0x03 -> 0x01; a2t keeps the file byte).
 
 ## Prioritized TODO (next sessions)
+- (TIFF, 2026-11-28 19:35 MSK) next: a tiled sample (tifffile / tiffcp -t) to verify the tile path; 16-bit / float
+  samples, planar configuration 2, CMYK / YCbCr / CIELab, JPEG-in-TIFF (7) and DNG lossless JPEG (CFA raws → stats of
+  the mosaic), CCITT G3/G4 fax, zstd / WebP compression; MakerNote decoding (Nikon / Canon / Sony); real camera DNG /
+  NEF / CR2 cross-check vs exiftool / rawpy; carve TIFF inside unknown binaries.
 - (Archives, 2026-11-28 17:58 MSK; 7z / encrypted ZIP / RAR done this session) next: RAR 1.5 – 4.x decompression
   (RAR 2.9 LZ + PPMd H + VM standard filters; RAR 1.5 / 2.0 older codecs) — the remaining big gap for RAR; RAR 3.x / 4.x
   AES-128 (encrypted members + encrypted headers, SHA-1 key schedule 2^18) with --password; RAR 7 large-dictionary
