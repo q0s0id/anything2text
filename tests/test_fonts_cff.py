@@ -114,3 +114,12 @@ def test_crosscheck_tool_on_samples():
     if "No module named" in r.stderr:
         pytest.skip("fontTools not installed in the dev venv")
     assert r.returncode == 0 and "OK 4 CFF fonts" in r.stdout, r.stdout + r.stderr
+
+
+def test_short_rlinecurve_rcurveline_are_charstring_errors():
+    # fuzz find (p052_subset.otf, inflated length): rlinecurve with < 6 trailing arguments called _curve with too few
+    # arguments -> TypeError escaped the per-glyph error handling and the whole font fell back to generic
+    from a2t.formats import fonts_cff as C
+    for cs, op in ((bytes([139, 139, 21, 140, 141, 142, 25, 14]), "rlinecurve"), (bytes([139, 139, 21, 140, 24, 14]), "rcurveline")):
+        with pytest.raises(C.CFFError, match=op):
+            C.interpret(cs, [], [], 0, 500)

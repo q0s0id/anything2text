@@ -354,11 +354,15 @@ class _T2:
                 k = 0
                 while len(st) - k >= 8:
                     self._curve(*st[k:k + 6]); k += 6
+                if len(st) - k < 2:
+                    raise CFFError(f"rcurveline: {len(st)} arguments, no closing line")
                 self._line(st[k], st[k + 1])
             elif b0 == 25:
                 k = 0
                 while len(st) - k >= 8:
                     self._line(st[k], st[k + 1]); k += 2
+                if len(st) - k < 6:
+                    raise CFFError(f"rlinecurve: {len(st)} arguments, no closing curve")
                 self._curve(*st[k:k + 6])
             elif b0 == 26:
                 a = st[:]
