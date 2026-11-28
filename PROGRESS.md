@@ -1,8 +1,67 @@
 # anything2text — progress log
 
-Last updated: 2026-11-28 08:40 MSK (latest: **clean-room pure-Python LZO1X decoder (a2t.lzo) — SquashFS LZO images fully decoded, new lzop (.lzo/.tzo) converter with checksums, lzop carving; liblzo2 / lzop cross-check 0 mismatches**; suite 1087 passed, 2 skipped)
+Last updated: 2026-11-28 09:35 MSK (latest: **new MSI (Windows Installer), CHM (Compiled HTML Help), BMP/DIB and ICO/CUR converters + clean-room LZX decoder — CAB LZX folders decoded, CAB checksums verified, LZ4 legacy frames, registry order fix; real Python-docs / PuTTY / 7-Zip CHMs and a real LZX:21 cabinet byte-identical to chmlib / cabextract, real 7-Zip + PuTTY MSIs identical to msidump**; suite 1166 passed, 2 skipped)
 
 ## Done
+
+- MSI + BMP/DIB + ICO/CUR (2026-11-28 09:25–09:35 MSK, same session; suite 1166 passed, 2 skipped), commits 8f31b55, d612f7a:
+  **new `msi` converter** (`src/a2t/formats/msi.py`, .msi/.msm/.msp/.mst/.pcp + any OLE2 file whose root holds the
+  encoded `!_StringPool` stream — the generic OLE2 converter delegates): stream-name decoding (0x3800–0x4840 base-64
+  packing, `!` table prefix), `_StringPool`/`_StringData` (codepage, refcounts, long-string entries, 3-byte string refs),
+  `_Tables` + `_Columns` schema (IDT type strings s72/L255/i2/I4/v0, keys, nullable, localizable), every table decoded
+  column-major (i2 +0x8000 / i4 ^0x80000000 encodings, NULLs, binary columns resolved to `Table.key` streams), summary
+  information, Property table, install paths from File → Component → Directory (short|long names, `.`/`SourceDir`),
+  features / custom actions / registry / shortcuts / services / upgrades / launch conditions as Markdown tables;
+  embedded cabinets (Media `#name`, MergeModule.CABinet; LZX decoded by a2t.lzx) as children with every member tagged
+  with its install path, Binary / Icon / MsiDigitalCertificate streams as children, `\x05DigitalSignature` Authenticode
+  summarised (signer matched by issuer+serial, certificates, indirect data); sub-storages (embedded transforms) listed +
+  warned. Verified with msitools: msibuild-generated sample (tools/gen_msi_samples.py) and the real 7-Zip 24.08 x64 MSI
+  (30 tables, 950 rows, LZX:21 cabinet) + PuTTY 0.85 MSI (37 tables, 896 rows) — every table, type, row and stream equal
+  to `msidump` (tools/crosscheck_msi.py; 0 mismatches). **New `bmp` + `ico` converters** (`src/a2t/formats/bmpico.py`):
+  BITMAPFILEHEADER + every DIB header (CORE / INFO / V2 / V3 / V4 colour space / V5 ICC profile), palettes, pixels for
+  1/2/4/8/16/24/32 bpp, BI_RGB / BI_BITFIELDS / BI_ALPHABITFIELDS / RLE8 / RLE4 (deltas, absolute runs), top-down;
+  BI_JPEG/BI_PNG payload as a child; stats + ASCII preview; pixel array kept as a blob. ICO/CUR: directory (sizes, bit
+  counts, cursor hotspots), every image as a lossless PNG child (DIB XOR bitmap + AND mask or 32-bpp alpha; PNG entries
+  passed through), raw DIB bytes kept. Verified: Pillow-written samples (tools/gen_bmp_samples.py) + hand-built CORE /
+  4-bpp / 565 / 555 / top-down / V5-alpha / RLE8 / RLE4 / palette-icon-with-AND-mask variants, every pixel equal to
+  Pillow's decoder (tests/test_bmpico.py).
+- CHM + LZX + CAB checksums + LZ4 legacy + registry order (2026-11-28 08:48–09:25 MSK, first part of the session ending 09:35 MSK; suite 1166 passed, 2 skipped),
+  commits c318980, 00a59ee, 1598f32, 0640f22, b358a39, d402126:
+  `src/a2t/lzx.py` (new, stdlib, clean-room — from Microsoft's published LZX descriptions (Cabinet SDK LZX text,
+  [MS-PATCH] LZX DELTA); no libmspack / cabextract / 7-Zip / Wine code): 16-bit LE word MSB-first bitstream (decoded
+  through a word-swapped copy + 16-bit-indexed canonical Huffman tables), E8 header, verbatim / aligned-offset /
+  uncompressed blocks (24-bit sizes, R0–R2 stored, odd pad byte), pretree-delta main / length trees (codes 17/18/19),
+  position slots for windows 2^15..2^25, repeated offsets, 32 KiB frames + 16-bit realignment, E8 call translation
+  undone on an output copy (frames < 32768, > 10 bytes), CHM resets, optional per-frame input-offset check (CHM reset
+  table), last match may overrun the declared end (compilers encode whole frames; seen in 7-Zip's CHM), everything
+  bounds-checked (LzxError); ~5 MB/s on real data. CAB: LZX folders decompressed (CFDATA blocks joined, window from the
+  folder type) → per-file children; CFDATA checksums verified for every folder (stored / MSZIP / LZX / Quantum) with
+  counts + warning. **New `chm` converter** (`src/a2t/formats/chm.py`, .chm/.chw/.chi/.its): ITSF v2/v3 header (LCID,
+  GUIDs, header section 0 file size, content offset), ITSP header, every PMGL chunk (ENCINT entries; PMGI skipped),
+  section 0 + MSCompressed (LZXC control data v1/v2, reset table, decoded one reset span at a time with frame offsets
+  verified: a damaged span is zero-filled + warned, affected files flagged, the rest intact; libmspack's
+  interval/32K and chmlib's interval/(window/2)*cache readings both tried when they differ), #SYSTEM (title, default
+  topic, contents/index file, compiler, LCID/DBCS/FTS flags, font, window, ...), ::DataSpace NameList / SpanInfo /
+  Transform list, #TOPICS + #URLTBL + #URLSTR + #STRINGS topic table, .hhc contents tree (nested, site properties) and
+  .hhk keyword index → data + Markdown "Contents"/"Index" sections; every user file converted as a child, pages in TOC
+  order first; undecoded internal files (#IDXHDR, #WINDOWS, $FIftiMain, $WW*, $OBJINST) kept as blobs; CHM carving
+  signature (ITSF v2/v3 + ITSP + file size). Verification: real CHMs (Python 3.10.11 docs, HHA 4.74, 50.7 MB
+  section, 555 files; PuTTY manual, halibut's own LZX encoder, 554 files; 7-Zip 24.08 help, 94 files) byte-identical
+  to chmlib `extract_chmLib` (tools/crosscheck_chm.py); converter on the Python docs: 16 s, 540 children, 4171 TOC +
+  14996 index entries. LZX test encoder `tools/lzx_encode.py` (greedy hash-chain, all block types, E8, resets, CAB
+  writer with checksums) verified by libmspack `cabextract` on 30 generated cabinets + a real 7-Zip MSI cabinet
+  (LZX:21, 106 files, 178/178 checksums) — tools/crosscheck_lzx.py; samples tests/samples/chm/ (gen_chm_samples.py:
+  v3 multi-chunk + PMGI, v2 with the chmlib-style reset interval, LZX cabinet). LZ4 legacy frames (02 21 4C 18; `lz4
+  -l`, kernel/initramfs): decoder (independent 8 MiB blocks, concatenated frames, kernel trailing size word checked),
+  compressed-converter branch, carving signature (block walk + first block decoded); samples from the reference lz4
+  1.10 CLI; LZ4 overlapping matches now chunk-copied. uImage comp=lzo payload child named .lzo (lzop child, decoded).
+  **Bug fixed**: converter order (sniff tie-breaks) depended on import order — a test/plugin importing
+  `a2t.formats.containers` early put `zip` ahead of `office` (fake.docx lost its "no Word part" warning); registry now
+  restores FORMAT_MODULES order after loading (tests/test_registry_order.py). Tests: test_lzx.py (roundtrips over 5
+  configs x 5 inputs, E8, resets, frame-offset check, errors, fuzz, CAB LZX + checksums), test_chm.py (sample, TOC
+  order, v2 fallback, damaged span isolation, truncation, fuzz, carving, chmlib cross-check when installed),
+  test_lz4_legacy.py, test_registry_order.py. Reference tools used from /tmp (cabextract 1.11 + libmspack, chmlib
+  0.40 extract_chmLib, lz4 1.10 — Debian debs unpacked, not installed); the crosscheck tests skip without them.
 
 - LZO1X + lzop (2026-11-28 08:10–08:40 MSK session; suite 1087 passed, 2 skipped), commit 775bf1b:
   `src/a2t/lzo.py` (new, stdlib, clean-room — written from the documented LZO1X stream format in the Linux kernel's
@@ -740,6 +799,9 @@ Last updated: 2026-11-28 08:40 MSK (latest: **clean-room pure-Python LZO1X decod
 | TNEF winmail.dat / application/ms-tnef | new 2026-11-26 10:45 MSK: attributes + checksums, envelope, recipients, MAPI props (named/MV), plain/HTML/LZFu-RTF bodies, attachments as children, embedded messages; EML hook | tnefparse on 5 POI hmef files + own sample: identical; fuzz |
 | RTF | new 2026-11-26 07:52 MSK: text/formatting/headings/lists/tables, codepages, info/fonts/colors/styles, footnotes, fields/links, pictures + OLE objects as children, HTML de-encapsulation | striprtf / rtfobj / RTFDE cross-check (samples + 200 generated), fuzz |
 | EPUB 2/3 | new 2026-11-26 07:52 MSK: metadata/refines, manifest/spine/guide, nav + NCX toc/landmarks/page-list, chapters → markdown, font de-obfuscation, parts as children | EbookLib (+ html2text) cross-check, fuzz |
+| MSI (.msi/.msm/.msp/.mst/.pcp + sniffed OLE2) | new 2026-11-28 09:35 MSK (src/a2t/formats/msi.py): string pool, schema, every table, summary info, properties, install paths, embedded cabinets (LZX) + Binary/Icon streams as children, Authenticode summary | real 7-Zip 24.08 + PuTTY 0.85 MSIs: 67 tables / 1846 rows / all streams equal to msitools msidump; msibuild sample |
+| CHM (.chm/.chw/.chi/.its + carved) | new 2026-11-28 09:25 MSK (src/a2t/formats/chm.py + src/a2t/lzx.py): ITSF/ITSP headers, PMGL directory, section 0 + LZX section per reset span (damage isolated), #SYSTEM, topic table, .hhc TOC tree, .hhk index, ::DataSpace tables; pages/images as children in TOC order | real Python 3.10 docs (HHA 4.74), PuTTY (halibut), 7-Zip help: 1203 files byte-identical to chmlib; synthetic v2/v3 samples |
+| BMP/DIB + ICO/CUR | new 2026-11-28 09:35 MSK (src/a2t/formats/bmpico.py): all DIB headers, 1–32 bpp, bit fields, RLE8/RLE4, palettes, ICC; icons/cursors → PNG children | every pixel equal to Pillow on Pillow-written + hand-built variants; no real-world corpus run |
 | HTML/XHTML (standalone) | new 2026-11-26 07:52 MSK: markdown + title/meta/links/images/tables/scripts/styles/forms inventories, charset detection, data: URIs as children | html2text comparison via the EPUB cross-check, fuzz |
 | Office: DOCX/XLSX/PPTX (+m/x template variants), ODT/ODS/ODP | new 2026-11-26 05:55 MSK (09:35 MSK: password-protected OOXML decrypted — ECMA-376 Standard/Agile; `ooxml-encrypted` report when locked): DOCX paragraphs/styles/headings/lists/runs/links/tables/headers-footers/notes/comments/tracked changes/images/charts/properties; XLSX sheets (hidden), shared strings, number formats + dates, formulas (shared translated) + cached values, merged, names, comments, charts; PPTX slides in order, layouts/masters, text/tables/pictures/media/charts, notes; ODF text/sheets/slides on the same model; all parts kept (raw or child) | synthetic samples (tools/gen_office_samples.py) + library-made files cross-checked with python-docx/openpyxl/python-pptx (tools/crosscheck_office.py, all match); LibreOffice-converted ODF checked by hand; fuzz 1134 runs clean; no real-world Office files yet |
 | Aseprite (.ase .aseprite) | new 2026-11-26 06:27 MSK: header, frames+durations, layer tree/blend/opacity/visibility/tilemap, cels (linked, zlib pixels -> stats + ASCII previews), tags, palettes, user data, slices (9-patch/pivot), tilesets, colour profile, frame-1 composite | synthetic samples (tools/gen_art_samples.py) to the published spec; fuzz clean; no real Aseprite files or aseprite CLI cross-check yet |
@@ -780,7 +842,7 @@ Last updated: 2026-11-28 08:40 MSK (latest: **clean-room pure-Python LZO1X decod
 | udf (.iso/.udf) | src/a2t/formats/udf.py (ECMA-167 / OSTA UDF). Volume recognition sequence (BEA01/NSR02/NSR03/TEA01), AVDP at 256 + backup anchors, main + reserve VDS and integrity sequence with tag checksum and CRC-CCITT checks, PVD/IUVD/PD/LVD/USD, partition maps (type 1; type 2 identified), File Set Descriptor, File Entry / Extended File Entry (short/long/embedded allocation descriptors, perms as rwx, uid/gid, links, times), FIDs, CS0 (8/16-bit) names; files become child reports. Used standalone for UDF-only discs and inside iso9660 for bridge discs | bridge image + synthesized UDF-only image (recognition sequence moved to sector 16); damaged anchor keeps raw bytes; 1500-variant fuzz: 0 crashes |
 | psp: sfo / pbp / psp-prx / psar / cso (+ UMD summary in iso9660) | src/a2t/formats/psp.py. PARAM.SFO: header (version, table offsets), index entries (key offset, fmt utf8/utf8-S/int32, len, max_len, data offset), keys, values, padding (zero count or kept blob), key-table padding, sort/alignment/overlap/bounds checks, known keys explained (CATEGORY, DISC_ID product code -> media/licensing/region/kind, PSP_SYSTEM_VER, REGION, PARENTAL_LEVEL, ATTRIBUTE bits with PS3-wiki names, TITLE_n languages, savedata keys). PBP: header + 8 section offsets (monotonic/bounds checks with field offsets), each section a child (SFO, PNG, ELF, ~PSP, PSAR), plain-ELF DATA.PSP sceModuleInfo. ~PSP: all 0x150 header fields (PPSSPP PSP_Header layout), payload kept raw. DATA.PSAR: PSISOIMG/PSTITLEIMG disc ids, 32-byte block index, stored/deflate 0x9300 blocks inflated, raw 2352 disc image -> iso9660 child, STARTDAT PNG; NPUMDIMG recognised. CSO v0/v1/v2 + ZSO: header, index (shift, flag bit, v2 rules, monotonic, bounds, trailing bytes), per-block deflate/LZ4 (lz4 module or pure-Python decoder), alignment padding accounted, decompressed sha256, ISO child (temp file + mmap above 256 MiB, not decompressed above 8 GiB). UMD: detected by system id PSP GAME / UMD_DATA.BIN / PSP_GAME/; summary (title, disc id, version, category, region, firmware, parental level), UMD_DATA.BIN fields, SFO vs UMD id check, PSP layout with roles (BOOT.BIN zero-filled flag) | tests/test_psp.py (14) on tools/gen_psp_samples.py output: pycdlib PSP ISO; CSO v1 (shift 0 and 2), CSO v2 (deflate + LZ4), ZSO written by our own writers following maxcso's README_CSO.md, LZ4 compressor cross-checked with the lz4 module; decompressed == original ISO for all four (both lz4-module and pure-Python paths); homebrew / NPUMDIMG / PS1-classic PBPs (PS1 built on the fly from tests/samples/iso/plain.iso as MODE2 raw sectors); damaged variants (truncation, bad offsets, corrupt blocks, v2 rule violations) reported with offsets; ~300-variant fuzz (SFO 150, CSO/ZSO 75, PBP 80): 0 crashes |
 
-| cpio / CAB / DTB / SquashFS / LZ4 frame | new 2026-11-26 14:36 MSK: cpio newc/crc/odc/binary members + children; CAB stored + MSZIP → children (LZX/Quantum listed); DTB tree + DTS; SquashFS 4 superblock (full SquashFS row below); LZ4 frames decompressed (pure Python) | synthetic samples; cabarchive / fdt / python-lz4 cross-checks; no real firmware image, no cpio reference tool on the box |
+| cpio / CAB / DTB / SquashFS / LZ4 frame | new 2026-11-26 14:36 MSK: cpio newc/crc/odc/binary members + children; CAB stored + MSZIP + LZX (since 2026-11-28 09:25 MSK, clean-room a2t.lzx; CFDATA checksums verified) → children (Quantum listed); LZ4 legacy frames decoded + carved (2026-11-28); DTB tree + DTS; SquashFS 4 superblock (full SquashFS row below); LZ4 frames decompressed (pure Python) | synthetic samples; cabarchive / fdt / python-lz4 cross-checks; LZX: cabextract on 30 generated + 1 real (7-Zip MSI, LZX:21) cabinet byte-identical; LZ4 legacy samples from the lz4 1.10 CLI; no real firmware image, no cpio reference tool on the box |
 | SquashFS 4 (.squashfs/.sqsh/.sfs/.snap + carved) | updated 2026-11-28 08:40 MSK (src/a2t/formats/squashfs_fs.py): all tables (inode — 14 basic/extended types, directory + indexes, id, fragment, export, xattr, compressor options), full file tree (path, mode, uid/gid, mtime, size, symlink target, devices, nlink, hard links, xattrs) and file data (blocks, sparse, fragments) → children; gzip / xz / lzma / lz4 / zstd / lzo decoded (LZO via the clean-room a2t.lzo) | mksquashfs 4.6.1 samples (all compressors incl. lzo1x_999) + 400 random images (LZO included) vs unsquashfs (listing + extraction) and PySquashfsImage: 0 mismatches / 48 036 files; truncation + bit-flip fuzz: 0 crashes; no real firmware image yet |
 | lzop (.lzo/.tzo + carved) | new 2026-11-28 08:40 MSK (src/a2t/formats/lzop.py + src/a2t/lzo.py): header (version, method, level, flags, OS, mode, mtime, name, header/extra-field checksums), blocks (stored / LZO1X, adler32 + crc32 verified), concatenated members, payload → child; carving signature | lzop 1.04 samples + stored-block writer; crosscheck_lzo.py vs liblzo2 (ctypes, all lzo1x_1* + 999 levels) 500 streams / 178 MB and 50 lzop CLI files: 0 mismatches; truncation + bit-flip fuzz |
 
@@ -875,9 +937,22 @@ glTF only count-checked (keyframe values not compared); no real ODF, OBJ/MTL or 
   LZO1/LZO1A/LZO2A/LZO1Z… variants not decoded; lzop NRV / zlib methods and the F_H_FILTER filter not reversed (warned); no
   real-world .lzo corpus, python-lzo did not build in the dev venv (liblzo2 via ctypes + lzop CLI used instead); decoder
   is pure Python (~3–4 MB/s), so a 128 MiB lzop payload takes ~40 s; u-boot uImage LZO payloads and UBIFS/JFFS2 LZO not
-  wired to the decoder yet. CAB: LZX and Quantum folders not decompressed (raw), checksums not verified, multi-cabinet spanning files not joined.
+  wired to the decoder yet (uImage comp=lzo done 2026-11-28 09:25 MSK). CAB: (LZX + checksums done 2026-11-28 09:25 MSK) Quantum folders not decompressed (raw), multi-cabinet spanning files not joined, LZX only up to 2^21 windows in CAB (decoder handles 2^25: LZX DELTA / WIM framing not wired).
   cpio: no reference tool here (only own samples); hard links not resolved. lzma-alone carving only for default properties
-  (0x5D) and power-of-two dictionaries 64 KB–64 MB; LZ4 legacy frames (0x184C2102) not carved/decoded. No real firmware corpus.
+  (0x5D) and power-of-two dictionaries 64 KB–64 MB; (LZ4 legacy frames decoded + carved since 2026-11-28 09:25 MSK; legacy carving needs a decodable first block ≥ 64 bytes). No real firmware corpus.
+  MSI (2026-11-28 09:35 MSK): patches (.msp) and transforms (.mst) only get their tables / streams — the transform
+  delta encoding is not applied to a base database and patch sub-storages are listed, not decoded; `_Validation`
+  ranges not checked; sample text is ASCII only (msitools' msibuild mangles non-ASCII IDT text), codepage decoding
+  covered by a unit test only; no MSI with 3-byte string refs from the wild seen yet.
+  BMP/ICO (2026-11-28 09:35 MSK): CMYK / OS/2 2.x Huffman-1D and RLE24 bitmaps not decoded (header only); ICO DIB pixels
+  whose AND bit is set over a non-black colour ("invert screen") become transparent in the PNG child (raw DIB kept);
+  animated cursors (.ani RIFF) not handled; no real-world BMP/ICO corpus run.
+  CHM (2026-11-28 09:25 MSK): PMGI index chunks skipped (all PMGL chunks are walked instead); #WINDOWS, #IDXHDR, #TOCIDX
+  (binary TOC), $FIftiMain (full-text index), $WWKeywordLinks / $WWAssociativeLinks B-trees, $OBJINST kept raw, not decoded;
+  .chw / .chi companion files only as plain ITSF; ITSS-in-other-containers (.lit e-books, .its in MHT) not handled; which
+  reset-interval reading is right for windows other than 64 KiB is unresolved (both tried; no real non-64K file seen);
+  LZX decoding is pure Python (~5 MB/s; Python docs CHM 16 s end to end); Transform/List is truncated to 38 bytes in real
+  files (reported as found). Real CHMs used came from public downloads (python.org, PuTTY, 7-Zip) into /tmp, not committed.
 
 - BC6H / ATC / PVRTC / Sprite / skinning (2026-11-26 13:45 MSK): BC6H is clamped to [0,1] for the PNG (no tone mapping, no EXR/HDR output; the HDR range is only reported); ASTC HDR (66–71) still raw; PVRTC2 (PVRTC v2) not supported and PVRTC1 with non-power-of-two block grids is kept raw; no real BC6H / ATC / PVRTC Unity texture in the corpus (verification on random/encoded blocks only). Sprites: tight-packed tight meshes are masked by their UV triangles rather than re-rendered through the vertex mesh like UnityPy's full re-render path (UnityPy zeroes RGB of transparent texels there; we keep them); SpriteAtlas variants (is_variant, scaled copies), secondary textures and `downscaleMultiplier` are not applied; sprites whose texture lives in another file get only an `image_note`; the synthetic tt_mesh `icon` sprite has UVs inconsistent with its rotate_90 flag and is excluded from the UnityPy crosscheck. Skinning: bone names resolve only when an Avatar with m_TOS is in the same file (else hashes only); 2019+ meshes keep weights in the BlendWeight/BlendIndices vertex channels (decoded as normal channels; `m_VariableBoneCountWeights` only flagged, not expanded); no real skinned Unity mesh in the corpus; OBJ child has no skin (OBJ cannot carry it — weights are in the vertex CSV).
 - ASTC / Mesh / crunch (2026-11-26 13:11 MSK): ASTC HDR (formats 66–71 and HDR void extent) and 3D ASTC not decoded; only square block sizes are registered/verified (the ones Unity uses); ASTC is ~2 µs/texel (2048² ≈ 8 s). Meshes without type trees get no heuristic decoding; (skinning, Sprite crop and SpriteAtlas done 2026-11-26 13:45 MSK — see above). No real ASTC, crunched, or type-tree-less mesh Unity asset in the corpus (all crunch/ASTC verification is on encoder-made data). Crunch: cubemap (faces > 1) and DXT3 crunch untested (no encoder output); legacy/Unity layout detection for standalone .crn relies on exact stream consumption (ETC formats are always Unity). FSB5 Vorbis → Ogg still not feasible stdlib-only (needs FMOD's setup-header table).
@@ -1012,6 +1087,16 @@ glTF only count-checked (keyframe values not compared); no real ODF, OBJ/MTL or 
 - FLP: PyFLP can build models for only 2 box samples (FL 20.8.4.flp, multi-channel.flp); PyFLP drops plugins from insert slots it cannot attribute (a2t keeps them: 2 inserts in FL 20.8.4.flp) and normalises bool bytes (0x03 -> 0x01; a2t keeps the file byte).
 
 ## Prioritized TODO (next sessions)
+- (MSI + BMP/ICO, 2026-11-28 09:35 MSK — commits 8f31b55, d612f7a) next: apply .mst transforms to a base MSI and
+  decode .msp patch storages (+ MS-PATCH LZX DELTA payloads, a2t.lzx already has the 2^25 window); `.ani` animated
+  cursors (RIFF ACON → ICO frames); CMYK / RLE24 / Huffman-1D bitmaps; BMP/ICO carving signatures in binscan; PE
+  RT_ICON / RT_GROUP_ICON resources → .ico children through the new ico converter.
+- (CHM + LZX, 2026-11-28 09:25 MSK — new `chm` converter + clean-room `a2t.lzx`, commits 00a59ee, 1598f32) next: other
+  LZX users — WIM images (LZX with 32 KiB chunk tables; also XPRESS / LZMS), XNA .xnb (LZX-compressed game assets),
+  Exchange .oab, MS-PATCH LZX DELTA (.msp/.psf deltas); CHM: decode #WINDOWS (window definitions), #TOCIDX binary TOC
+  (for CHMs without .hhc), $WWKeywordLinks (binary index when .hhk is absent), $FIftiMain word list; .lit (Microsoft
+  Reader, ITOL/ITLS container with LZX); a CHM with a non-64 KiB window to settle the reset-interval reading; CAB
+  Quantum decompressor; speed (LZX ~5 MB/s pure Python).
 - (Type 1 fonts, 2026-11-26 15:52 MSK; Type 1 .pfb/.pfa/.t1, bare .cff, SWF DefineFont4 → font child DONE — commits 5397a42,
   a05bae3) next: PDF FontFile / FontFile2 / FontFile3 streams → the font converters as children (outlines for embedded fonts,
   glyph-name → code maps for text extraction) — PARTLY DONE 2026-11-28 04:57 MSK (commit 65e95aa: children, dedupe, warnings,
@@ -1037,8 +1122,9 @@ glTF only count-checked (keyframe values not compared); no real ODF, OBJ/MTL or 
   WOFF2 collections, gvar deltas + TrueType bytecode disassembly; (SquashFS 4 directory/inode tables + file extraction
   (gzip/xz/lzma/lz4/zstd) DONE 2026-11-28 08:06 MSK, commit 2b29e8a; pure-Python LZO1X + lzop converter DONE 2026-11-28 08:40 MSK, commit
   775bf1b; remaining: SquashFS 1–3; next LZO uses: u-boot uImage comp=lzo payloads, lzo-rle, Linux kernel lzo-compressed
-  bzImage/initramfs), cramfs / UBI / JFFS2; CAB LZX decompressor (+ Quantum), CAB checksums; real
-  firmware corpus (OpenWrt sysupgrade, initramfs cpio.gz, Android vendor_boot / dtbo.img); LZ4 legacy frames.
+  bzImage/initramfs), cramfs / UBI / JFFS2; (CAB LZX decompressor + CAB checksums + LZ4 legacy frames DONE
+  2026-11-28 09:25 MSK, commits 00a59ee, b358a39, d402126) CAB Quantum; real firmware corpus (OpenWrt sysupgrade,
+  initramfs cpio.gz, Android vendor_boot / dtbo.img).
 - (Unity follow-ups 2, 2026-11-26 13:45 MSK; BC6H / ATC / PVRTC, Sprite crop + SpriteAtlas, skinned Mesh DONE — commits 0223b22, 8362ff2, 1a51b99)
   next: a real Unity corpus with BC6H / ATC / PVRTC / ASTC / crunched textures, skinned meshes and tight-packed atlases; ASTC HDR
   decoder (+ optional HDR output for BC6H, e.g. Radiance .hdr child, stdlib-friendly); PVRTC2; full mesh re-render for
