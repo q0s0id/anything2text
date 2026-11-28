@@ -30,6 +30,10 @@ from a2t.formats import msi_transform as T  # noqa: E402
 
 PREFIX = os.environ.get("WINEPREFIX", "/workspace/winbuild/prefix")
 WINPY = os.environ.get("WINPY", "/workspace/winbuild/py/python.exe")
+# the Windows Python is 64-bit: once wine32 is installed too, Debian's `wine` wrapper picks the 32-bit loader, which
+# cannot start a win64 prefix ("could not load kernel32.dll"); use the 64-bit loader directly when it exists
+WINE64 = "/usr/lib/wine/wine64"
+WINE = [WINE64] if os.path.exists(WINE64) else ["wine"]
 
 
 def rand_value(rng, t, key=False):
@@ -115,9 +119,11 @@ def norm(v):
 
 def run_wine(base, transform, outdir, tables):
     env = dict(os.environ, WINEPREFIX=PREFIX, WINEDEBUG="-all")
+    if WINE[0] == WINE64:
+        env["WINELOADER"] = WINE64
     zp = lambda p: "Z:" + os.path.abspath(p).replace("/", "\\")  # noqa: E731
     tr = transform if transform.startswith(":") else zp(transform)
-    r = subprocess.run(["wine", WINPY, os.path.join(HERE, "wine_msi_apply.py"), zp(base), tr, zp(outdir), *tables],
+    r = subprocess.run([*WINE, WINPY, os.path.join(HERE, "wine_msi_apply.py"), zp(base), tr, zp(outdir), *tables],
                        capture_output=True, text=True, env=env, timeout=300)
     return r.stdout
 
