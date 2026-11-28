@@ -4,7 +4,7 @@ Last updated: 2026-11-28 22:50 MSK (latest: **split ZIP pieces: .z01 opens the w
 
 ## Done
 
-- Split ZIP pieces (2026-11-28 22:45–22:50 MSK, commit SEE_GIT_LOG; suite 1464 passed, 3 skipped): opening `name.z01`
+- Split ZIP pieces (2026-11-28 22:45–22:50 MSK, commit fa93a77; suite 1464 passed, 3 skipped): opening `name.z01`
   now reads the whole Info-ZIP set through `name.zip` (was: local-header scan of the first part with size / CRC errors);
   `opened_from_part` + parts table. Later pieces (`name.z02` .., `name.zip.002` ..), which have no signature and used to
   fall to the generic binary report, are claimed by `zip` (path-based sniff 0.7, only when the set's `.zip` / `.001`
