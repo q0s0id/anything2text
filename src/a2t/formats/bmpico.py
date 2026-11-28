@@ -198,6 +198,27 @@ def _rle(d, p, w, ht, four, limit):
     return idx, p
 
 
+
+def icon_dib_rgba(b: bytes):
+    """An icon/cursor DIB (XOR bitmap + AND mask, height doubled) -> (header, w, h, straight RGBA, palette, mask_ok).
+    32-bpp images with a used alpha channel keep their alpha; otherwise AND-mask bits make pixels transparent."""
+    h, w, ht, rgba, pal, span = decode_dib(b, 0, icon=True)
+    if h["bit_count"] == 32 and h.get("alpha_channel_used"):
+        return h, w, ht, rgba, pal, True
+    rgba = bytearray(rgba)
+    if h["bit_count"] == 32:
+        rgba[3::4] = b"\xff" * (w * ht)
+    stride = ((w + 31) // 32) * 4
+    m0 = span[1]
+    if m0 + stride * ht > len(b):
+        return h, w, ht, bytes(rgba), pal, False
+    for y in range(ht):
+        row = b[m0 + (ht - 1 - y) * stride:m0 + (ht - y) * stride]
+        for x in range(w):
+            if (row[x >> 3] >> (7 - (x & 7))) & 1:
+                rgba[(y * w + x) * 4 + 3] = 0
+    return h, w, ht, bytes(rgba), pal, True
+
 def _palette_hex(pal):
     return ["#%02X%02X%02X" % c for c in pal]
 
@@ -309,21 +330,9 @@ class IcoConverter:
                 e["format"] = "dib"
                 e["raw"] = Blob(b, e["offset"], f"image {e['index']} (DIB: XOR bitmap + AND mask)")
                 try:
-                    h, w, ht, rgba, pal, span = decode_dib(b, 0, icon=True)
-                    stride = ((w + 31) // 32) * 4
-                    m0 = span[1]
-                    if h["bit_count"] < 32 or not h.get("alpha_channel_used"):
-                        rgba = bytearray(rgba)
-                        if m0 + stride * ht <= len(b):
-                            for y in range(ht):
-                                ry = ht - 1 - y
-                                row = b[m0 + ry * stride:m0 + (ry + 1) * stride]
-                                for x in range(w):
-                                    if (row[x >> 3] >> (7 - (x & 7))) & 1:
-                                        rgba[(y * w + x) * 4 + 3] = 0
-                        else:
-                            e["problem"] = "AND mask missing / truncated"
-                        rgba = bytes(rgba)
+                    h, w, ht, rgba, pal, mask_ok = icon_dib_rgba(b)
+                    if not mask_ok:
+                        e["problem"] = "AND mask missing / truncated"
                     e["dib"] = {k: h[k] for k in ("header_type", "width", "height", "bit_count", "compression_name") if k in h}
                     if pal:
                         e["palette"] = _palette_hex(pal)

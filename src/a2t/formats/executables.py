@@ -487,6 +487,78 @@ def version_strings(node) -> dict:
     return out
 
 
+
+def _bmp_file(dib: bytes) -> bytes:
+    """RT_BITMAP holds a bare DIB: prepend the BITMAPFILEHEADER (pixel offset = header + masks + palette)."""
+    hs = struct.unpack_from("<I", dib)[0]
+    if hs == 12:
+        bpp = struct.unpack_from("<H", dib, 10)[0]
+        pal = 3 * (1 << bpp) if bpp <= 8 else 0
+    else:
+        bpp, comp = struct.unpack_from("<HI", dib, 14)
+        used = struct.unpack_from("<I", dib, 32)[0] if len(dib) >= 36 else 0
+        pal = 4 * (used or (1 << bpp if bpp <= 8 else 0))
+        if hs == 40 and comp in (3, 6):
+            pal += 12 if comp == 3 else 16
+    return b"BM" + struct.pack("<IHHI", 14 + len(dib), 0, 0, 14 + hs + pal) + dib
+
+
+def _icon_groups(leaves, rep, path, opts, convert_child):
+    """RT_GROUP_ICON / RT_GROUP_CURSOR + their RT_ICON / RT_CURSOR members -> rebuilt .ico / .cur children.
+    Returns the ids of member leaf entries consumed (so they are not converted twice)."""
+    by = {}
+    for trail, ent, body, _f in leaves:
+        if len(trail) >= 2 and trail[0] in (1, 3) and isinstance(trail[1], int):
+            by.setdefault((trail[0], trail[1]), (ent, body))
+    used = set()
+    for trail, ent, body, _f in leaves:
+        if not trail or trail[0] not in (12, 14) or len(body) < 6:
+            continue
+        cursor = trail[0] == 12
+        _r, typ, n = struct.unpack_from("<HHH", body)
+        if n == 0 or 6 + 14 * n > len(body):
+            ent["problem"] = "group directory truncated"
+            continue
+        imgs, missing = [], []
+        for i in range(n):
+            e = body[6 + 14 * i:20 + 14 * i]
+            rid = struct.unpack_from("<H", e, 12)[0]
+            m = by.get((1 if cursor else 3, rid))
+            if not m:
+                missing.append(rid)
+                continue
+            mb = m[1]
+            if cursor:
+                w, h, planes, bpp = struct.unpack_from("<HHHH", e)
+                if len(mb) < 4:
+                    missing.append(rid)
+                    continue
+                hx, hy = struct.unpack_from("<HH", mb)
+                mb = mb[4:]
+                d = struct.pack("<BBBBHH", w & 255, (h // 2) & 255, 0, 0, hx, hy)
+            else:
+                w, h, cc, res, planes, bpp = struct.unpack_from("<BBBBHH", e)
+                d = struct.pack("<BBBBHH", w, h, cc, res, planes, bpp)
+            imgs.append((d, mb))
+            used.add(id(m[0]))
+        if missing:
+            rep.warn(f"resource group {'/'.join(map(str, trail))}: member id(s) {missing} not found")
+        if not imgs:
+            continue
+        hdr = struct.pack("<HHH", 0, 2 if cursor else 1, len(imgs))
+        off = 6 + 16 * len(imgs)
+        dirs, blob = b"", b""
+        for d, mb in imgs:
+            dirs += d + struct.pack("<II", len(mb), off + len(blob))
+            blob += mb
+        ext = ".cur" if cursor else ".ico"
+        child = convert_child(hdr + dirs + blob, f"{path}!/rsrc/{'/'.join(map(str, trail))}{ext}", opts)
+        rep.children.append(child)
+        ent["child_index"], ent["child_format"] = len(rep.children) - 1, child.format_id
+        ent["rebuilt"] = f"{ext} from {len(imgs)} RT_{'CURSOR' if cursor else 'ICON'} member(s)"
+        ent["icon_group_type"] = typ
+    return used
+
 def pe_resources(pe: _PE, rva, rep, path, opts) -> dict:
     base = rva
     leaves = []
@@ -541,8 +613,16 @@ def pe_resources(pe: _PE, rva, rep, path, opts) -> dict:
     version, manifest = None, None
     from ..registry import pick
     from .containers import convert_child
+    grouped = _icon_groups(leaves, rep, path, opts, convert_child)
     for trail, ent, body, foff in leaves:
         t = trail[0] if trail else None
+        if id(ent) in grouped:
+            continue
+        if t == 2 and len(body) >= 16 and struct.unpack_from("<I", body)[0] in (12, 40, 52, 56, 64, 108, 124):
+            child = convert_child(_bmp_file(body), f"{path}!/rsrc/{'/'.join(map(str, trail))}.bmp", opts)
+            rep.children.append(child)
+            ent["child_index"], ent["child_format"] = len(rep.children) - 1, child.format_id
+            continue
         if t == 16 and version is None:
             node, _ = _vs_node(body, 0, len(body))
             version = {"tree": node, "strings": version_strings(node) if node else {}}

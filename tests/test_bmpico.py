@@ -174,17 +174,7 @@ def test_palette_icon_with_and_mask_matches_pillow():
 
 def _child_rgba(ico, idx):
     e = B.IcoConverter._dir(ico)[idx]
-    b = ico[e["offset"]:e["offset"] + e["size"]]
-    _h, w, h, rgba, _p, span = B.decode_dib(b, 0, icon=True)
-    rgba = bytearray(rgba)
-    stride = ((w + 31) // 32) * 4
-    if _h["bit_count"] < 32:
-        for y in range(h):
-            row = b[span[1] + (h - 1 - y) * stride:]
-            for x in range(w):
-                if (row[x >> 3] >> (7 - (x & 7))) & 1:
-                    rgba[(y * w + x) * 4 + 3] = 0
-    return bytes(rgba)
+    return B.icon_dib_rgba(ico[e["offset"]:e["offset"] + e["size"]])[3]
 
 
 def test_pillow_icons():
@@ -210,3 +200,39 @@ def test_sniffing_and_garbage():
     assert r.format_id == "bmp" and r.errors and r.unparsed
     r = convert_bytes(ico[:40], "t.ico", Options())
     assert r.errors or r.format_id != "ico"
+
+
+def test_pe_icon_groups_cursor_groups_and_bitmaps_are_rebuilt():
+    from a2t.core import Report
+    from a2t.formats import executables as X
+    from a2t.formats.containers import convert_child
+    w = h = 16
+    xor = rows(w, h, 4, lambda x, y: (x * 3 + y) & 15)
+    andm = rows(w, h, 1, lambda x, y: 1 if x > 12 else 0)
+    dib = struct.pack("<IiiHHIIiiII", 40, w, 2 * h, 1, 4, 0, 0, 0, 0, 16, 0)
+    dib += b"".join(bytes((b_, g, r, 0)) for r, g, b_ in PAL16) + xor + andm
+    png = open(os.path.join(D, "png256.ico"), "rb").read()
+    e2 = B.IcoConverter._dir(png)
+    png_img = next(png[e["offset"]:e["offset"] + e["size"]] for e in e2 if e["width"] == 16)
+    grp = struct.pack("<HHH", 0, 1, 3)
+    grp += struct.pack("<BBBBHHIH", 16, 16, 16, 0, 1, 4, len(dib), 1)
+    grp += struct.pack("<BBBBHHIH", 16, 16, 0, 0, 1, 32, len(png_img), 2)
+    grp += struct.pack("<BBBBHHIH", 32, 32, 0, 0, 1, 32, 100, 9)  # missing member
+    cgrp = struct.pack("<HHH", 0, 2, 1) + struct.pack("<HHHHIH", 16, 32, 1, 4, len(dib) + 4, 5)
+    leaves = [([3, 1, 1033], {}, dib, 0), ([3, 2, 1033], {}, png_img, 0), ([14, 7, 1033], {}, grp, 0),
+              ([1, 5, 1033], {}, struct.pack("<HH", 3, 11) + dib, 0), ([12, 8, 1033], {}, cgrp, 0)]
+    rep = Report("pe", "PE")
+    used = X._icon_groups(leaves, rep, "t.exe", Options(), convert_child)
+    assert used == {id(leaves[0][1]), id(leaves[1][1]), id(leaves[3][1])}
+    assert any("[9] not found" in m for m in rep.warnings)
+    ico, cur = rep.children
+    assert ico.format_id == "ico" and ico.summary["formats"] == ["dib", "png"] and ico.summary["images"] == 2
+    assert cur.format_id == "ico" and cur.data["type"] == "cursor"
+    assert (cur.data["images"][0]["hotspot_x"], cur.data["images"][0]["hotspot_y"]) == (3, 11)
+    assert leaves[2][1]["child_format"] == "ico" and "2 RT_ICON" in leaves[2][1]["rebuilt"]
+    # RT_BITMAP: bare DIB -> BITMAPFILEHEADER prepended, pixels equal to Pillow
+    for f in ("pal4.bmp", "rgb24.bmp", "mono1.bmp"):
+        b = open(os.path.join(D, f), "rb").read()
+        rebuilt = X._bmp_file(b[14:])
+        assert rebuilt == b[:2] + struct.pack("<I", len(b)) + b"\0\0\0\0" + b[10:14] + b[14:]
+        assert ours(rebuilt)[2] == pillow_rgba(b)
