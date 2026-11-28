@@ -1,4 +1,4 @@
-"""Windows Installer databases (.msi, merge modules .msm; patches .msp / transforms .mst listed) — written from the
+"""Windows Installer databases (.msi, merge modules .msm, patches .msp, transforms .mst) — written from the
 documented MSI storage layout (Windows Installer SDK: database tables, column definitions, string pool; the stream
 name compression scheme as described in public MSI format notes); no Wine / msitools code was ported.
 
@@ -12,7 +12,10 @@ name compression scheme as described in public MSI format notes); no Wine / msit
 * every table is decoded into rows (with column types, keys, nullability, localizable flags); the File table is
   joined with Component / Directory into install paths; Property / Feature / CustomAction / Registry / Shortcut /
   ServiceInstall are summarised; embedded cabinets (Media.Cabinet ``#name``) and Binary / Icon streams are converted
-  as children (cabinet members renamed to their target file names in the File list)."""
+  as children (cabinet members renamed to their target file names in the File list);
+* transforms (msi_transform.py): standalone .mst files are decoded with the standard table schemas; transforms
+  embedded as sub-storages are decoded against this database (each change with its before values) or, inside a
+  patch (.msp), against the standard schemas."""
 from __future__ import annotations
 
 import struct
@@ -22,6 +25,7 @@ from ..core import Blob, Report
 from ..markdown import table
 from ..registry import register
 from .containers import convert_child
+from . import msi_transform as T
 
 ALPHA = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._"
 MSI_CLSIDS = {"000C1084-0000-0000-C000-000000000046": "installer database", "000C1086-0000-0000-C000-000000000046": "patch",
@@ -169,13 +173,19 @@ def _type_str(t):
     return (letter.upper() if t & T_NULLABLE else letter) + str(size)
 
 
-def parse_database(cf):
-    """-> dict with codepage, tables {name: {columns, rows, keys}}, streams {decoded name: entry}, warnings."""
-    streams = {}
+def stream_map(cf, prefix=()):
+    """{decoded stream name ("!" prefix for table streams): entry} for the streams directly inside storage prefix."""
+    streams, n = {}, len(prefix)
     for e in cf.walk():
-        if e.type == 2 and len(e.path) == 1:
+        if e.type == 2 and len(e.path) == n + 1 and list(e.path[:n]) == list(prefix):
             nm, is_t = decode_name(e.name)
             streams[("!" if is_t else "") + nm] = e
+    return streams
+
+
+def parse_database(cf):
+    """-> dict with codepage, tables {name: {columns, rows, keys}}, streams {decoded name: entry}, warnings."""
+    streams = stream_map(cf)
     warns = []
     if "!_StringPool" not in streams or "!_StringData" not in streams:
         raise MsiError("no string pool (not an MSI database?)")
@@ -225,7 +235,8 @@ def parse_database(cf):
         tables[tn] = {"columns": coldesc, "keys": keys, "rows": out_rows}
     used = {"!_StringPool", "!_StringData", "!_Tables", "!_Columns"} | {"!" + t for t in tables}
     return {"codepage": cp, "string_ref_size": refsz, "strings": len(strings) - 1, "tables": tables,
-            "streams": streams, "used_streams": used, "warnings": warns}
+            "streams": streams, "used_streams": used, "warnings": warns,
+            "schema": {tn: [(n, t) for _, n, t in sorted(schema.get(tn, []))] for tn in tables}}
 
 
 def _dir_paths(tables):
@@ -290,7 +301,8 @@ class MsiConverter:
     extensions = (".msi", ".msm", ".msp", ".mst", ".pcp")
     description = ("Every table decoded (string pool, column types, keys), summary information, product properties, "
                    "install file list with target paths, features, custom actions, registry, shortcuts, services; "
-                   "embedded cabinets (incl. LZX) and Binary/Icon streams converted as children.")
+                   "embedded cabinets (incl. LZX) and Binary/Icon streams converted as children; transforms (.mst, "
+                   "embedded language / patch transforms) decoded into per-table inserts / updates / deletes.")
 
     def sniff(self, head, path):
         if head[:8] != bytes.fromhex("d0cf11e0a1b11ae1"):
@@ -301,8 +313,12 @@ class MsiConverter:
         rep = Report(self.id, self.name)
         try:
             cf = open_cfb(data)
+            root = cf.entries[0].clsid if cf.entries else None
+            if (root or "").strip("{}").upper() == T.TRANSFORM_CLSID or (
+                    path.lower().endswith(".mst") and "!_Columns" not in stream_map(cf)):
+                return _convert_transform(cf, path, opts, rep)
             db = parse_database(cf)
-        except (CFBError, MsiError, struct.error, IndexError) as ex:
+        except (CFBError, MsiError, T.TransformError, struct.error, IndexError) as ex:
             from .legacy_common import generic_fallback
             return generic_fallback(data, path, opts, f"not a readable MSI database: {ex}")
         for w in cf.warnings + db["warnings"]:
@@ -401,13 +417,40 @@ class MsiConverter:
                 b = cf.read(e)
                 other.append({"stream": nm, "size": len(b)})
                 rep.unparsed.append(Blob(b, None, f"stream {nm}"))
-        storages = [decode_name(e.name)[0] for e in cf.entries if e.type == 1 and len(e.path) == 1]
-        if storages:  # patches carry transforms (.mst) as sub-storages; listed only
-            rep.warn(f"{len(storages)} sub-storage(s) (embedded transforms / databases) listed, not decoded")
+        storages, transforms = [], []
+        for e in cf.entries:
+            if e.type != 1 or len(e.path) != 1:
+                continue
+            sname = decode_name(e.name)[0]
+            storages.append(sname)
+            sub = stream_map(cf, e.path)
+            if "!_StringPool" not in sub:
+                rep.warn(f"sub-storage {sname!r}: not a transform (no string pool); listed only")
+                continue
+            # embedded language / instance transforms apply to this database; patch transforms (.msp) apply to the
+            # target product, so only the standard schemas are available for them
+            own = kind != "patch"
+            try:
+                dec = T.decode(sub, cf.read, string_pool, db["schema"] if own else None,
+                               {tn: t["rows"] for tn, t in tables.items()} if own else None, _standard())
+            except (T.TransformError, MsiError, struct.error, IndexError) as ex:
+                rep.warn(f"embedded transform {sname!r}: {ex}")
+                continue
+            dec.pop("result_rows", None)
+            tr = {"storage": sname, "clsid": e.clsid or None, "applies_to": "this database" if own else "the patch target", **dec}
+            si_e = sub.get("\x05SummaryInformation")
+            if si_e is not None:
+                tr["transform_info"] = T.summary_info(_summary_props(read_property_set(cf.read(si_e))))
+            for w in dec["warnings"]:
+                rep.warn(f"transform {sname!r}: {w}")
+            for u in dec["undecoded_tables"]:
+                rep.warn(f"transform {sname!r}: table {u['table']} not decoded ({u['reason']})")
+            _transform_streams(cf, sub, dec, rep, f"{path}!/{sname}", opts)
+            transforms.append(tr)
         rep.data = {"kind": kind, "root_clsid": root, "codepage": db["codepage"], "string_ref_size": db["string_ref_size"],
                     "string_count": db["strings"], "summary_information": si or None, "properties": props,
                     "files": files, "cabinets": cabinets, "binary_streams": bin_streams, "other_streams": other,
-                    "storages": storages, "digital_signature": signature, "tables": tables}
+                    "storages": storages, "embedded_transforms": transforms, "digital_signature": signature, "tables": tables}
         rep.summary = {"kind": f"Windows Installer {kind}", "product": props.get("ProductName"),
                        "version": props.get("ProductVersion"), "manufacturer": props.get("Manufacturer"),
                        "product_code": props.get("ProductCode"), "upgrade_code": props.get("UpgradeCode"),
@@ -415,8 +458,12 @@ class MsiConverter:
                        "features": len(tables.get("Feature", {}).get("rows", [])),
                        "custom_actions": len(tables.get("CustomAction", {}).get("rows", [])),
                        "cabinets": len(cabinets), "signed": signature is not None,
+                       **({"embedded_transforms": len(transforms)} if transforms else {}),
                        "signer": _signer(signature),
                        **{k: v for k, v in summ_props.items() if k in ("title", "subject", "author", "template", "revision")}}
+        for tr in transforms:
+            rep.markdown_sections.append((f"Embedded transform {tr['storage']} ({tr['applies_to']})",
+                                          table(T.change_rows(tr), opts) or "(no table changes)"))
         if props:
             rep.markdown_sections.append(("Properties", table([{"property": k, "value": v} for k, v in props.items()], opts)))
         if files:
@@ -431,3 +478,75 @@ class MsiConverter:
                 rep.markdown_sections.append((f"Table {tn}", f"Columns: {cols}\n\n" + table(tables[tn]["rows"], opts)))
         rep._md_skip_full = True
         return rep
+
+
+def _standard():
+    from .msi_schema_data import SCHEMAS
+    return SCHEMAS
+
+
+def _summary_props(si) -> dict:
+    out = {}
+    for sec in si.get("sections", []):
+        out.update(sec["properties"])
+    return out
+
+
+def _transform_streams(cf, sub, dec, rep, base, opts):
+    """Binary-column data carried by a transform (stream Table.key) -> children; returns the stream names used."""
+    used = set()
+    for tn, t in dec["tables"].items():
+        for ch in t["changes"]:
+            for col, st in ch.get("streams", {}).items():
+                e = sub.get(st["stream"])
+                if e is None or st["stream"] in used:
+                    continue
+                used.add(st["stream"])
+                c = convert_child(cf.read(e), f"{base}/{st['stream']}", opts)
+                st["child"], st["detected"], st["size"] = len(rep.children), c.format_id, e.size
+                rep.children.append(c)
+    return used
+
+
+
+def _convert_transform(cf, path, opts, rep):
+    sub = stream_map(cf)
+    dec = T.decode(sub, cf.read, string_pool, None, None, _standard())
+    for w in cf.warnings + dec["warnings"]:
+        rep.warn(w)
+    for u in dec["undecoded_tables"]:
+        rep.warn(f"table {u['table']} not decoded ({u['reason']}); stream kept raw")
+        rep.unparsed.append(Blob(cf.read(sub["!" + u["table"]]), None, f"transform table stream {u['table']}"))
+    used = _transform_streams(cf, sub, dec, rep, path + "!", opts)
+    used |= {"!_StringPool", "!_StringData", "\x05SummaryInformation", "SummaryInformation"}
+    used |= {"!" + t for t in dec["tables"]} | {"!" + u["table"] for u in dec["undecoded_tables"]}
+    used |= {"!_Tables", "!_Columns"}
+    si, info = {}, {}
+    e = sub.get("\x05SummaryInformation")
+    if e is not None:
+        si = read_property_set(cf.read(e))
+        props = _summary_props(si)
+        info = T.summary_info(props)
+        info.update({SUMMARY_NAMES[k]: v for k, v in props.items() if k in (2, 3, 4, 6) and v not in (None, "")})
+    other = []
+    for nm, e in sub.items():
+        if nm not in used:
+            b = cf.read(e)
+            other.append({"stream": nm, "size": len(b)})
+            rep.unparsed.append(Blob(b, None, f"stream {nm}"))
+    root = cf.entries[0].clsid if cf.entries else None
+    rep.data = {"kind": "transform", "root_clsid": root, "transform_info": info, "summary_information": si or None,
+                "other_streams": other, **dec}
+    nch = sum(len(t["changes"]) for t in dec["tables"].values())
+    rep.summary = {"kind": "Windows Installer transform", "tables_changed": len(dec["tables"]), "changes": nch,
+                   "tables_added": dec["tables_added"], "tables_dropped": dec["tables_dropped"],
+                   "columns_added": len(dec["columns_added"]), "undecoded_tables": [u["table"] for u in dec["undecoded_tables"]],
+                   **{k: info[k] for k in ("base_product_code", "base_version", "target_product_code", "target_version",
+                                           "base_languages", "validation") if info.get(k)}}
+    if info:
+        rep.markdown_sections.append(("Transform", table([{"field": k, "value": v} for k, v in info.items()], opts)))
+    rep.markdown_sections.append(("Changes (columns: standard Windows Installer schema unless added by the transform)",
+                                  table(T.change_rows(dec), opts) or "(none)"))
+    rep._md_skip_full = True
+    return rep
+

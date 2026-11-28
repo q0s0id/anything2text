@@ -21,8 +21,10 @@ class _Node:
 def _tree(d):
     out = []
     for name, v in d.items():
-        if isinstance(v, dict):
-            out.append(_Node(name, 1, kids=_tree(v)))
+        if name == "__clsid__":
+            continue
+        if isinstance(v, dict):  # storage; an optional "__clsid__" key (16 bytes) sets its CLSID
+            out.append(_Node(name, 1, kids=_tree(v), clsid=v.get("__clsid__", b"\0" * 16)))
         else:
             out.append(_Node(name, 2, data=bytes(v)))
     return out

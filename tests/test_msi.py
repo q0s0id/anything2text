@@ -115,3 +115,112 @@ def test_damaged_inputs_do_not_crash():
 def test_crosscheck_msidump():
     r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "crosscheck_msi.py"), P], capture_output=True, text=True)
     assert r.returncode == 0, r.stdout[-2000:]
+
+
+# ---------------------------------------------------------------- transforms (tools/gen_msi_transform_samples.py)
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+MST = os.path.join(SAMPLES, "msi", "sample.mst")
+LANG = os.path.join(SAMPLES, "msi", "sample_lang.msi")
+
+
+def _changes(dec):
+    return [(tn, c["op"], tuple(c["key"].values()), c.get("values")) for tn, t in dec["tables"].items() for c in t["changes"]]
+
+
+def test_standalone_transform_with_standard_schemas():
+    r = convert_file(MST, Options())
+    assert r.format_id == "msi" and not r.warnings and not r.errors and not r.unparsed
+    s = r.summary
+    assert s["kind"] == "Windows Installer transform" and s["tables_changed"] == 6 and s["changes"] == 9
+    assert s["tables_added"] == ["Q0Notes"] and s["columns_added"] == 3 and not s["undecoded_tables"]
+    assert (s["base_version"], s["target_version"]) == ("1.2.3", "2.0.0")
+    info = r.data["transform_info"]
+    assert info["upgrade_code"] == "{66666666-7777-8888-9999-000000000000}" and info["base_platform"] == "Intel"
+    assert info["error_conditions_suppressed"] == ["add existing row", "delete missing row", "update missing row"]
+    assert "new version = base" in info["validation"] and info["title"] == "Transform"
+    ch = _changes(r.data)
+    assert ("Property", "update", ("ProductVersion",), {"Value": "2.0.0"}) in ch
+    assert ("Property", "delete", ("Greeting",), None) in ch
+    assert ("Feature", "update", ("Complete",), {"Title": "q0s Sample (beta)", "Level": 3}) in ch
+    assert ("Q0Notes", "insert", ("n2",), {"Note": "n2", "Priority": None, "Text": "applies to 1.2.3 only"}) in ch
+    t = r.data["tables"]
+    assert t["Property"]["columns_from"] == "standard schema" and t["Q0Notes"]["columns_from"] == "transform (_Columns)"
+    assert t["CustomAction"]["columns"] == ["Action", "Type", "Source", "Target"]  # 4-column variant picked
+    st = t["Binary"]["changes"][0]["streams"]["Data"]
+    assert st["stream"] == "Binary.Splash" and st["present"] and r.children[st["child"]].format_id == "png"
+    md = render(r, Options())
+    assert "Q0Notes" in md and "Value=2.0.0" in md
+
+
+def test_embedded_language_transform_applied_to_its_database():
+    r = convert_file(LANG, Options())
+    assert r.format_id == "msi" and not r.warnings and r.summary["embedded_transforms"] == 1
+    tr = r.data["embedded_transforms"][0]
+    assert tr["storage"] == "1031" and tr["applies_to"] == "this database"
+    assert tr["transform_info"]["target_languages"] == "1031"
+    c = tr["tables"]["Property"]["changes"]
+    assert [(x["key"]["Property"], x["before"]["Value"], x["values"]["Value"]) for x in c] == [
+        ("ProductLanguage", "1049", "1031"), ("ProductName", "q0s Sample Product", "q0s Beispielprodukt")]
+    assert tr["tables"]["Property"]["columns_from"] == "base database"
+    assert "'q0s Sample Product' -> 'q0s Beispielprodukt'" in render(r, Options())
+
+
+def test_transform_apply_semantics_and_unknown_tables():
+    from msi_transform_encode import build_transform
+    from a2t.cfb import open_cfb
+    from a2t.formats import msi_transform as T
+    from a2t.formats.msi_schema_data import SCHEMAS
+    db = M.parse_database(open_cfb(DATA))
+    schema = dict(db["schema"], Mystery=[("K", M.T_VALID | M.T_STRING | M.T_KEY | 72), ("V", M.T_VALID | 4)])
+    recs = [("Property", "delete", {"Property": "NoSuchProp"}),
+            ("Property", "update", {"Property": "Fresh", "Value": "v"}),          # update of a missing row -> insert
+            ("Property", "insert", {"Property": "Manufacturer", "Value": "q0s2"}),  # insert of an existing row -> replace
+            ("Mystery", "insert", {"K": "a", "V": 1})]
+    b = build_transform(schema, recs, refsz=3)
+    cf = open_cfb(b)
+    rows = {tn: t["rows"] for tn, t in db["tables"].items()}
+    dec = T.decode(M.stream_map(cf), cf.read, M.string_pool, db["schema"], rows, SCHEMAS)
+    assert dec["string_ref_size"] == 3
+    c = dec["tables"]["Property"]["changes"]
+    assert c[0]["result"].startswith("row not found") and c[1]["result"].startswith("row not found -> inserted")
+    assert c[2]["op"] == "replace" and c[2]["before"]["Value"] == "q0s"
+    res = {r["Property"]: r["Value"] for r in dec["result_rows"]["Property"]}
+    assert res["Fresh"] == "v" and res["Manufacturer"] == "q0s2" and len(res) == 8
+    assert rows["Property"][2]["Value"] == "q0s"  # the base rows are not modified
+    assert [u["table"] for u in dec["undecoded_tables"]] == ["Mystery"]
+    r = convert_bytes(b, "x.mst", Options())
+    assert any("table Mystery not decoded" in w for w in r.warnings)
+    assert any("Mystery" in u.label for u in r.unparsed)
+    # a patch package: its transforms target another product -> standard schemas, no before values
+    from cfbwrite import build_cfb
+    from msi_transform_encode import _clsid
+    src = open_cfb(DATA)
+    tree = {e.path[-1]: src.read(e) for e in src.walk() if e.type == 2}
+    tree["RTM.1"] = build_transform(db["schema"], recs[1:3], as_tree=True)
+    msp = build_cfb(tree, root_clsid=_clsid("000C1086-0000-0000-C000-000000000046"))
+    r = convert_bytes(msp, "p.msp", Options())
+    tr = r.data["embedded_transforms"][0]
+    assert r.data["kind"] == "patch" and tr["applies_to"] == "the patch target"
+    assert tr["tables"]["Property"]["columns_from"] == "standard schema" and "before" not in tr["tables"]["Property"]["changes"][1]
+
+
+def test_damaged_transforms_do_not_crash():
+    b = open(MST, "rb").read()
+    rnd = random.Random(4)
+    for cut in list(range(0, len(b), 211)):
+        convert_bytes(b[:cut], "t.mst", Options())
+    for _ in range(40):
+        m = bytearray(b)
+        for _ in range(8):
+            m[rnd.randrange(len(m))] = rnd.randrange(256)
+        convert_bytes(bytes(m), "t.mst", Options())
+
+
+WINPY = os.environ.get("WINPY", "/workspace/winbuild/py/python.exe")
+
+
+@pytest.mark.skipif(not (shutil.which("wine") and os.path.exists(WINPY)), reason="Wine + Windows Python not available")
+def test_crosscheck_transforms_with_wine_msi():
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "tools", "crosscheck_msi_transform.py"), "--n", "4", "--seed", "7"],
+                       capture_output=True, text=True, timeout=600)
+    assert r.returncode == 0 and "4/4 transforms identical" in r.stdout, r.stdout[-2000:]
