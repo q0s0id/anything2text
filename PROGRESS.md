@@ -889,3 +889,6 @@ Status: items 1–4 done (see Done entries): regf/NTUSER.DAT, UnityFS + full ser
 3. strings (ASCII + UTF-16LE/BE) with offsets; texture/audio heuristics for raw data.
 4. sniff well-known .dat/.bin types: winmail.dat (done), Windows registry hive (regf), NTUSER.DAT, Firefox/Chrome dat, Unity *.assets / data.unity3d (UnityFS), Godot .pck, RPG Maker, GameMaker data.win (FORM), Ren'Py .rpa, raw CD 2352 (done), firmware images (u-boot, Android boot.img), PSP .bin pieces, DOS COM.
 Tell the user (WakeParent) when it lands.
+
+## BUG (Nov 28, from Android port): registry load race — fix first
+`a2t.registry._load()` sets `_LOADED=True` before the format imports finish, so a concurrent request (web UI `serve`, Windows/Android builds on cold start) can see a partial registry (seen: formats=3). Fix with a lock + set the flag only after all imports; add a threaded test. Android app (packaging/android, commit 46845b6) pre-loads as a workaround.
