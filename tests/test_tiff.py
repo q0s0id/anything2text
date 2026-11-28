@@ -67,3 +67,18 @@ def test_damaged_does_not_crash():
         convert_bytes(data[:cut], "x.tif", Options())
     r = convert_bytes(b"II*\0\xff\xff\xff\x7f", "x.tif", Options())
     assert r.summary["ifds"] == 0
+
+
+def test_tiled():
+    # hand-built tiles (16x16, partial edge tiles, Deflate + predictor 2 / uncompressed gray)
+    for name, mode, size in (("tiled_rgb_deflate_pred.tif", "RGB", (37, 23)), ("tiled_gray_raw.tif", "L", (40, 33))):
+        p = os.path.join(D, name)
+        r = convert_file(p, Options())
+        names = {e["name"] for e in r.data["ifds"][0]["entries"]}
+        assert {"TileWidth", "TileLength", "TileOffsets", "TileByteCounts"} <= names
+        assert r.summary["images_decoded"] == 1 and not r.errors and not r.warnings
+        t = tiff.Tiff(open(p, "rb").read())
+        _e, raw, _n = t.read_ifd(t.first, tiff.TAGS)
+        im = PIL.open(p)
+        assert im.mode == mode and im.size == size
+        assert tiff.decode_image(t, raw)[2] == im.convert("RGBA").tobytes()
