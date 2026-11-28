@@ -1,6 +1,7 @@
 """WebP: RIFF WEBP chunk structure, VP8X / ICCP / EXIF / XMP / ANIM / ANMF / ALPH, pure-Python VP8 (lossy, a2t.vp8)
 and VP8L (lossless: transforms, colour cache, meta Huffman codes) decoders plus ALPH alpha planes (raw / VP8L,
-unfiltered) -> pixel stats, ASCII preview, PNG child; pixel-exact with libwebp's default RGBA output."""
+unfiltered) -> pixel stats, ASCII preview, PNG child; animations also composited onto the canvas (blend / dispose, as
+libwebp's WebPAnimDecoder) -> one canvas PNG per frame; pixel-exact with libwebp's default RGBA output."""
 from __future__ import annotations
 
 import struct
@@ -462,7 +463,8 @@ class WebPConverter:
     name = "WebP image"
     extensions = (".webp",)
     description = ("RIFF WEBP: VP8X flags/canvas, ICCP, EXIF (TIFF IFDs), XMP text, ANIM/ANMF animation timeline, "
-                   "pure-Python VP8 lossy + VP8L lossless + ALPH alpha decode -> stats, ASCII preview, PNG child.")
+                   "pure-Python VP8 lossy + VP8L lossless + ALPH alpha decode -> stats, ASCII preview, PNG child; "
+                   "animation frames composited (blend / dispose) into canvas PNGs.")
 
     def sniff(self, head, path):
         return 0.95 if head[:4] == b"RIFF" and head[8:12] == b"WEBP" else 0.0
@@ -511,6 +513,7 @@ class WebPConverter:
                     c["image"] = stats_and_preview(w, h, rgba)
                     c["image"]["png_child"] = len(rep.children)
                     rep.children.append(convert_child(encode_png_rgba(w, h, rgba), f"{path}!/{label}.png", opts))
+                    c["_rgba"] = (w, h, rgba)
                 except VP8Error as e:
                     c["vp8"]["pixels_note"] = f"VP8 decode failed: {e}"
                     rep.warn(f"{label}: VP8 decode failed: {e}")
@@ -528,6 +531,7 @@ class WebPConverter:
                     c["image"] = stats_and_preview(w, h, rgba)
                     c["image"]["png_child"] = len(rep.children)
                     rep.children.append(convert_child(encode_png_rgba(w, h, rgba), f"{path}!/{label}.png", opts))
+                    c["_rgba"] = (w, h, rgba)
                 except VP8LError as e:
                     c["vp8l"]["pixels_decoded"] = False
                     rep.warn(f"{label}: VP8L decode failed: {e}")
@@ -538,6 +542,79 @@ class WebPConverter:
             c["alph"] = alph_header(body)
         c["data"] = Blob(body, off + 8, f"{cid.strip()} bitstream")
         return c
+
+    @staticmethod
+    def _composite(frames, cw, ch, rep, path, opts):
+        """Render the animation like libwebp's WebPAnimDecoder (transparent canvas, ANMF blend / dispose, key-frame
+        shortcut, non-premultiplied alpha blending) -> one PNG child per displayed canvas."""
+        if cw * ch > MAX_VP8L_DECODE_PIXELS or cw * ch * len(frames) > 64 * MAX_VP8L_DECODE_PIXELS // 16:
+            rep.warn(f"animation canvas {cw}x{ch} x {len(frames)} frames over the compositing budget; frames left uncomposited")
+            return
+        stride = 4 * cw
+        cur, disposed = bytearray(stride * ch), bytearray(stride * ch)
+        prev, prev_key = None, False
+        dirty = None
+        for f in frames:
+            px = f.get("_px")
+            if not px or (px[0], px[1]) != (f["width"], f["height"]) or f["x"] + f["width"] > cw or f["y"] + f["height"] > ch:
+                rep.warn(f"frame {f['index']}: not decoded or outside the canvas; compositing stopped there")
+                return
+            fw, fh, rgba, has_a = px
+            x0, y0 = f["x"], f["y"]
+            blend = f["blend"] == "alpha_blend"
+            full = (fw, fh) == (cw, ch)
+            if prev is None:
+                key = True
+            elif (not has_a or not blend) and full:
+                key = True
+            else:
+                key = prev["dispose"] == "background" and ((prev["width"], prev["height"]) == (cw, ch) or prev_key)
+            if key:
+                if not full and dirty and dirty[2] > 0 and dirty[3] > 0:
+                    dx, dy, dw, dh = dirty
+                    for yy in range(dy, dy + dh):
+                        cur[yy * stride + 4 * dx:yy * stride + 4 * (dx + dw)] = bytes(4 * dw)
+                dirty = [x0, y0, fw, fh]
+            else:
+                if prev["dispose"] == "background":
+                    for yy in range(prev["y"], prev["y"] + prev["height"]):
+                        cur[yy * stride + 4 * prev["x"]:yy * stride + 4 * (prev["x"] + prev["width"])] = bytes(4 * prev["width"])
+                if blend:
+                    for yy in range(y0, y0 + fh):
+                        o = yy * stride + 4 * x0
+                        disposed[o:o + 4 * fw] = cur[o:o + 4 * fw]
+                mx, my = max(dirty[0] + dirty[2], x0 + fw), max(dirty[1] + dirty[3], y0 + fh)
+                dirty[0], dirty[1] = min(dirty[0], x0), min(dirty[1], y0)
+                dirty[2], dirty[3] = mx - dirty[0], my - dirty[1]
+            for yy in range(fh):
+                o = (y0 + yy) * stride + 4 * x0
+                cur[o:o + 4 * fw] = rgba[4 * fw * yy:4 * fw * (yy + 1)]
+            if blend and not key:
+                pmx, pmy = prev["x"] + prev["width"], prev["y"] + prev["height"]
+                for yy in range(y0, y0 + fh):
+                    if prev["dispose"] == "none" or yy < prev["y"] or yy >= pmy or x0 >= pmx or x0 + fw <= prev["x"]:
+                        spans = [(x0, x0 + fw)]
+                    else:
+                        spans = ([(x0, prev["x"])] if x0 < prev["x"] else []) + ([(pmx, x0 + fw)] if x0 + fw > pmx else [])
+                    for a, b in spans:
+                        for o in range(yy * stride + 4 * a, yy * stride + 4 * b, 4):
+                            sa = cur[o + 3]
+                            if sa == 255:
+                                continue
+                            if sa == 0:
+                                cur[o:o + 4] = disposed[o:o + 4]
+                                continue
+                            da = (disposed[o + 3] * (256 - sa)) >> 8
+                            ba = sa + da
+                            scale = (1 << 24) // ba
+                            cur[o] = ((cur[o] * sa + disposed[o] * da) * scale >> 24) & 255
+                            cur[o + 1] = ((cur[o + 1] * sa + disposed[o + 1] * da) * scale >> 24) & 255
+                            cur[o + 2] = ((cur[o + 2] * sa + disposed[o + 2] * da) * scale >> 24) & 255
+                            cur[o + 3] = ba & 255
+            canvas = bytes(cur)
+            f["canvas_png_child"] = len(rep.children)
+            rep.children.append(convert_child(encode_png_rgba(cw, ch, canvas), f"{path}!/frame{f['index']}_canvas.png", opts))
+            prev, prev_key = f, key
 
     def convert(self, data, path, opts) -> Report:
         rep = Report(self.id, self.name)
@@ -623,11 +700,17 @@ class WebPConverter:
                     alph = sb if sid == "ALPH" else None
                     if sid in ("VP8 ", "VP8L"):
                         f["codec"] = "lossy" if sid == "VP8 " else "lossless"
+                        px = subs[-1].pop("_rgba", None)
+                        if px and "_px" not in f:
+                            has_a = (sid == "VP8 " and len(subs) > 1 and subs[-2]["id"] == "ALPH") or \
+                                (sid == "VP8L" and subs[-1]["vp8l"].get("alpha_is_used"))
+                            f["_px"] = (*px, bool(has_a))
                 f["chunks"] = subs
                 frames.append(f)
                 chunks.append({"id": cid, "offset": off, "length": len(body), "frame": f["index"]})
             elif cid in ("VP8 ", "VP8L", "ALPH"):
                 c = self._bitstream(cid, off, body, rep, path, opts, "image", decode=image is None, alph=alph)
+                c.pop("_rgba", None)
                 if cid != "ALPH":
                     kind = kind or ("lossy" if cid == "VP8 " else "lossless")
                     image = image or c
@@ -642,6 +725,10 @@ class WebPConverter:
                     rep.warn(f"VP8X {flag} flag set but chunk missing")
         if frames and not vp8x:
             rep.warn("ANMF frames without a VP8X header")
+        if frames and vp8x:
+            self._composite(frames, vp8x["canvas_width"], vp8x["canvas_height"], rep, path, opts)
+        for f in frames:
+            f.pop("_px", None)
         if not image and not frames:
             rep.warn("no VP8 / VP8L image data")
         variant = "animated" if frames else ("extended " if vp8x else "simple ") + (kind or "unknown")

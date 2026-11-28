@@ -32,6 +32,39 @@ def riff(chunks):
     return b"RIFF" + struct.pack("<I", 4 + len(body)) + b"WEBP" + body
 
 
+def anim_composite(dst):
+    """5 lossy + alpha frames with sub-rectangles; ANMF flags then rewritten so that frame 1 is alpha-blended and
+    disposed to background and frame 2 alpha-blended over that (the blend-range split around a disposed rectangle)."""
+    W, H = 40, 30
+    base = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    ImageDraw.Draw(base).rectangle([2, 2, 20, 20], fill=(250, 200, 0, 255))
+    f1 = base.copy()
+    ImageDraw.Draw(f1).ellipse([18, 8, 34, 24], fill=(20, 90, 220, 140))
+    f2 = f1.copy()
+    ImageDraw.Draw(f2).rectangle([2, 2, 20, 20], fill=(0, 0, 0, 0))
+    f3 = f2.copy()
+    ImageDraw.Draw(f3).rectangle([25, 20, 39, 29], fill=(200, 30, 30, 255))
+    f4 = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    ImageDraw.Draw(f4).line([0, 0, 39, 29], fill=(0, 160, 60, 200), width=3)
+    import io
+    b = io.BytesIO()
+    base.save(b, "WEBP", save_all=True, append_images=[f1, f2, f3, f4], duration=[60, 70, 80, 90, 100], loop=0,
+              lossless=False, quality=70)
+    data = bytearray(b.getvalue())
+    q, k = 12, 0
+    while q + 8 <= len(data):
+        cid, ln = bytes(data[q:q + 4]), struct.unpack_from("<I", data, q + 4)[0]
+        if cid == b"ANMF":
+            if k == 1:
+                data[q + 8 + 15] = 0x01  # alpha blend, dispose to background
+            elif k == 2:
+                data[q + 8 + 15] = 0x00  # alpha blend, no dispose
+            k += 1
+        q += 8 + ln + (ln & 1)
+    with open(dst, "wb") as f:
+        f.write(data)
+
+
 def main():
     out = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), "..", "tests", "samples", "webp")
     os.makedirs(out, exist_ok=True)
@@ -41,6 +74,7 @@ def main():
     frames = [scene(40, 32, seed=s * 40) for s in range(3)]
     frames[0].save(p("lossy_anim.webp"), save_all=True, append_images=frames[1:], duration=80, loop=0, lossless=False,
                    quality=50)
+    anim_composite(p("anim_composite.webp"))
     with tempfile.TemporaryDirectory() as td:
         scene(96, 64).save(os.path.join(td, "in.png"))
         subprocess.run(["cwebp", "-quiet", "-q", "40", "-nostrong", "-sharpness", "3", "-segments", "4", "-f", "50",
@@ -70,7 +104,7 @@ def main():
         with open(p("lossy_partitions.webp"), "wb") as f:
             f.write(riff([(b"VP8 ", ivf[44:44 + n])]))
     for n in sorted(os.listdir(out)):
-        if n.startswith("lossy_"):
+        if n.startswith(("lossy_", "anim_composite")):
             print(n, os.path.getsize(p(n)))
 
 

@@ -112,7 +112,24 @@ def test_vp8_animation_frames_decoded():
     r, _ = conv("lossy_anim.webp")
     assert r.summary["frames"] == 3 and not r.warnings
     assert all(f["codec"] == "lossy" for f in r.data["frames"])
-    assert len([c for c in r.children if c.format_id == "png"]) == 3
+    assert len([c for c in r.children if c.format_id == "png"]) == 6
+
+
+@pytest.mark.parametrize("name", ["anim_composite.webp", "lossy_anim.webp", "anim.webp"])
+def test_animation_canvases_match_libwebp(name):
+    import hashlib
+    from a2t.imaging import encode_png_rgba
+    r, _ = conv(name)
+    assert not r.warnings, r.warnings
+    im = Image.open(os.path.join(D, name))
+    for f in r.data["frames"]:
+        im.seek(f["index"])
+        want = hashlib.sha256(encode_png_rgba(im.width, im.height, im.convert("RGBA").tobytes())).hexdigest()
+        assert r.children[f["canvas_png_child"]].source["sha256"] == want, f["index"]
+    if name == "anim_composite.webp":
+        fr = r.data["frames"]
+        assert (fr[1]["blend"], fr[1]["dispose"]) == ("alpha_blend", "background") and fr[2]["blend"] == "alpha_blend"
+        assert fr[1]["width"] < im.width and fr[2]["codec"] == "lossy"
 
 
 def test_vp8_truncated_and_garbage():
@@ -147,8 +164,9 @@ def test_animation():
     assert {f["blend"] for f in fr} <= {"alpha_blend", "no_blend"} and {f["dispose"] for f in fr} <= {"none", "background"}
     im = Image.open(os.path.join(D, "anim.webp"))
     assert im.n_frames == 3
-    # every lossless frame decoded to a PNG child
-    assert len([c for c in r.children if c.format_id == "png"]) == 3
+    # every lossless frame decoded to a PNG child, plus the composited canvas per frame
+    assert len([c for c in r.children if c.format_id == "png"]) == 6
+    assert all("canvas_png_child" in f for f in fr)
     f0 = fr[0]
     assert (f0["x"], f0["y"]) == (0, 0) and f0["width"] <= 32
 
