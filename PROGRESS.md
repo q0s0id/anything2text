@@ -1,8 +1,38 @@
 # anything2text — progress log
 
-Last updated: 2026-11-28 00:04 MSK (latest: **JPEG 1/8-scale DC preview for big photos**, before that **JPEG pixels decoded (pure-Python baseline + progressive, identical to libjpeg-turbo; also JPEG-in-TIFF)**, before that **TIFF fax pages (CCITT RLE / Group 3 / Group 4) + zstd decoded**, before that **TIFF deeper decoding (16/32-bit, float, planar, CMYK, predictor 3)**, before that **WebP real-world check (Google gallery, all identical) + VP8 speed-up + animation budget**, before that **split ZIP pieces: .z01 opens the whole set, later pieces point to it**, before that **WebP animations composited (blend / dispose, identical to libwebp)**, before that **lossy WebP decoded (pure-Python VP8 + ALPH alpha planes, pixel-exact with libwebp)**, before that **split ZIPs joined (.z01 + .zip sets, raw .zip.001 pieces)**, before that **RAR 5 samples from RAR 7.12, identical to unrar; 16 MB speed check**, before that **RAR 1.5 / 2.0 decompression + ciphers (pure-Python `rar15unpack` / `rar2unpack`, identical to unrar)**, before that **WebP (new `webp` converter, pure-Python VP8L lossless decode, pixel-exact vs Pillow)**, before that **Deflate64 decoded (ZIP method 9, 7z)**, before that **RAR archives (new `rar` converter: RAR 1.5 – 4.x + RAR 5 listing, pure-Python RAR 5 decompression, multi-volume sets)**, before that **password-protected ZIP entries (ZipCrypto, WinZip AES)**, before that **7-Zip archives (new `7z` converter)**, before that **Release v0.1.2**, before that **Inno Setup 4.2 – 5.4 setups decoded (pre-5.5 layouts; old CALL filter bug fixed)**, before that **Inno Setup DiskSpanning slices read**, before that **Inno Setup [Code] disassembled (new `ifps` Pascal Script bytecode converter)**, before that **Inno Setup password-protected installers decrypted (ARC4 4.2 – 6.3 and XChaCha20 6.4 – 7.2, `--password`)**, before that **Inno Setup solid chunks decoded incrementally (Git for Windows: >12 min -> 36 s; Git / KeePass / WinSCP identical to innoextract)**, before that **Inno Setup 6.5 – 7.2 setup data fully decoded (setup data 6.5.0, 6.5.2, 6.6.0, 6.6.1, 6.7.0, 7.0.0.1, 7.0.0.3, 7.1.1, 7.2.0: encryption header, ISSigKeys, per-entry Bitness, zstd; 9 ISCC releases under Wine, field-by-field identical to innoextract PR #210 for 6.5.0 – 7.0.0.3)**, then Inno Setup 5.5.0 – 6.4.x and NSIS installers; suite see the Inno 6.5+ entry)
+Last updated: 2026-11-29 00:50 MSK (latest: **JPEG Multi-Picture Format (MPO / phone gain maps / depth maps) + appended JPEGs as children**, before that **Exif thumbnails (child + fallback preview), complete Exif / GPS tag names, TIFF old-style JPEG thumbnail IFDs**, before that **Exif / TIFF Orientation applied to JPEG and TIFF previews**, before that **JPEG 1/8-scale DC preview for big photos**, before that **JPEG pixels decoded (pure-Python baseline + progressive, identical to libjpeg-turbo; also JPEG-in-TIFF)**, before that **TIFF fax pages (CCITT RLE / Group 3 / Group 4) + zstd decoded**, before that **TIFF deeper decoding (16/32-bit, float, planar, CMYK, predictor 3)**, before that **WebP real-world check (Google gallery, all identical) + VP8 speed-up + animation budget**, before that **split ZIP pieces: .z01 opens the whole set, later pieces point to it**, before that **WebP animations composited (blend / dispose, identical to libwebp)**, before that **lossy WebP decoded (pure-Python VP8 + ALPH alpha planes, pixel-exact with libwebp)**, before that **split ZIPs joined (.z01 + .zip sets, raw .zip.001 pieces)**, before that **RAR 5 samples from RAR 7.12, identical to unrar; 16 MB speed check**, before that **RAR 1.5 / 2.0 decompression + ciphers (pure-Python `rar15unpack` / `rar2unpack`, identical to unrar)**, before that **WebP (new `webp` converter, pure-Python VP8L lossless decode, pixel-exact vs Pillow)**, before that **Deflate64 decoded (ZIP method 9, 7z)**, before that **RAR archives (new `rar` converter: RAR 1.5 – 4.x + RAR 5 listing, pure-Python RAR 5 decompression, multi-volume sets)**, before that **password-protected ZIP entries (ZipCrypto, WinZip AES)**, before that **7-Zip archives (new `7z` converter)**, before that **Release v0.1.2**, before that **Inno Setup 4.2 – 5.4 setups decoded (pre-5.5 layouts; old CALL filter bug fixed)**, before that **Inno Setup DiskSpanning slices read**, before that **Inno Setup [Code] disassembled (new `ifps` Pascal Script bytecode converter)**, before that **Inno Setup password-protected installers decrypted (ARC4 4.2 – 6.3 and XChaCha20 6.4 – 7.2, `--password`)**, before that **Inno Setup solid chunks decoded incrementally (Git for Windows: >12 min -> 36 s; Git / KeePass / WinSCP identical to innoextract)**, before that **Inno Setup 6.5 – 7.2 setup data fully decoded (setup data 6.5.0, 6.5.2, 6.6.0, 6.6.1, 6.7.0, 7.0.0.1, 7.0.0.3, 7.1.1, 7.2.0: encryption header, ISSigKeys, per-entry Bitness, zstd; 9 ISCC releases under Wine, field-by-field identical to innoextract PR #210 for 6.5.0 – 7.0.0.3)**, then Inno Setup 5.5.0 – 6.4.x and NSIS installers; suite see the Inno 6.5+ entry)
 
 ## Done
+
+- JPEG Multi-Picture Format + appended JPEGs (2026-11-29 00:42–00:50 MSK, commit 7beab98; suite 1541 passed, 15 skipped): APP2 `MPF\0`
+  segments are decoded (CIPA DC-007 index: version, image count, MP entries with type — large thumbnail VGA / full HD,
+  panorama, stereo disparity, multi-angle, undefined (Ultra HDR gain maps, depth maps) — dependency flags, size,
+  absolute file offset) into `data.mpf`. Everything after the primary image's EOI used to be one raw "bytes after EOI"
+  blob; now MPF entries become `mpf_imageN.jpg` children and other JPEG streams appended after EOI (padding skipped)
+  become `appendedN.jpg` children, listed in `data.after_eoi` and a Markdown "Images after the primary image" table; only
+  the bytes that are not an image stay in `unparsed`. tests/test_jpeg_pixels.py +2 (Pillow MPO pair, three concatenated
+  JPEGs with padding and a tail); fuzz 5427 runs on MPO / concatenated / Exif-thumbnail samples, 0 escaped / internal /
+  hang / render.
+- Exif thumbnails + tag names (2026-11-29 00:36–00:42 MSK, commits fed8cc5, dd61a2e): `parse_tiff_ifds` names every tag
+  through the TIFF / Exif tables (Exif 2.32 completed: FileSource, SceneType, Contrast / Saturation / Sharpness,
+  FocalPlane*, SubSecTime*, XP*, ... and GPS tags 0 – 31 from the GPS table instead of `0xNNNN`), decodes
+  ExifVersion / FlashpixVersion as text, tolerates short values, and reads IFD1 separately (APP1 segment
+  `decoded.ifd1`) so thumbnail tags no longer could overwrite IFD0 values. The Exif JPEG thumbnail becomes an
+  `exif_thumbnail.jpg` child (`data.exif_thumbnail`: offset, length) and, when the main image is not decoded (over the
+  16 MP DC budget, arithmetic / lossless / 12-bit), gives the preview instead (`image.preview_source`, upright per the
+  main image's Orientation). The `tiff` converter decodes old-style JPEG (compression 6) / thumbnail IFDs whose
+  JPEGInterchangeFormat points at a whole JPEG stream (Exif-style IFD1, NEF / CR2 / DNG previews; 1/8 DC scale over
+  the 2.1 MP budget), also when ImageWidth is absent. Checked on 5 ianare/exif-samples camera JPEGs (Canon 40D, Nikon
+  D70, Olympus C8080WZ, Sony HDR-HC3, Fujifilm E500: thumbnails found in 4, no unnamed tags left). tests +4.
+
+- Exif / TIFF Orientation applied to previews (2026-11-29 00:04–00:45 MSK; begun by the previous session, reviewed and
+  finished in this one; commit 1c70a0e; suite 1532 passed, 18 skipped — the 5 extra skips are 7z / Wine / tifffile, missing after the box was replaced at 00:32 MSK): new `imaging.apply_orientation` (orientations
+  2 – 8 as row / column shuffles of 4-byte pixels) + `imaging.ORIENTATION` names. The `jpeg` converter turns the ASCII
+  preview and colour stats upright per Exif Orientation (`image.orientation` note, "upright per Exif Orientation" in the
+  Markdown preview line); the `tiff` converter does the same for tag 274 per IFD (`pixels.orientation`). Stored pixels
+  and the PNG children keep the file's pixel order (lossless). Identical to Pillow's `ImageOps.exif_transpose` for 1 – 8:
+  tests/test_jpeg_pixels.py::test_exif_orientation_applied_to_preview (8) and
+  tests/test_tiff.py::test_orientation_applied_to_preview (8).
 
 - JPEG 1/8-scale DC preview for big photos (2026-11-28 23:58–00:04 MSK, commit 7a2363e; suite 1521 passed, 13 skipped):
   JPEGs over the 2.1 MP full-decode budget (most camera / phone photos) used to get no preview. `jpegdec.Decoder(...,
@@ -1567,10 +1597,10 @@ glTF only count-checked (keyframe values not compared); no real ODF, OBJ/MTL or 
 - WebP follow-ups (from 2026-11-28 20:10 MSK): (VP8 lossy pixel decode + ALPH alpha planes DONE 22:37 MSK, pixel-exact with libwebp; animation compositing DONE 22:44 MSK; Google gallery check + VP8 LUT speed-up DONE 22:58 MSK); VP8L speed (pure Python, budget 4 MP); child PNGs are re-decoded by the png converter (a third of the time on animations).
 - (JPEG pixels, 2026-11-28 23:56 MSK) next: libjpeg's block smoothing for incomplete progressive files; speed (pure
   Python ~1 s / MP, budget 2.1 MP; 1/8 DC preview for bigger ones DONE 00:04 MSK — libjpeg's 2x2 chroma IDCT would make
-  it exact for subsampled files; Exif thumbnail as a fallback over 16 MP); arithmetic
-  coding (SOF9 / SOF10); 12-bit; lossless (SOF3, also needed for DNG); Exif orientation applied to the preview.
+  it exact for subsampled files; (Exif thumbnail as a fallback preview DONE 2026-11-29 00:42 MSK; MPF / appended images as children DONE 00:50 MSK)); arithmetic
+  coding (SOF9 / SOF10); 12-bit; lossless (SOF3, also needed for DNG); (Exif orientation applied to the preview DONE 2026-11-29 00:45 MSK, TIFF too).
 - (TIFF, 2026-11-28 19:35 MSK) next (tiled path verified 2026-11-28 19:50 MSK; 16-bit / float samples, planar
-  configuration 2, CMYK DONE 23:35 MSK; CCITT G3/G4 fax + zstd DONE 23:43 MSK; JPEG-in-TIFF (7) DONE 23:56 MSK): uncompressed YCbCr / CIELab, old-style JPEG (6),
+  configuration 2, CMYK DONE 23:35 MSK; CCITT G3/G4 fax + zstd DONE 23:43 MSK; JPEG-in-TIFF (7) DONE 23:56 MSK): uncompressed YCbCr / CIELab, old-style JPEG (6) strip data without JPEGInterchangeFormat (the interchange-format case DONE 2026-11-29 00:42 MSK),
   DNG lossless JPEG (CFA raws → stats of the mosaic), WebP-in-TIFF (50001), CCITT uncompressed-mode extension; MakerNote decoding (Nikon / Canon / Sony); real camera DNG /
   NEF / CR2 cross-check vs exiftool / rawpy; carve TIFF inside unknown binaries.
 - (Archives, 2026-11-28 17:58 MSK; 7z / encrypted ZIP / RAR done this session) next: (RAR 1.5 – 4.x decompression,
