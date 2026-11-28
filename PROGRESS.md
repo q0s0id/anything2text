@@ -4,7 +4,7 @@ Last updated: 2026-11-28 21:57 MSK (latest: **split ZIPs joined (.z01 + .zip set
 
 ## Done
 
-- Raw split ZIPs (2026-11-28 21:50–21:57 MSK, commit SEE_GIT_LOG; suite 1446 passed, 3 skipped): `name.zip.001` (7-Zip `-v`:
+- Raw split ZIPs (2026-11-28 21:50–21:57 MSK, commit d40e64f; suite 1446 passed, 3 skipped): `name.zip.001` (7-Zip `-v`:
   one archive cut into pieces, no end record in the first) opened at the first piece now joins `.002`, `.003`, ...
   from the same directory (budget-capped) and reads the result as one archive (`parts` table). A missing piece stops
   the join: the first piece alone is read by the local-header scan, as before. Sample: tests/samples/zipsplit/raw.zip.001
