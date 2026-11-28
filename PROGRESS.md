@@ -4,7 +4,7 @@ Last updated: 2026-11-29 00:35 MSK (latest: **JPEG pixels decoded (pure-Python b
 
 ## Done
 
-- JPEG pixels (2026-11-28 23:55 – 00:35 MSK, commit JPEGC; suite 1516 passed, 13 skipped): new clean-room src/a2t/jpegdec.py decodes
+- JPEG pixels (2026-11-28 23:55 – 00:35 MSK, commit 4400c5e; suite 1516 passed, 13 skipped): new clean-room src/a2t/jpegdec.py decodes
   baseline / extended sequential (SOF0 / SOF1) and progressive (SOF2) Huffman JPEGs in pure Python: 8-bit, 1 / 3 / 4
   components, any sampling factors, restart intervals, DC / AC first and refinement scans with EOB runs. Output is
   libjpeg-turbo's default output bit for bit: islow integer IDCT, fancy (triangle) upsampling for 2x1 / 1x2 / 2x2,
