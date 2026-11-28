@@ -1,10 +1,20 @@
 # anything2text — progress log
 
-Last updated: 2026-11-28 16:49 MSK (latest: **Inno Setup 4.2 – 5.4 setups decoded (pre-5.5 layouts; old CALL filter bug fixed)**, before that **Inno Setup DiskSpanning slices read**, before that **Inno Setup [Code] disassembled (new `ifps` Pascal Script bytecode converter)**, before that **Inno Setup password-protected installers decrypted (ARC4 4.2 – 6.3 and XChaCha20 6.4 – 7.2, `--password`)**, before that **Inno Setup solid chunks decoded incrementally (Git for Windows: >12 min -> 36 s; Git / KeePass / WinSCP identical to innoextract)**, before that **Inno Setup 6.5 – 7.2 setup data fully decoded (setup data 6.5.0, 6.5.2, 6.6.0, 6.6.1, 6.7.0, 7.0.0.1, 7.0.0.3, 7.1.1, 7.2.0: encryption header, ISSigKeys, per-entry Bitness, zstd; 9 ISCC releases under Wine, field-by-field identical to innoextract PR #210 for 6.5.0 – 7.0.0.3)**, then Inno Setup 5.5.0 – 6.4.x and NSIS installers; suite see the Inno 6.5+ entry)
+Last updated: 2026-11-28 17:11 MSK (latest: **Release v0.1.2**, before that **Inno Setup 4.2 – 5.4 setups decoded (pre-5.5 layouts; old CALL filter bug fixed)**, before that **Inno Setup DiskSpanning slices read**, before that **Inno Setup [Code] disassembled (new `ifps` Pascal Script bytecode converter)**, before that **Inno Setup password-protected installers decrypted (ARC4 4.2 – 6.3 and XChaCha20 6.4 – 7.2, `--password`)**, before that **Inno Setup solid chunks decoded incrementally (Git for Windows: >12 min -> 36 s; Git / KeePass / WinSCP identical to innoextract)**, before that **Inno Setup 6.5 – 7.2 setup data fully decoded (setup data 6.5.0, 6.5.2, 6.6.0, 6.6.1, 6.7.0, 7.0.0.1, 7.0.0.3, 7.1.1, 7.2.0: encryption header, ISSigKeys, per-entry Bitness, zstd; 9 ISCC releases under Wine, field-by-field identical to innoextract PR #210 for 6.5.0 – 7.0.0.3)**, then Inno Setup 5.5.0 – 6.4.x and NSIS installers; suite see the Inno 6.5+ entry)
 
 ## Done
 
-- Inno Setup 4.2 – 5.4 (2026-11-28 16:05–16:15 MSK, finished + committed 16:49 MSK; suite 1244 passed, 5 skipped): the decoded range now starts at setup data
+- **Release v0.1.2** (2026-11-28 16:47–17:10 MSK; built from 25ccfdd "Version 0.1.2", tag v0.1.2,
+  https://github.com/q0s0id/anything2text/releases/tag/v0.1.2; fresh suite on the tagged source 1244 passed,
+  5 skipped): 113 converters; Windows x64 zip (PyInstaller under Wine with the win64 loader:
+  `WINEPREFIX=/workspace/winbuild/prefix WINELOADER=/usr/lib/wine/wine64 PY="/usr/lib/wine/wine64 .../py/python.exe"`;
+  the Windows Python's site-packages a2t is a copy of src/a2t, refreshed before the build; zip made with Python
+  zipfile as there is no `zip` binary) smoke-tested under Wine (`--version` 0.1.2, `formats` 113, Inno 5.2.3 sample
+  converted, 0 warnings); Android APK (same keystore, apksigner cert SHA-256 fd5c70b1… = 0.1.1, aapt2 versionName
+  0.1.2 / versionCode 102) NOT emulator-tested: /dev/kvm is no longer accessible to user box (group pulse-access) and
+  the emulator refuses TCG; instead the APK's app.imy was extracted and run with host Python 3.13 (0.1.2, 113
+  converters, Inno sample ok). Assets: zip, apk, SHA256SUMS.txt (sha256sum -c ok).
+- Inno Setup 4.2 – 5.4 (2026-11-28 16:05–16:15 MSK, committed 16:46 MSK as 9f4deff; suite 1244 passed, 5 skipped): the decoded range now starts at setup data
   4.2.2 instead of 5.5.0. Transcribed innoextract's older branches: header (license / info texts and the compiled
   [Code] sit after base_filename / default serial before 5.2.5, AppReadmeFile... from 4.2.4, SmallImageBackColor before
   5.0.4, InstallMode / UninstallStyle before 5.0, older compression enums, architectures from 5.1, disable-page enums
@@ -1301,7 +1311,7 @@ glTF only count-checked (keyframe values not compared); no real ODF, OBJ/MTL or 
 ## Prioritized TODO (next sessions)
 - (Inno Setup, 2026-11-28 13:15 MSK) next: re-check 7.2.0 when it leaves preview (new tag -> diff Shared.Struct.pas,
   add the ID to NEW_DECODED, `gen_inno_samples.py --iscc`); cross-check 7.1.1+ field by field once an innoextract
-  reads them; (XChaCha20 6.4+ decryption with --password DONE 15:38 MSK, ARC4 4.2 – 6.3 DONE 15:45 MSK); (ROPS / IFPS disassembly of the compiled [Code] DONE 15:55 MSK: `ifps` converter; next: reconstruct structured Pascal (if / while / case) from the jump patterns, name locals from Inno's debug info when present); (setup-1.bin / disk slices next to the exe DONE 16:04 MSK); (pre-5.5 layouts 4.2.2 – 5.4 DONE 16:40 MSK; 1.x – 4.1 still guarded: no samples to verify);
+  reads them; (XChaCha20 6.4+ decryption with --password DONE 15:38 MSK, ARC4 4.2 – 6.3 DONE 15:45 MSK); (ROPS / IFPS disassembly of the compiled [Code] DONE 15:55 MSK: `ifps` converter; next: reconstruct structured Pascal (if / while / case) from the jump patterns, name locals from Inno's debug info when present); (setup-1.bin / disk slices next to the exe DONE 16:04 MSK); (pre-5.5 layouts 4.2.2 – 5.4 DONE 16:46 MSK, 9f4deff; 1.x – 4.1 still guarded: no samples to verify);
   more third-party Inno installers in the cross-check (Git for Windows, KeePass, WinSCP done 15:10 MSK).
 - (NSIS, 2026-11-28 11:35 MSK) next: an LZMA+BCJ and an NSIS 2 Unicode sample (needs those makensis builds), EW_LOG
   opcode remap, NSIS 2 SetBrandingImage layout, follow jumps for $OUTDIR, more real installers (Firefox/7-Zip/Python
