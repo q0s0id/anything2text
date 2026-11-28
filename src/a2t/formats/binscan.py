@@ -6,7 +6,7 @@
   zstd frame/block walk, 7z start header, ELF/PE headers, RIFF size, Ogg page walk, ID3+MPEG frame
   walk, SQLite page count, CSO index, ISO 9660 volume size, SWF header length, SquashFS bytes_used, cpio walk to
   TRAILER!!!, CAB cbCabinet, lzma-alone by decompressing, LZ4 frame block walk, FDT totalsize, lzop header
-  checksum + block walk, ...). Formats whose
+  checksum + block walk, CHM (ITSF) file size from header section 0 + ITSP directory check, ...). Formats whose
   end cannot be computed run to the next accepted hit / end of file (``length_source: "to-next"``).
   Budgets: candidates per signature, accepted hits, decompressed bytes per probe. Scans are
   ``bytes.find`` loops (linear, C speed).
@@ -607,6 +607,18 @@ def _v_dtb(d, o, p):
     return {"length": h["totalsize"], "info": {"version": h["version"]}}
 
 
+def _v_chm(d, o, p):
+    from .chm import itsf_header, ChmError
+    try:
+        h = itsf_header(d[o:o + 0x200])
+    except (ChmError, struct.error):
+        return None
+    do, size = h["directory"]["offset"], h.get("file_size")
+    if d[o + do:o + do + 4] != b"ITSP" or not size or not h["content_offset"] < size <= len(d) - o:
+        return None
+    return {"length": size, "info": {"version": h["version"], "language_id": h["language_id"]}}
+
+
 # (magic, extension, description, validator, magic offset inside the payload [only for documentation])
 SIGNATURES = [
     (b"PK\x03\x04", "zip", "ZIP archive", _v_zip),
@@ -649,6 +661,7 @@ SIGNATURES = [
     (b"\x04\x22\x4d\x18", "lz4", "LZ4 frame", _v_lz4),
     (b"\xd0\x0d\xfe\xed", "dtb", "Flattened device tree", _v_dtb),
     (b"\x89LZO\x00\r\n\x1a\n", "lzo", "lzop file", _v_lzop),
+    (b"ITSF\x03\0\0\0", "chm", "Compiled HTML Help (CHM)", _v_chm), (b"ITSF\x02\0\0\0", "chm", "Compiled HTML Help (CHM)", _v_chm),
 ]
 
 

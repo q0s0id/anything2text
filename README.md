@@ -22,7 +22,7 @@ Markdown output can be capped with `--max-md-bytes`; the JSON stays complete.
 
 ## What it reads
 
-There are **105 converters** (`python3 -m a2t --list-formats`). By family:
+There are **107 converters** (`python3 -m a2t --list-formats`). By family:
 
 - **q0idmation and related**: `.q0s`, `.q1s`, `.q0v`/`.qvs`, QVM bytecode and `.qir` bundles, `.q7s`, `.q0build`
 - **Music, animation, Flash**: MIDI, FL Studio (`.flp`), Adobe Animate/Flash `.fla` (XFL and legacy binary), `.swf`
@@ -34,9 +34,9 @@ There are **105 converters** (`python3 -m a2t --list-formats`). By family:
 - **Game data**: Unity bundles and assets (textures to PNG, audio to WAV, meshes to OBJ, sprites), RPG Maker archives,
   Ren'Py `.rpa`, Godot `.pck`, GameMaker `data.win`, FMOD `.fsb`
 - **Documents and mail**: PDF (encrypted ones too), DOCX/XLSX/PPTX/XLSB, ODF, legacy DOC/XLS/PPT (encrypted too), RTF,
-  EPUB, HTML, EML/MBOX/MSG, TNEF (`winmail.dat`)
+  EPUB, HTML, CHM help files, EML/MBOX/MSG, TNEF (`winmail.dat`)
 - **Fonts**: TrueType/OpenType/WOFF/WOFF2, CFF, Type 1, AFM/PFM metrics, with glyph outlines as SVG paths
-- **Archives and data**: ZIP, tar, gzip/bzip2/xz/zstd/brotli/LZ4, CAB, cpio, SquashFS, OLE2, SQLite, JSON, CSV, XML, INI,
+- **Archives and data**: ZIP, tar, gzip/bzip2/xz/zstd/brotli/LZ4/lzop, CAB (incl. LZX), cpio, SquashFS, OLE2, SQLite, JSON, CSV, XML, INI,
   TOML, YAML, Windows registry hives, browser caches, Android boot images, U-Boot images
 - **Anything else** (`.bin`, `.dat`, …): files hidden inside the blob are found and converted, and you get a map of
   empty/text/compressed regions, entropy, record-size guesses and strings with offsets.
@@ -123,6 +123,7 @@ binds to localhost by default, limits uploads (`--max-bytes`, default 64 MiB) an
 | xls | .xls .xlt .xla | Excel 97–2003 BIFF8 (BIFF5 cells): sheets incl. hidden/chart/macro, cells with types/number formats/dates, formulas decompiled (shared/array/table, 3-D and external refs, names), merged cells, comments, hyperlinks, embedded objects as children; RC4 / RC4 CryptoAPI / XOR-obfuscated workbooks decrypted ("VelvetSweatshop" default or `--password`) |
 | ppt | .ppt .pps .pot | PowerPoint 97–2003: record tree, persist directory / incremental saves, slides in order with texts/titles/placeholders, notes, hidden slides, masters, headers/footers, hyperlinks, pictures + OLE objects as children; PowerPoint 95 via Text_Content; RC4 CryptoAPI encrypted decks decrypted incl. Pictures (`--password`) |
 | epub | .epub | EPUB 2/3: metadata, manifest/spine, table of contents (nav/NCX), chapters as Markdown in reading order, font de-obfuscation, every part kept |
+| chm | .chm .chw .chi .its | Microsoft Compiled HTML Help: headers + full directory, LZX-compressed section decoded (clean-room LZX, damaged reset spans isolated), title/default topic/compiler from #SYSTEM, topic table, contents tree (.hhc) and keyword index (.hhk); every page converted as a child in table-of-contents order |
 | html | .html .htm .xhtml | HTML pages as Markdown + title/meta/links/images/tables/scripts/forms, charset detection, data: URIs as children |
 | gltf / obj / mtl | .gltf .glb .vrm .obj .mtl | glTF 2.0 scenes (node tree, meshes, materials, skins, animations with keyframe values, cameras, lights, embedded images as children); OBJ groups/counts/faces/bounds; MTL materials |
 | fbx | .fbx | Autodesk FBX binary (7.x incl. 7.5+ 64-bit records, zlib arrays; 6.x shares the 32-bit record path, untested) and ASCII: full typed node tree (big arrays summarised + kept as stored bytes), creator/version, axes/units/frame rate, models with transforms, geometry counts/bounds/layers, materials, textures, embedded media as children, skins/clusters, poses, animation curves (key times in seconds), connections resolved into the scene hierarchy |
