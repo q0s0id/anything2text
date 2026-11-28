@@ -180,6 +180,41 @@ def _charset(b, off, n, strings, cid, problems):
     return f"format {fmt}", names
 
 
+def _encoding(b, off, names, strings, problems):
+    """Custom CFF Encoding (format 0 / 1, optional supplements) -> {code: glyph name}."""
+    out = {}
+    try:
+        fmt = b[off]
+        p = off + 1
+        if fmt & 0x7F == 0:
+            nc = b[p]
+            for i in range(nc):
+                if i + 1 < len(names) and b[p + 1 + i]:  # code 0 = unencoded glyph (fontTools / FontForge writers)
+                    out[b[p + 1 + i]] = names[i + 1]
+            p += 1 + nc
+        elif fmt & 0x7F == 1:
+            nr = b[p]
+            gid = 1
+            for i in range(nr):
+                first, left = b[p + 1 + 2 * i], b[p + 2 + 2 * i]
+                for c in range(first, min(first + left, 255) + 1):
+                    if gid < len(names):
+                        out[c] = names[gid]
+                    gid += 1
+            p += 1 + 2 * nr
+        else:
+            problems.append(f"Encoding format {fmt & 0x7F} unknown")
+            return out
+        if fmt & 0x80:
+            ns = b[p]
+            for i in range(ns):
+                code, sid = struct.unpack_from(">BH", b, p + 1 + 3 * i)
+                out.setdefault(code, _sid(strings, sid))
+    except (IndexError, struct.error):
+        problems.append("Encoding runs past the table")
+    return {k: out[k] for k in sorted(out)}
+
+
 def _fdselect(b, off, n, problems):
     fmt = b[off] if off < len(b) else -1
     try:
@@ -528,6 +563,10 @@ def decode_cff(b: bytes, metrics=None, names=None, warn=None, keep=None):
     info["charset"] = cs_fmt
     enc = int(td.get(16, [0])[0])
     info["encoding"] = {0: "Standard", 1: "Expert"}.get(enc, f"custom at {enc}") if not cid else None
+    if not cid and enc > 1:
+        em = _encoding(b, enc, cff_names, strings, problems)
+        if em:
+            info["encoding_map"] = em
     if cid:
         fds = []
         if 1236 in td:

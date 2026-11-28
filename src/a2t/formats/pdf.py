@@ -824,6 +824,9 @@ class Doc:
         self.resolving: set = set()
         self.decoded_total = 0
         self.superseded = []    # (num, offset, section index) of older revisions
+        self.opts = None
+        self.font_programs: list = []      # embedded font programs (FontFile/2/3), one per distinct stream content
+        self.font_program_keys: dict = {}  # stream object num / sha256 of decoded bytes -> index in font_programs
 
     # ---- xref
     def load_xref(self):
@@ -1332,27 +1335,68 @@ class Font:
             if std14.startswith("Symbol"):
                 self.table = [chr(i) if 32 <= i < 127 else "\ufffd" for i in range(256)]
             self.encoding_desc = base_name
-            if isinstance(diffs, list):
-                code = 0
-                nd = 0
-                for x in diffs:
-                    x = r(x)
-                    if isinstance(x, int):
-                        code = x
-                    elif isinstance(x, str) and 0 <= code < 256:
-                        u = glyph_to_unicode(x)
-                        if u is None:
-                            u = _code_named_glyph(x, code)
-                        self.table[code] = u if u is not None else "\ufffd"
-                        code += 1
-                        nd += 1
-                self.encoding_desc = f"{base_name} + {nd} Differences"
+            self._diffs = diffs
+            self._base_given = isinstance(enc, str) or (isinstance(enc, dict) and enc.get("BaseEncoding") is not None)
+            self._apply_diffs()
+        self.program = None
+        self.builtin_encoding = None
         if isinstance(self.fd, dict):
             for k in ("FontFile", "FontFile2", "FontFile3"):
                 if self.fd.get(k) is not None:
                     st = r(self.fd.get(k))
                     sub = r(st.dict.get("Subtype")) if isinstance(st, Stream) else None
                     self.embedded = {"FontFile": "Type1", "FontFile2": "TrueType", "FontFile3": sub or "CFF"}[k]
+                    try:
+                        self.program = embedded_font_program(doc, self, k, self.fd.get(k), st, sub)
+                    except Exception as ex:  # noqa: BLE001 — never let a broken font program stop the PDF
+                        doc.rep.warn(f"font {name}: embedded {k} not converted: {type(ex).__name__}: {ex}")
+                        self.program = {"key": k, "problem": f"{type(ex).__name__}: {ex}"}
+                    break
+        self._use_builtin_encoding()
+
+    def _apply_diffs(self):
+        r = self.doc.r
+        diffs = getattr(self, "_diffs", None)
+        if isinstance(diffs, list):
+            code = 0
+            nd = 0
+            for x in diffs:
+                x = r(x)
+                if isinstance(x, int):
+                    code = x
+                elif isinstance(x, str) and 0 <= code < 256:
+                    u = glyph_to_unicode(x)
+                    if u is None:
+                        u = _code_named_glyph(x, code)
+                    self.table[code] = u if u is not None else "\ufffd"
+                    code += 1
+                    nd += 1
+            self.encoding_desc = f"{self.encoding_desc} + {nd} Differences"
+
+    def _use_builtin_encoding(self):
+        """Embedded Type 1 / CFF program with its own (custom) Encoding: record glyph name -> code(s); when the PDF gives
+        no base encoding (no /Encoding or no /BaseEncoding) that built-in encoding is the base the Differences apply to
+        (PDF 32000 9.6.6.2), so the text table is rebuilt from it."""
+        prog = self.program
+        if not prog or not prog.get("builtin_map"):
+            return
+        bm = prog["builtin_map"]  # {code: glyph name}
+        g2c = {}
+        for c, nm in bm.items():
+            g2c.setdefault(nm, []).append(c)
+        self.builtin_encoding = {nm: (cs[0] if len(cs) == 1 else cs) for nm, cs in g2c.items()}
+        if self.table is None or self.subtype == "Type3" or getattr(self, "_base_given", True):
+            return
+        tbl = ["\ufffd"] * 256
+        for c, nm in bm.items():
+            if 0 <= c < 256:
+                u = glyph_to_unicode(nm)
+                if u is None:
+                    u = _code_named_glyph(nm, c)
+                tbl[c] = u if u is not None else "\ufffd"
+        self.table = tbl
+        self.encoding_desc = f"built-in encoding of the embedded {prog.get('kind', 'font')} ({len(bm)} codes)"
+        self._apply_diffs()
 
     def codes(self, s: bytes):
         if not self.two_byte:
@@ -1406,10 +1450,107 @@ class Font:
         return self.scale * (hgt if hgt > 0 else 1000.0)
 
     def describe(self):
-        return {"resource": self.name, "base_font": self.base, "subtype": self.subtype,
-                "encoding": self.encoding_desc, "to_unicode": bool(self.cmap),
-                "embedded": self.embedded or False,
-                "descendant": getattr(self, "cid_subtype", None)}
+        d = {"resource": self.name, "base_font": self.base, "subtype": self.subtype,
+             "encoding": self.encoding_desc, "to_unicode": bool(self.cmap),
+             "embedded": self.embedded or False,
+             "descendant": getattr(self, "cid_subtype", None)}
+        if self.program:
+            d["font_program"] = {("used_by" if k == "fonts" else k): v for k, v in self.program.items()
+                                 if k not in ("builtin_map", "report")}
+        if self.builtin_encoding:
+            d["builtin_encoding"] = self.builtin_encoding
+        return d
+
+
+_FONTFILE_KIND = {"FontFile": "Type 1 (FontFile)", "FontFile2": "TrueType (FontFile2)"}
+_FONTFILE3_EXT = {"Type1C": ".cff", "CIDFontType0C": ".cff", "OpenType": ".otf"}
+
+
+def embedded_font_program(doc: Doc, font: Font, key: str, ref, st, sub) -> dict:
+    """Decode one FontFile / FontFile2 / FontFile3 stream and convert it with the font converters as a child report.
+    Identical programs (same stream object, or same decoded bytes) are converted once and shared."""
+    num = ref.num if isinstance(ref, Ref) else None
+    obj = repr(ref) if isinstance(ref, Ref) else None
+    kind = _FONTFILE_KIND.get(key) or f"{sub or 'unknown subtype'} (FontFile3)"
+    who = f"{font.name} ({font.base})" if font.base else str(font.name)
+    base = {"key": key, "kind": kind, "object": obj}
+    if sub is not None:
+        base["stream_subtype"] = sub
+    if num is not None and ("obj", num) in doc.font_program_keys:
+        e = doc.font_programs[doc.font_program_keys[("obj", num)]]
+        e["fonts"].append(who)
+        return e
+    if not isinstance(st, Stream):
+        doc.rep.warn(f"font {who}: {key} {obj or ''} is {'missing' if st is None else 'not a stream'}; no font program")
+        return dict(base, problem="missing" if st is None else f"not a stream ({type(st).__name__})")
+    data = doc.decode_stream(st)
+    if data is None:
+        why = doc.stream_info.get(num, {}).get("problem", "undecodable")
+        doc.rep.warn(f"font {who}: {key} {obj or ''} could not be decoded ({why}); stream kept raw")
+        return dict(base, problem=f"stream not decoded: {why}")
+    if not data:
+        doc.rep.warn(f"font {who}: {key} {obj or ''} decodes to 0 bytes")
+        return dict(base, problem="empty stream")
+    if num is not None:
+        doc.streams_used.add(num)
+    h = hashlib.sha256(data).hexdigest()
+    if ("sha", h) in doc.font_program_keys:
+        i = doc.font_program_keys[("sha", h)]
+        e = doc.font_programs[i]
+        e["fonts"].append(who)
+        e.setdefault("objects", [e["object"]]).append(obj)
+        if num is not None:
+            doc.font_program_keys[("obj", num)] = i
+        return e
+    dd = st.dict
+    e = dict(base, decoded_length=len(data), sha256=h, fonts=[who], base_font=font.base, font_subtype=font.subtype)
+    for k in ("Length1", "Length2", "Length3"):
+        if dd.get(k) is not None:
+            e[k.lower()] = _int(doc.r(dd.get(k)))
+    if key == "FontFile3" and sub not in _FONTFILE3_EXT:
+        doc.rep.warn(f"font {who}: FontFile3 /Subtype {sub} unknown; the font converters sniff the data")
+    ext = ".t1" if key == "FontFile" else ".ttf" if key == "FontFile2" else _FONTFILE3_EXT.get(sub, ".bin")
+    # data that does not look like the declared kind: say so (the converter still sniffs the real content)
+    head = data[:8]
+    looks = {"FontFile": head[:2] == b"%!" or head[:2] == b"\x80\x01", "FontFile2": head[:4] in (b"\0\1\0\0", b"true", b"ttcf", b"OTTO"),
+             ".cff": head[:1] == b"\x01", ".otf": head[:4] in (b"OTTO", b"\0\1\0\0", b"true")}
+    lk = looks.get(key) if key != "FontFile3" else looks.get(ext)
+    if lk is False:
+        e["problem"] = f"decoded data does not start like a {kind} program ({head[:4].hex()})"
+        doc.rep.warn(f"font {who}: {key} {obj or ''}: {e['problem']}")
+    safe = re.sub(r"[^A-Za-z0-9._+-]", "_", str(font.base or font.name or "font"))[:80]
+    from .containers import convert_child
+    from ..core import Options
+    child = convert_child(data, f"font_{num if num is not None else len(doc.font_programs)}_{safe}{ext}", doc.opts or Options())
+    if isinstance(child.data, dict):
+        child.data["pdf_font_program"] = {"key": key, "kind": kind, "object": obj, "base_font": font.base,
+                                          "font_subtype": font.subtype, "resource": font.name}
+    e["report"] = child
+    e["converter"] = child.format_id
+    if child.errors:
+        e["problem"] = "; ".join(str(x.get("error", x)) if isinstance(x, dict) else str(x) for x in child.errors)[:300]
+        doc.rep.warn(f"font {who}: embedded {kind} program not fully decoded: {e['problem']}")
+    bm = None
+    cd = child.data if isinstance(child.data, dict) else {}
+    t1 = cd.get("type1")
+    cff = cd.get("cff")
+    if isinstance(t1, dict) and isinstance(t1.get("encoding"), dict) and t1["encoding"].get("map"):
+        bm = {int(c): n for c, n in t1["encoding"]["map"].items() if str(c).isdigit()}
+    elif isinstance(cff, dict) and cff.get("encoding_map") and cd.get("sfnt_version") is None:
+        bm = {int(c): n for c, n in cff["encoding_map"].items()}
+    if bm:
+        e["builtin_map"] = bm
+        e["builtin_encoding"] = "custom"
+    elif isinstance(t1, dict):
+        e["builtin_encoding"] = (t1.get("encoding") or {}).get("type")
+    elif isinstance(cff, dict) and cd.get("sfnt_version") is None and cff.get("encoding"):
+        e["builtin_encoding"] = cff.get("encoding")
+    i = len(doc.font_programs)
+    doc.font_programs.append(e)
+    doc.font_program_keys[("sha", h)] = i
+    if num is not None:
+        doc.font_program_keys[("obj", num)] = i
+    return e
 
 
 # ------------------------------------------------------------------ content streams
@@ -1667,6 +1808,7 @@ class PdfConverter:
         rep = Report(self.id, self.name)
         cov = Coverage(len(data))
         doc = Doc(data, rep, cov)
+        doc.opts = opts
         hi = data.find(b"%PDF-", 0, 1024)
         m = re.match(rb"%PDF-(\d+\.\d+)", data[hi:hi + 16]) if hi >= 0 else None
         version = m.group(1).decode() if m else None
@@ -1894,7 +2036,13 @@ class PdfConverter:
                     doc.streams_used.add(st.ref.num)
             img_out.append(e)
         rep.data["images"] = img_out
-        # fonts
+        # fonts: embedded font programs (FontFile / FontFile2 / FontFile3) as children, one per distinct program
+        for fp in doc.font_programs:
+            if fp.get("report") is not None:
+                fp["child"] = len(children)
+                children.append(fp["report"])
+        rep.data["font_programs"] = [{("used_by" if k == "fonts" else k): v for k, v in fp.items()
+                                      if k not in ("builtin_map", "report")} for fp in doc.font_programs]
         rep.data["fonts"] = [dict(f.describe(), object=k if k.endswith(" R") else None) for k, f in fonts_ctx["font_refs"].items()]
         # every object + raw streams
         objs = []
@@ -1935,7 +2083,8 @@ class PdfConverter:
                             "encrypted": (doc.crypt.info.get("method") + (f" (decrypted, {doc.crypt.info.get('opened_with')})" if doc.crypt.key else " (not decrypted)")) if doc.crypt else False,
                             "xref": "+".join(s["kind"] for s in doc.sections) or "scanned",
                             "incremental_updates": rep.data["incremental_updates"],
-                            "text_chars": text_chars, "fonts": len(rep.data["fonts"]), "images": len(img_out),
+                            "text_chars": text_chars, "fonts": len(rep.data["fonts"]),
+                            "embedded_font_programs": len(doc.font_programs), "images": len(img_out),
                             "outline_items": _count_outline(outl), "form_fields": len(fields), "embedded_files": len(emb_out),
                             "annotations": sum(len(p["annotations"]) for p in page_out)})
         if doc.crypt and not doc.crypt.key:
@@ -2188,7 +2337,18 @@ class PdfConverter:
             out.append(table(d["acroform"]["fields"], opts))
         if d["fonts"]:
             out.append("\n### Fonts\n")
-            out.append(table(d["fonts"], opts))
+            out.append(table([{k: v for k, v in f.items() if k not in ("font_program", "builtin_encoding")} |
+                              ({"program": f"{f['font_program'].get('kind')} {f['font_program'].get('object') or ''}".strip()
+                                + (f" -> child {f['font_program']['child']}" if "child" in f["font_program"] else "")
+                                + (f" ({f['font_program']['problem']})" if f["font_program"].get("problem") else "")}
+                               if f.get("font_program") else {}) for f in d["fonts"]], opts))
+            for f in d["fonts"]:
+                if f.get("builtin_encoding"):
+                    out.append(f"\nBuilt-in encoding of {esc(str(f.get('base_font') or f.get('resource')))} (glyph name -> code): "
+                               + esc(", ".join(f"{n}={c}" for n, c in f["builtin_encoding"].items())))
+        if d.get("font_programs"):
+            out.append("\n### Embedded font programs\n")
+            out.append(table([{k: v for k, v in fp.items() if k not in ("sha256",)} for fp in d["font_programs"]], opts))
         if d["images"]:
             out.append("\n### Images\n")
             out.append(table([{k: v for k, v in i.items() if k != "color_space" or True} for i in d["images"]], opts))
