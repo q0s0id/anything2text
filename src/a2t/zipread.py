@@ -52,6 +52,7 @@ class ZipEntry:
     encryption: str | None = None  # set by read(passwords=...): ZipCrypto / WinZip AES-n (AE-x) / strong
     password: str | None = None  # "ok" / "wrong" / "not given" (never the password itself)
     aes_auth_ok: bool | None = None
+    disk: int | None = None  # part number (0 = .z01) in a split / spanned archive
 
     @property
     def is_dir(self):
@@ -65,6 +66,8 @@ class ZipEntry:
         d = {"name": self.name, "method": METHODS.get(self.method, f"method_{self.method}"),
              "compressed_size": self.csize, "size": self.usize, "crc32": f"{self.crc:08x}",
              "modified": self.mtime, "local_header_offset": self.local_offset, "flags": self.flags}
+        if self.disk is not None:
+            d["part"] = self.disk + 1
         if self.is_dir:
             d["directory"] = True
         if self.encrypted:
@@ -90,12 +93,16 @@ class ZipEntry:
 
 
 class ZipArchive:
-    def __init__(self, data: bytes):
+    def __init__(self, data: bytes, disk_starts=None):
+        """disk_starts: for a split / spanned archive whose parts (.z01, .z02, ..., .zip) were joined into ``data``,
+        the offset of each part in ``data``; central-directory and local-header offsets are relative to their part."""
         self.data = data
+        self.disk_starts = list(disk_starts) if disk_starts else None
         self.warnings: list[str] = []
         self.comment = ""
         self.entries: list[ZipEntry] = []
         self.prefix_bytes = 0
+        self.disk = self.cd_disk = 0
         self._read()
 
     def _read(self):
@@ -111,12 +118,23 @@ class ZipArchive:
             return
         (_, disk, cd_disk, n_disk, n_total, cd_size, cd_off, clen) = struct.unpack_from("<IHHHHIIH", d, i)
         self.comment = d[i + 22:i + 22 + clen].decode("utf-8", "replace")
+        self.disk, self.cd_disk = disk, cd_disk
+        ds = self.disk_starts
         if cd_off == 0xFFFFFFFF or n_total == 0xFFFF:
             j = d.rfind(LOC64, 0, i)
             if j >= 0:
                 off64 = struct.unpack_from("<Q", d, j + 8)[0]
+                k = struct.unpack_from("<I", d, j + 4)[0]
+                if ds and 0 <= k < len(ds) and ds[k] is not None:
+                    off64 += ds[k]
                 if d[off64:off64 + 4] == EOCD64:
+                    cd_disk = struct.unpack_from("<I", d, off64 + 20)[0]
                     n_total, cd_size, cd_off = struct.unpack_from("<QQQ", d, off64 + 32)
+        if ds:
+            if cd_disk >= len(ds) or ds[cd_disk] is None:
+                self.warnings.append(f"central directory on part {cd_disk + 1}, which is not present")
+            else:
+                cd_off += ds[cd_disk]
         # self-extracting / prefixed archives: real CD position = eocd - cd_size
         if d[cd_off:cd_off + 4] != CENTRAL:
             guess = i - cd_size
@@ -139,10 +157,16 @@ class ZipArchive:
             name = raw.decode("utf-8" if fl & 0x800 else "cp437", "replace")
             extra = d[pos + 46 + nl:pos + 46 + nl + el]
             comment = d[pos + 46 + nl + el:pos + 46 + nl + el + cl].decode("utf-8", "replace")
+            if ds and dn == 0xFFFF:
+                dn = self._zip64_disk(extra, cs, us, lho, dn)  # before the sizes are replaced by their zip64 values
             if 0xFFFFFFFF in (cs, us, lho):
                 cs, us, lho = self._zip64(extra, cs, us, lho)
+            if ds:
+                lho = ds[dn] + lho if dn < len(ds) and ds[dn] is not None else len(d)  # missing part: header not found
             e = ZipEntry(name, m, fl, crc, cs, us, lho + self.prefix_bytes, dos_time(t, dt), extra, comment, ea, vm >> 8, vm & 0xFF, vn)
             e.dos_time_raw = t
+            if ds:
+                e.disk = dn
             self.entries.append(e)
             real += 46 + nl + el + cl
             pos += 46 + nl + el + cl
@@ -167,6 +191,19 @@ class ZipArchive:
                 break
             p += 4 + ln
         return cs, us, lho
+
+    @staticmethod
+    def _zip64_disk(extra, cs, us, lho, dn):
+        p = 0
+        while p + 4 <= len(extra):
+            hid, ln = struct.unpack_from("<HH", extra, p)
+            if hid == 1:
+                q = p + 4 + 8 * sum(1 for v in (us, cs, lho) if v == 0xFFFFFFFF)
+                if q + 4 <= p + 4 + ln:
+                    return struct.unpack_from("<I", extra, q)[0]
+                break
+            p += 4 + ln
+        return dn
 
     def _scan_local(self):
         d, pos = self.data, 0

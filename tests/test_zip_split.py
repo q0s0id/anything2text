@@ -1,0 +1,61 @@
+"""Split / spanned ZIP (Info-ZIP zip -s): opening the last part (name.zip) reads name.z01, name.z02 from the same
+directory; central-directory and local-header offsets are per part. Sample: tests/samples/zipsplit
+(tools/gen_zipsplit_samples.py); 7-Zip 25.01 extracts the same bytes."""
+import json
+import os
+import shutil
+
+from conftest import SAMPLES
+from a2t.core import Options
+from a2t.markdown import render
+from a2t.registry import convert_file
+
+D = os.path.join(SAMPLES, "zipsplit")
+EXP = json.load(open(os.path.join(D, "expected.json")))
+
+
+def test_split_zip_joined():
+    rep = convert_file(os.path.join(D, "split.zip"), Options())
+    assert rep.format_id == "zip" and not rep.warnings, rep.warnings
+    assert rep.summary["split_parts"] == 3 and [p["name"] for p in rep.data["parts"]] == \
+        ["split.z01", "split.z02", "split.zip (this file)"]
+    got = {e["name"]: rep.children[e["child"]].source["sha256"] for e in rep.data["entries"]}
+    assert got == EXP
+    assert {e["name"]: e["part"] for e in rep.data["entries"]} == \
+        {"words.txt": 1, "r1.bin": 1, "r2.bin": 1, "r3.bin": 2, "tail.txt": 3}
+    render(rep, Options())
+
+
+def test_split_zip_missing_part(tmp_path):
+    shutil.copy(os.path.join(D, "split.zip"), tmp_path / "split.zip")
+    shutil.copy(os.path.join(D, "split.z01"), tmp_path / "split.z01")
+    rep = convert_file(str(tmp_path / "split.zip"), Options())
+    assert rep.format_id == "zip" and not rep.errors
+    assert any("split.z02 not found" in w for w in rep.warnings)
+    exp_ok = {n for n in EXP if n not in ("r2.bin", "r3.bin")}  # r2 runs into the missing part, r3 is in it
+    assert {e["name"] for e in rep.data["entries"] if "child" in e and not e.get("warnings")} == exp_ok
+    bad = {e["name"]: e["warnings"] for e in rep.data["entries"] if e.get("warnings")}
+    assert set(bad) == {"r2.bin", "r3.bin"} and all("CRC-32 mismatch" in w for w in bad.values())
+
+
+def test_split_zip_first_part_alone(tmp_path):
+    shutil.copy(os.path.join(D, "split.z01"), tmp_path / "first.zip")
+    rep = convert_file(str(tmp_path / "first.zip"), Options())  # spanning marker, then local headers, no end record
+    assert rep.format_id == "zip" and not rep.errors
+    assert rep.data["entries"][0]["name"] == "words.txt"
+
+
+
+def test_bogus_disk_number_without_parts_read_as_is(tmp_path):
+    import io
+    import zipfile
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("a.txt", b"hello")
+    b = bytearray(buf.getvalue())
+    i = b.rfind(b"PK\x05\x06")
+    b[i + 4] = 1  # "number of this disk" = 1, but there is no .z01
+    (tmp_path / "x.zip").write_bytes(bytes(b))
+    rep = convert_file(str(tmp_path / "x.zip"), Options())
+    assert rep.format_id == "zip" and "parts" not in rep.data
+    assert rep.children[rep.data["entries"][0]["child"]].source["size"] == 5

@@ -39,7 +39,7 @@ There are **115 converters** (`python3 -m a2t --list-formats`). By family:
 - **Documents and mail**: PDF (encrypted ones too), DOCX/XLSX/PPTX/XLSB, ODF, legacy DOC/XLS/PPT (encrypted too), RTF,
   EPUB, HTML, CHM help files, EML/MBOX/MSG, TNEF (`winmail.dat`)
 - **Fonts**: TrueType/OpenType/WOFF/WOFF2, CFF, Type 1, AFM/PFM metrics, with glyph outlines as SVG paths
-- **Archives and data**: ZIP (password-protected too), 7-Zip `.7z` (incl. BCJ2 and password-protected), RAR 1.5 – 5 (full listing; RAR 1.5 / 2.0 / 2.9 – 4.x / 5 members decompressed), tar, gzip/bzip2/xz/zstd/brotli/LZ4/lzop, CAB (incl. LZX), cpio, SquashFS, OLE2, SQLite, JSON, CSV, XML, INI,
+- **Archives and data**: ZIP (password-protected and split `.z01` sets too), 7-Zip `.7z` (incl. BCJ2 and password-protected), RAR 1.5 – 5 (full listing; RAR 1.5 / 2.0 / 2.9 – 4.x / 5 members decompressed), tar, gzip/bzip2/xz/zstd/brotli/LZ4/lzop, CAB (incl. LZX), cpio, SquashFS, OLE2, SQLite, JSON, CSV, XML, INI,
   TOML, YAML, Windows registry hives, browser caches, Android boot images, U-Boot images
 - **Anything else** (`.bin`, `.dat`, …): files hidden inside the blob are found and converted, and you get a map of
   empty/text/compressed regions, entropy, record-size guesses and strings with offsets.

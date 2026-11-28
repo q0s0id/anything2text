@@ -57,12 +57,59 @@ class ZipConverter:
     description = "Every entry with metadata (method, sizes, CRC, times) and a fully converted child report per file."
 
     def sniff(self, head, path):
-        return 0.9 if head[:4] in (b"PK\x03\x04", b"PK\x05\x06") else 0.0
+        if head[:4] in (b"PK\x03\x04", b"PK\x05\x06") or head[:8] in (b"PK\x07\x08PK\x03\x04", b"PK00PK\x03\x04"):
+            return 0.9  # (a spanning marker first: split archive that fit in one part, or the first part)
+        if path and path.lower().endswith(".zip") and os.path.isfile(os.path.splitext(path)[0] + ".z01"):
+            return 0.9  # last part of a split archive: starts mid-data
+        return 0.0
+
+    @staticmethod
+    def split_parts(data, path):
+        """Split / spanned ZIP opened at its last part (name.zip, end record with a disk number > 0): the earlier parts
+        name.z01 .. name.zNN from the same directory -> (joined bytes, part starts, part list) or None."""
+        i = data.rfind(b"PK\x05\x06", max(0, len(data) - 65557))
+        if i < 0 or i + 22 > len(data) or not path or not os.path.isfile(path):
+            return None
+        disk = struct.unpack_from("<H", data, i + 4)[0]
+        if disk == 0 or disk == 0xFFFF:
+            return None
+        base = os.path.splitext(path)[0]
+        parts, starts, chunks, pos = [], [], [], 0
+        for k in range(1, disk + 1):
+            cand = [base + ext for ext in (f".z{k:02d}", f".Z{k:02d}", f".z{k}")]
+            fn = next((c for c in cand if os.path.isfile(c)), None)
+            size = os.path.getsize(fn) if fn else 0
+            if fn is None or pos + size > budget.inflate_cap():
+                parts.append({"name": os.path.basename(cand[0]), "missing": fn is None} if fn is None else
+                             {"name": os.path.basename(fn), "size": size, "not_read": "over the decompression budget"})
+                starts.append(None)  # entries in this part are not found
+                continue
+            with open(fn, "rb") as f:
+                b = f.read()
+            parts.append({"name": os.path.basename(fn), "size": len(b)})
+            starts.append(pos)
+            chunks.append(b)
+            pos += len(b)
+        if not chunks:
+            return None  # no earlier part next to it (or a writer that fills in a bogus disk number): read as is
+        parts.append({"name": os.path.basename(path) + " (this file)", "size": len(data)})
+        starts.append(pos)
+        chunks.append(data)
+        return b"".join(chunks), starts, parts
 
     def convert(self, data, path, opts) -> Report:
         from ..zipread import ZipArchive
         rep = Report(self.id, self.name)
-        z = ZipArchive(data)
+        split = self.split_parts(data, path)
+        parts = None
+        if split:
+            data, starts, parts = split
+            z = ZipArchive(data, disk_starts=starts)
+            missing = [p["name"] for p in parts if p.get("missing")]
+            if missing:
+                rep.warn(f"split ZIP: part(s) {', '.join(missing)} not found next to the last part; their entries are not read")
+        else:
+            z = ZipArchive(data)
         for w in z.warnings:
             rep.warn(w)
         pws = tuple(p for p in (getattr(opts, "passwords", ()) or ()) if p)
@@ -116,8 +163,12 @@ class ZipConverter:
             mt = z.read(z.get("mimetype")) or b""
             kind = f"OpenDocument/EPUB ({mt.decode('ascii', 'replace').strip()})"
         rep.data = {"archive_comment": z.comment, "entries": entries}
+        if parts:
+            rep.data["parts"] = parts
         rep.summary = {"kind": kind, "entries": len(z.entries), "files": sum(1 for e in z.entries if not e.is_dir),
                        "uncompressed_bytes": sum(e.usize for e in z.entries), "compressed_bytes": sum(e.csize for e in z.entries)}
+        if parts:
+            rep.summary["split_parts"] = len(parts)
         enc = [e for e in z.entries[:MAX_MEMBERS] if e.encrypted and not e.is_dir]
         if enc:
             states = {e.password for e in enc if e.password}
