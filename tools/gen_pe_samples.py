@@ -192,7 +192,7 @@ def exports(sec: Sec, dllname, funcs, text_rva):
     return start, end - start
 
 
-def build(is64, dll, overlay=b"", with_rich=True):
+def build(is64, dll, overlay=b"", with_rich=True, extra_resources=()):
     text = Sec(".text", 0x1000, 0x60000020)
     rdata = Sec(".rdata", 0x2000, 0x40000040)
     rsrc = Sec(".rsrc", 0x3000, 0x40000040)
@@ -210,7 +210,7 @@ def build(is64, dll, overlay=b"", with_rich=True):
         dbg_rva = rdata.add(struct.pack("<IIHHIIII", 0, 0x5F000000, 0, 0, 2, len(cv), cv_rva, 0))  # PointerToRawData patched later
         dirs[6] = (dbg_rva, 28)
         dirs[2] = resources(rsrc, [(16, 1, 0x409, version_info()), (24, 1, 0x409, MANIFEST), (10, "LOGO", 0x409, png()),
-                                   ("A2TDATA", "BLOB", 0, b"just some custom bytes")])
+                                   ("A2TDATA", "BLOB", 0, b"just some custom bytes")] + list(extra_resources))
     relocs = struct.pack("<IIHH", 0x1000, 12, 0x3000 | 0x10 if not is64 else 0xA000 | 0x10, 0)
     reloc.add(relocs)
     dirs[5] = (0x4000, len(relocs))
