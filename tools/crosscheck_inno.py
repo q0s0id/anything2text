@@ -94,7 +94,9 @@ def _n(x: str) -> str:
 
 
 # innoextract's flag wording -> a2t's (both normalised to lower-case alphanumerics)
-ALIAS = {"customdestinationname": "customdestname", "neveruninstall": "uninsneveruninstall", "alwaysuninstall": "uninsalwaysuninstall",
+ALIAS = {"uninstalldeletekeyifempty": "uninsdeleteentirekeyifempty", "uninstalldeletevalue": "uninsdeletevalue",
+         "uninstallclearvalue": "uninsclearvalue", "uninstallrestartdelete": "uninsrestartdelete",
+         "customdestinationname": "customdestname", "neveruninstall": "uninsneveruninstall", "alwaysuninstall": "uninsalwaysuninstall",
          "uninstalldeletekey": "uninsdeleteentirekey", "recursesubdirectoriesexternal": "recursesubdirsexternal",
          "createalldirs": "createallsubdirs", "64bit": "64bit", "32bit": "32bit"}
 
@@ -243,12 +245,29 @@ def main(argv):
             note = "innoextract cannot read it: self-checks only"
         else:
             rp, rs = ref
+            # innoextract keys locations by (chunk, offset, size, checksum): distinct locations with identical keys
+            # (e.g. two empty files of one solid chunk, Git for Windows) are listed / extracted once. Tolerated
+            # when every extra path of ours is such a twin.
+            keys = collections.Counter((e.get("chunk_offset"), e.get("offset_in_chunk"), e.get("size"),
+                                        e.get("sha256") or e.get("sha1") or e.get("md5")) for e in locs)
+            twin_locs = {e["index"] for e in locs if keys[(e.get("chunk_offset"), e.get("offset_in_chunk"), e.get("size"),
+                                                           e.get("sha256") or e.get("sha1") or e.get("md5"))] > 1}
+            twin_paths = {norm(f["destination"]) for f in ino["files"] if f["location"] in twin_locs}
+            extra = paths - rp
+            if extra and not rp - paths and set(extra) <= twin_paths:
+                note_twins = f"; {sum(extra.values())} twin location(s) innoextract lists once"
+                rp = paths
+                if shas is not None and rs != shas and not rs - shas and sum((shas - rs).values()) <= sum(extra.values()):
+                    rs = shas
+            else:
+                note_twins = ""
             if rp != paths:
                 probs.append(f"paths differ: only ours {list((paths - rp).items())[:5]}, only innoextract {list((rp - paths).items())[:5]}")
             if shas is not None and rs != shas:
                 probs.append(f"contents differ: {sum((shas - rs).values())} only ours, {sum((rs - shas).values())} only innoextract")
             note = f"{sum(rp.values())} files identical to innoextract" if shas is not None else \
                 f"{sum(rp.values())} paths identical to innoextract (Encryption=yes: contents encrypted)"
+            note += note_twins
             if fields:
                 fr = ref_fields(p, exe)
                 if fr is None:

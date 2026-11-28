@@ -1,9 +1,21 @@
 # anything2text — progress log
 
-Last updated: 2026-11-28 13:15 MSK (latest: **Inno Setup 6.5 – 7.2 setup data fully decoded (setup data 6.5.0, 6.5.2, 6.6.0, 6.6.1, 6.7.0, 7.0.0.1, 7.0.0.3, 7.1.1, 7.2.0: encryption header, ISSigKeys, per-entry Bitness, zstd; 9 ISCC releases under Wine, field-by-field identical to innoextract PR #210 for 6.5.0 – 7.0.0.3)**, then Inno Setup 5.5.0 – 6.4.x and NSIS installers; suite see the Inno 6.5+ entry)
+Last updated: 2026-11-28 15:10 MSK (latest: **Inno Setup solid chunks decoded incrementally (Git for Windows: >12 min -> 36 s; Git / KeePass / WinSCP identical to innoextract)**, before that **Inno Setup 6.5 – 7.2 setup data fully decoded (setup data 6.5.0, 6.5.2, 6.6.0, 6.6.1, 6.7.0, 7.0.0.1, 7.0.0.3, 7.1.1, 7.2.0: encryption header, ISSigKeys, per-entry Bitness, zstd; 9 ISCC releases under Wine, field-by-field identical to innoextract PR #210 for 6.5.0 – 7.0.0.3)**, then Inno Setup 5.5.0 – 6.4.x and NSIS installers; suite see the Inno 6.5+ entry)
 
 ## Done
 
+- Inno Setup big-installer speed + third-party cross-check (2026-11-28 14:15–15:10 MSK; suite 1223 passed, 5 skipped):
+  took over the uncommitted 6.5 – 7.2 work (cea621c; re-ran `crosscheck_inno.py --fields` against the PR #210 DEBUG
+  innoextract: all 70 ISCC builds ok, 42 field-compared, 7.1.1 / 7.2.0 self-checks; real Inno Setup 5.5.3 – 7.1.1 setups
+  re-verified). **Fix**: setup-1 solid chunks are now decoded incrementally (`_Chunks`: one streaming LZMA1 / LZMA2 /
+  zlib / bzip2 decompressor per chunk, extended in 8 MiB steps only as far as the locations need, budget charged once
+  per byte) instead of re-decoding the chunk from the start whenever a location lay past the decoded prefix: Git for
+  Windows 2.56.1 (setup data 7.0.0.3, 9541 files, 66 MB) went from not finishing in 12 min to 36 s, all 9536
+  checksums verified, no warnings. Cross-check: Git for Windows 2.56.1, KeePass 2.x and WinSCP setups (all 6.7.0 /
+  7.0.0.3) identical to innoextract PR #210 — paths, SHA-256 of every file and 19185 / 97 / 283 records
+  field-compared; crosscheck_inno.py learned innoextract's uninstall* flag wording and tolerates "twin" locations
+  (distinct locations with identical chunk / offset / size / checksum, e.g. two empty files, which innoextract lists
+  once). tests/test_inno.py +4 (incremental solid chunk per method, one decoder per chunk).
 - Inno Setup 6.5 – 7.2 setup data (2026-11-28 12:26–13:15 MSK; suite 1219 passed, 5 skipped): the record layouts of every
   setup data version after 6.4.3 transcribed from Shared.Struct.pas + Setup.MainFunc.pas / Compression.Base.pas at the
   jrsoftware/issrc tags (6.5.0 = is-6_5_0/1; 6.5.2 = 6.5.2–6.5.4; 6.6.0; 6.6.1; 6.7.0 = 6.7.0–6.7.4 + 7.0.0 preview 1;
@@ -1214,7 +1226,7 @@ glTF only count-checked (keyframe values not compared); no real ODF, OBJ/MTL or 
   add the ID to NEW_DECODED, `gen_inno_samples.py --iscc`); cross-check 7.1.1+ field by field once an innoextract
   reads them; XChaCha20 decryption (6.5+, PBKDF2-SHA256 key) with a user-supplied password option; ROPS disassembly of the compiled [Code] (function names, strings); ARC4 decryption with a
   user-supplied password option; setup-1.bin / disk slices next to the exe; pre-5.5 layouts (innoextract has them);
-  more third-party Inno installers in the cross-check (WinSCP, KeePass; Git for Windows done).
+  more third-party Inno installers in the cross-check (Git for Windows, KeePass, WinSCP done 15:10 MSK).
 - (NSIS, 2026-11-28 11:35 MSK) next: an LZMA+BCJ and an NSIS 2 Unicode sample (needs those makensis builds), EW_LOG
   opcode remap, NSIS 2 SetBrandingImage layout, follow jumps for $OUTDIR, more real installers (Firefox/7-Zip/Python
   launchers), plug-in DLL names in the listing, faster bzip2; then Inno Setup and InstallShield.

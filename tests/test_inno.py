@@ -254,3 +254,37 @@ def test_inno_guarded_unknown_new_version():
     for cut in (s0 + 64 + 30, s0 + 64 + 60, s0 + 300):
         r = convert_bytes(load("inno_iscc_720.exe")[:cut], "cut.exe")
         assert r.format_id == "pe" and r.warnings
+
+
+@pytest.mark.parametrize("method", ["lzma2", "lzma1", "zlib", "bzip2"])
+def test_inno_solid_chunk_decoded_incrementally(method, monkeypatch):
+    """A solid chunk is decoded once, extended as the locations ask for more (regression: Git for Windows, 9.5k files
+    in one solid chunk, re-decoded the chunk per file and did not finish in 12 minutes)."""
+    import bz2
+    import lzma
+    from a2t import budget
+    payload = b"".join(hashlib.sha256(i.to_bytes(4, "little")).digest() * 7 for i in range(9000))  # ~2 MB
+    if method == "lzma2":
+        raw = bytes([16]) + lzma.compress(payload, format=lzma.FORMAT_RAW, filters=[{"id": lzma.FILTER_LZMA2, "dict_size": 1 << 20}])
+    elif method == "lzma1":
+        props = bytes([3 + 9 * 0 + 45 * 2]) + struct.pack("<I", 1 << 20)
+        raw = props + lzma.compress(payload, format=lzma.FORMAT_RAW, filters=[
+            {"id": lzma.FILTER_LZMA1, "dict_size": 1 << 20, "lc": 3, "lp": 0, "pb": 2}])
+    elif method == "zlib":
+        raw = zlib.compress(payload)
+    else:
+        raw = bz2.compress(payload)
+    data = b"pad!" + b"zlb\x1a" + raw
+    monkeypatch.setattr(I._Chunks, "STEP", 1 << 16)
+    made = []
+    orig = I._Chunks._decoder
+    monkeypatch.setattr(I._Chunks, "_decoder", lambda self, r: made.append(1) or orig(self, r))
+    with budget.scope():
+        c = I._Chunks(data, 4, method, None)
+        pos = 0
+        for n in [1, 100, 70000, 5, 300000, 1000000, 12345, len(payload) - 1382451]:
+            ck = c.get(0, len(raw), pos + n, True, False)
+            assert bytes(ck[pos:pos + n]) == payload[pos:pos + n]
+            pos += n
+        assert pos == len(payload) and made == [1]
+        assert budget._state().inflated <= len(payload)

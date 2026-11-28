@@ -718,49 +718,89 @@ def unfilter_calls(b: bytes, flip: bool, old4108: bool = False, block: int = 0x1
 
 # ------------------------------------------------------------------------------------------------------- chunks
 class _Chunks:
+    """setup-1 chunk reader. Solid chunks are decoded incrementally: one streaming decompressor per chunk is kept and
+    only extended as far as the file locations need (locations come in chunk order), so a big solid chunk is decoded
+    once instead of once per file and only what is referenced is charged to the decompression budget."""
+    STEP = 8 << 20
+
     def __init__(self, data, base, method, rep):
         self.data, self.base, self.method, self.rep = data, base, method, rep
-        self.cache = {}
+        self.key, self.state = None, None  # state: [decoder | None, output bytearray, done, pending input]
+
+    def _decoder(self, raw: bytes):
+        m = self.method
+        if m == "lzma1":
+            if len(raw) < 5:
+                raise InnoError("LZMA properties truncated")
+            p = raw[0]
+            if p >= 9 * 5 * 5:
+                raise InnoError(f"bad LZMA properties byte {p:#x}")
+            ds = max(struct.unpack_from("<I", raw, 1)[0], 4096)
+            return lzma.LZMADecompressor(lzma.FORMAT_RAW, filters=[{"id": lzma.FILTER_LZMA1, "dict_size": ds, "lc": p % 9,
+                                                                    "lp": (p // 9) % 5, "pb": p // 45}]), raw[5:]
+        if m == "lzma2":
+            if not raw:
+                raise InnoError("LZMA2 properties missing")
+            p = raw[0]
+            if p > 40:
+                raise InnoError(f"bad LZMA2 dictionary property {p}")
+            ds = 0xFFFFFFFF if p == 40 else (2 | (p & 1)) << (p // 2 + 11)
+            return lzma.LZMADecompressor(lzma.FORMAT_RAW, filters=[{"id": lzma.FILTER_LZMA2, "dict_size": max(ds, 4096)}]), raw[1:]
+        if m == "zlib":
+            return zlib.decompressobj(), raw
+        if m == "bzip2":
+            return bz2.BZ2Decompressor(), raw
+        raise InnoError(f"unknown compression {m}")
 
     def get(self, off: int, csize: int, need: int, compressed: bool, encrypted: bool):
         key = (off, compressed)
-        c = self.cache.get(key)
-        if c is not None and (c[1] or len(c[0]) >= need):
-            return c[0]
-        p = self.base + off
-        if bytes(self.data[p:p + 4]) != b"zlb\x1a":
-            raise InnoError(f"no zlb chunk magic at {p}")
-        raw = self.data[p + 4:p + 4 + csize]
-        if len(raw) < csize:
-            raise InnoError(f"chunk at {p} truncated ({len(raw)} of {csize} bytes)")
-        if encrypted:
-            raise InnoError("chunk is encrypted (password-protected installer)")
-        cap = budget.inflate_cap(floor=need)
-        if not compressed or self.method == "stored":
-            out, done = bytes(raw), True
-        elif self.method == "lzma1":
-            out, done = _lzma1_raw(bytes(raw), max(cap, need))
-        elif self.method == "lzma2":
-            out, done = _lzma2_raw(bytes(raw), max(cap, need))
-        elif self.method == "zlib":
-            d = zlib.decompressobj()
-            out = d.decompress(bytes(raw), max(cap, need))
-            done = d.eof
-        elif self.method == "zstd":
-            from .. import zstd
-            try:
-                out = zstd.decompress(bytes(raw), max_output=max(cap, need))
-            except zstd.ZstdError as ex:
-                raise InnoError(f"zstd: {ex}") from None
-            done = True
-        elif self.method == "bzip2":
-            d = bz2.BZ2Decompressor()
-            out = d.decompress(bytes(raw), max(cap, need))
-            done = d.eof
-        else:
-            raise InnoError(f"unknown compression {self.method}")
-        budget.charge(len(out))
-        self.cache = {key: (out, done)}  # keep one chunk (solid chunks are read in order)
+        st = self.state if self.key == key else None
+        if st is None:
+            p = self.base + off
+            if bytes(self.data[p:p + 4]) != b"zlb\x1a":
+                raise InnoError(f"no zlb chunk magic at {p}")
+            raw = self.data[p + 4:p + 4 + csize]
+            if len(raw) < csize:
+                raise InnoError(f"chunk at {p} truncated ({len(raw)} of {csize} bytes)")
+            if encrypted:
+                raise InnoError("chunk is encrypted (password-protected installer)")
+            self.key = key
+            if not compressed or self.method == "stored":
+                out = bytes(raw)
+                budget.charge(len(out))
+                self.state = st = [None, out, True, b""]
+            elif self.method == "zstd":
+                from .. import zstd
+                try:
+                    out = zstd.decompress(bytes(raw), max_output=max(budget.inflate_cap(floor=need), need))
+                except zstd.ZstdError as ex:
+                    raise InnoError(f"zstd: {ex}") from None
+                budget.charge(len(out))
+                self.state = st = [None, out, True, b""]
+            else:
+                dec, inp = self._decoder(bytes(raw))
+                self.state = st = [dec, bytearray(), False, inp]
+        dec, out, done, inp = st
+        if not done and len(out) < need:
+            # never past the per-stream / total caps (the cap is lifted to what the locations need)
+            limit = len(out) + min(budget.remaining(), max(budget.inflate_cap(floor=need), need) - len(out))
+            while not done and len(out) < need and len(out) < limit:
+                want = min(max(need - len(out), self.STEP), limit - len(out))
+                if want <= 0:
+                    break
+                if isinstance(dec, lzma.LZMADecompressor) or isinstance(dec, bz2.BZ2Decompressor):
+                    got = dec.decompress(inp, max_length=want)
+                    inp = b""
+                    done = dec.eof or (dec.needs_input and not got)
+                else:  # zlib
+                    got = dec.decompress(inp, want)
+                    inp = dec.unconsumed_tail
+                    done = dec.eof or (not inp and not got)
+                if not got and not done:
+                    done = True
+                out += got
+                budget.charge(len(got))
+            st[1], st[2], st[3] = out, done, inp
         return out
 
 
@@ -1114,7 +1154,7 @@ def _files(data, info, de, L, ldr, path, opts, rep, cov, ends):
         except (InnoError, lzma.LZMAError, zlib.error, OSError, EOFError) as ex:
             rep.warn(f"Inno {name!r}: chunk not decoded: {type(ex).__name__}: {ex}")
             continue
-        b = ck[e["offset_in_chunk"]:e["offset_in_chunk"] + e["size"]]
+        b = bytes(ck[e["offset_in_chunk"]:e["offset_in_chunk"] + e["size"]])
         if len(b) < e["size"]:
             rep.warn(f"Inno {name!r}: only {len(b)} of {e['size']} bytes decoded")
             e["complete"] = False
