@@ -16,8 +16,8 @@ fonts_cid_programs.pdf  Type 0 fonts without ToUnicode:
         A's advance (48 pt at 12 pt) -> no space only when /W is looked up by CID (not by the code 0x41)
     C4  CIDFontType0, FontFile3 /CIDFontType0C (the bare CID CFF: glyph names cidNNNNN, no cmap) -> records, no Unicode;
         FDArray FontMatrix 1/2048 applied; /W [3 [646] 537 [700]] (CID 537: 700 vs 579.1 mismatch)
-    C5  CIDFontType2 with /Encoding /UniJIS-UCS2-H (predefined, no code -> CID table here) -> map recorded, text not
-        guessed
+    C5  CIDFontType2 with /Encoding /UniJIS-UCS2-H (predefined, no code -> CID table here) -> map recorded, text decoded
+        from the UCS-2 codes (since 2026-11-28 06:40 MSK)
 fonts_unused_resources.pdf  fonts no text operator selects (found by the resource sweep):
     T1 used Type 3 font whose /Resources list font R1 (TrueType, embedded); U1 page resource never selected (symbolic
     TrueType, (3,0) cmap); D1 AcroForm /DR font (Helvetica, not embedded); X1 Form XObject resource never drawn; 99 0 obj a

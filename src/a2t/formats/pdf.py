@@ -16,6 +16,7 @@ from __future__ import annotations
 import codecs
 import hashlib
 import re
+import unicodedata
 import struct
 
 from .. import budget
@@ -693,29 +694,159 @@ _ACC = {"acute": "\u0301", "grave": "\u0300", "circumflex": "\u0302", "dieresis"
         "ring": "\u030a", "cedilla": "\u0327", "caron": "\u030c"}
 
 
-def glyph_to_unicode(name: str) -> str | None:
-    if name in GLYPHS:
-        return GLYPHS[name]
-    base = name.split(".")[0].split("_")[0]
-    if len(base) == 1:
-        return base
+# Glyph names of the Computer Modern / AMS (CMSY, CMMI, CMEX, MSAM/MSBM) Type 1 fonts that are not in the Adobe Glyph
+# List (pdfTeX output without ToUnicode); size / extension variants of CMEX (parenleftbig, summationdisplay,
+# braceleftmid ...) resolve to their base name in _tex_variant.
+TEX_GLYPHS = {
+    "epsilon1": "ε", "pi1": "ϖ", "rho1": "ϱ", "sigma1": "ς", "phi1": "φ", "theta1": "ϑ", "omega1": "ϖ", "prime": "′",
+    "owner": "∋", "triangle": "△", "triangleinv": "▽", "negationslash": "\u0338", "mapsto": "↦", "Rfractur": "ℜ",
+    "Ifractur": "ℑ", "latticetop": "⊤", "unionmulti": "⊎", "turnstileleft": "⊢", "turnstileright": "⊣",
+    "floorleft": "⌊", "floorright": "⌋", "ceilingleft": "⌈", "ceilingright": "⌉", "angbracketleft": "⟨",
+    "angbracketright": "⟩", "bardbl": "‖", "arrowbothv": "↕", "arrowdblbothv": "⇕", "wreathproduct": "≀",
+    "coproduct": "∐", "unionsq": "⊔", "intersectionsq": "⊓", "subsetsqequal": "⊑", "supersetsqequal": "⊒",
+    "diamondmath": "⋄", "circleminus": "⊖", "circledivide": "⊘", "circledot": "⊙", "circlecopyrt": "◯",
+    "equivasymptotic": "≍", "precedesequal": "⪯", "followsequal": "⪰", "lessmuch": "≪", "greatermuch": "≫",
+    "precedes": "≺", "follows": "≻", "arrownortheast": "↗", "arrowsoutheast": "↘", "arrownorthwest": "↖",
+    "arrowsouthwest": "↙", "similarequal": "≃", "star": "⋆", "vector": "\u20d7", "tie": "\u0361", "flat": "♭",
+    "natural": "♮", "sharp": "♯", "slurbelow": "⌣", "slurabove": "⌢", "harpoonleftup": "↼", "harpoonleftdown": "↽",
+    "harpoonrightup": "⇀", "harpoonrightdown": "⇁", "arrowlefttophalf": "↼", "arrowleftbothalf": "↽",
+    "arrowrighttophalf": "⇀", "arrowrightbothalf": "⇁", "contintegral": "∮", "visiblespace": "␣", "cwm": "\u200c",
+    "suppress": "\u0337", "hatwide": "ˆ", "tildewide": "˜", "arrowvertex": "⏐", "arrowdblvertex": "‖",
+    "radicalvertex": "⎷", "bracehtipdownleft": "⏝", "bracehtipdownright": "⏝", "bracehtipupleft": "⏜",
+    "bracehtipupright": "⏜", "squaresolid": "■", "square": "□", "lozenge": "◊", "lozengesolid": "⧫",
+    "dotlessj": "ȷ", "longs": "ſ", "Ifraktur": "ℑ", "Rfraktur": "ℜ", "checkmark": "✓", "maltesecross": "✠",
+    "emptyset": "∅", "diamondsolid": "◆", "tildewider": "˜", "tildewidest": "˜", "hatwider": "ˆ", "hatwidest": "ˆ",
+    "arrowhookleft": "↩", "arrowhookright": "↪", "subsetnoteql": "⊊", "supersetnoteql": "⊋", "notexistential": "∄",
+    "vextendsingle": "∣", "vextenddouble": "∥", "measuredangle": "∡", "sphericalangle": "∢", "dotplus": "∔",
+    "circlering": "⊚", "circleasterisk": "⊛", "circleminus1": "⊖", "squareplus": "⊞", "squareminus": "⊟",
+    "squaremultiply": "⊠", "squaredot": "⊡", "intercal": "⊺", "lessorequalslant": "⩽", "greaterorequalslant": "⩾",
+    "lessorsimilar": "≲", "greaterorsimilar": "≳", "lessequalgreater": "⋚", "greaterequalless": "⋛",
+    "subsetdblequal": "⫅", "supersetdbl": "⋑", "subsetdbl": "⋐", "uniondbl": "⋓", "intersectiondbl": "⋒",
+    "notsubseteql": "⊈", "notsupersetequal": "⊉", "notlessequal": "≰", "notgreaterequal": "≱", "notless": "≮",
+    "notgreater": "≯", "notelement": "∉", "notequal": "≠", "notarrowright": "↛", "notarrowleft": "↚",
+    "arrowtailright": "↣", "arrowtailleft": "↢", "arrowtwoheadright": "↠", "arrowtwoheadleft": "↞",
+    "arrowsquiggleright": "⇝", "arrowparrleftright": "⇆", "arrowparrrightleft": "⇄", "arrowdblright1": "⇒",
+    "therefore": "∴", "because": "∵", "Finv": "Ⅎ", "Game": "⅁", "complement": "∁", "eth": "ð", "Bbbk": "𝕜",
+    "planckover2pi": "ℏ", "planckover2pi1": "ℏ", "mho": "℧", "angle": "∠", "backprime": "‵", "lessdot": "⋖",
+    "greaterdot": "⋗", "multicloseleft": "⋉", "multicloseright": "⋊", "followsorequal": "≽", "precedesorequal": "≼",
+    "trianglerightequal": "⊵", "triangleleftequal": "⊴", "triangleright": "▷", "triangleleft": "◁",
+    "triangleup": "△", "triangledown": "▽", "trianglesolid": "▲", "triangleinvsolid": "▼", "trianglerightsolid": "▶",
+    "triangleleftsolid": "◀", "checkmark1": "✓", "yen1": "¥", "circleR": "®", "circleS": "Ⓢ", "forces": "⊩",
+    "satisfies": "⊨", "defines": "≜", "equalsdots": "≑", "orunderscore": "⊻", "barwedge": "⊼", "curlyvee": "⋎",
+    "curlywedge": "⋏", "smile": "⌣", "frown": "⌢", "mapstochar": "\u21a6", "lscript": "ℓ", "dotlessjmath": "ȷ",
+}
+_TEX_VARIANT = re.compile(r"(.+?)(?:big|Big|bigg|Bigg|text|display|tp|bt|ex|mid|bigtp|bigbt|Bigtp|Bigbt)$")
+
+
+def _tex_variant(name: str) -> str | None:
+    m = _TEX_VARIANT.fullmatch(name)
+    if not m or len(m.group(1)) < 3:
+        return None
+    b = m.group(1)
+    if b in TEX_GLYPHS:
+        return TEX_GLYPHS[b]
+    if b in GLYPHS:
+        return GLYPHS[b]
+    return _agl().get(b)
+
+
+_AGL = None
+
+
+def _agl() -> dict:
+    """Adobe Glyph List + TeX font names: name -> Unicode string, parsed on first use from agl_data (the ZapfDingbats
+    names a1..a191 are kept apart in _zapf(): generic subset fonts use names like /a12 for unrelated glyphs)."""
+    global _AGL
+    if _AGL is None:
+        from . import agl_data
+        d = {}
+        for txt in (agl_data.AGL_TEXT,):
+            for ln in txt.splitlines():
+                nm, _, cps = ln.partition(";")
+                try:
+                    d[nm] = "".join(chr(int(h, 16)) for h in cps.split("+"))
+                except ValueError:
+                    continue
+        d.update(TEX_GLYPHS)
+        _AGL = d
+    return _AGL
+
+
+_ZAPF = None
+
+
+def _zapf() -> dict:
+    global _ZAPF
+    if _ZAPF is None:
+        from . import agl_data
+        d = {}
+        for ln in agl_data.ZAPF_TEXT.splitlines():
+            nm, _, cps = ln.partition(";")
+            d[nm] = "".join(chr(int(h, 16)) for h in cps.split("+"))
+        _ZAPF = d
+    return _ZAPF
+
+
+def builtin_std14_table(which: str) -> list:
+    """Built-in encoding of the standard-14 Symbol / ZapfDingbats fonts as a 256-entry Unicode table."""
+    from . import agl_data
+    enc = agl_data.SYMBOL_ENCODING if which == "Symbol" else agl_data.ZAPF_ENCODING
+    t = ["\ufffd"] * 256
+    for c, nm in enc.items():
+        u = (_zapf().get(nm) if which != "Symbol" else None) or glyph_to_unicode(nm)
+        if u is not None:
+            t[c] = u
+    return t
+
+
+def _glyph_component(base: str) -> str | None:
     if base in GLYPHS:
         return GLYPHS[base]
+    agl = _agl()
+    if base in agl:
+        return agl[base]
     m = re.fullmatch(r"uni((?:[0-9A-F]{4})+)", base)
     if m:
         h = m.group(1)
-        try:
-            return "".join(chr(int(h[i:i + 4], 16)) for i in range(0, len(h), 4))
-        except ValueError:
-            return None
+        cps = [int(h[i:i + 4], 16) for i in range(0, len(h), 4)]
+        if all(not 0xD800 <= c <= 0xDFFF for c in cps):
+            return "".join(chr(c) for c in cps)
+        return None
     m = re.fullmatch(r"u([0-9A-F]{4,6})", base)
-    if m and int(m.group(1), 16) <= 0x10FFFF:
+    if m and int(m.group(1), 16) <= 0x10FFFF and not 0xD800 <= int(m.group(1), 16) <= 0xDFFF:
         return chr(int(m.group(1), 16))
+    if len(base) == 1:
+        return base
+    u = _tex_variant(base)
+    if u is not None:
+        return u
     for acc, comb in _ACC.items():
         if base.endswith(acc) and len(base) == len(acc) + 1:
             import unicodedata
             return unicodedata.normalize("NFC", base[0] + comb)
     return None
+
+
+def glyph_to_unicode(name: str) -> str | None:
+    """Glyph name -> Unicode following the AGL specification: the part before the first '.' is split at '_' into
+    components (ligatures), each looked up in the built-in table, the Adobe Glyph List, the TeX font names, then as
+    uniXXXX[XXXX...] / uXXXX[XX] / single characters / letter + accent; None when any component is unknown."""
+    if name in GLYPHS:
+        return GLYPHS[name]
+    agl = _agl()
+    if name in agl:
+        return agl[name]
+    base = name.split(".")[0]
+    if not base:
+        return None
+    parts = base.split("_")
+    out = []
+    for comp in parts:
+        u = _glyph_component(comp)
+        if u is None:
+            return None
+        out.append(u)
+    return "".join(out)
 
 
 def _code_named_glyph(name: str, code: int) -> str | None:
@@ -809,6 +940,8 @@ def parse_cmap(data: bytes) -> dict:
                         continue
                     for j, code in enumerate(range(lo, hi + 1)):
                         cm[code.to_bytes(len(a), "big")] = dst + j
+        elif k == "kw" and v == "usecmap" and stack:
+            out["usecmap"] = str(stack[-1])
         elif k == "name":
             stack.append(v)
             if len(stack) >= 2 and stack[-2] == "CMapName":
@@ -1233,8 +1366,7 @@ class Doc:
                 # zlib streams cut short: keep what inflates
                 if f == "FlateDecode":
                     try:
-                        d = __import__("zlib").decompressobj()
-                        part = d.decompress(data, budget.MAX_INFLATE_STREAM)
+                        part = _inflate_partial(data, budget.MAX_INFLATE_STREAM)
                         if part:
                             info["problem"] += f" (partial: {len(part)} bytes recovered)"
                             data = _predict(part, parms)
@@ -1246,7 +1378,121 @@ class Doc:
         return data
 
 
+def _inflate_partial(data: bytes, limit: int) -> bytes:
+    """Inflate a damaged zlib stream as far as it goes (bad distance / checksum / truncation midway): fed in chunks,
+    the chunk holding the error byte by byte, so everything before the damage is kept (what poppler/pdf.js show)."""
+    import zlib
+    for wbits in (15, -15):
+        d = zlib.decompressobj(wbits)
+        out = []
+        n = 0
+        pos = 0
+        try:
+            while pos < len(data) and n < limit:
+                chunk = data[pos:pos + 4096]
+                try:
+                    probe = d.copy()
+                    piece = d.decompress(chunk)
+                except zlib.error:
+                    d = probe
+                    for i in range(len(chunk)):
+                        try:
+                            piece = d.decompress(chunk[i:i + 1])
+                        except zlib.error:
+                            raise
+                        out.append(piece)
+                        n += len(piece)
+                    break
+                out.append(piece)
+                n += len(piece)
+                pos += 4096
+                if d.eof:
+                    break
+        except zlib.error:
+            pass
+        res = b"".join(out)[:limit]
+        if res:
+            return res
+    return b""
+
+
 # ------------------------------------------------------------------ fonts
+
+# ------------------------------------------------------------------ predefined CJK CMaps + Adobe CID collections
+
+_CS_UNI = {
+    "UCS2": [(2, 0x0000, 0xFFFF)],
+    "UTF16": [(2, 0x0000, 0xD7FF), (2, 0xE000, 0xFFFF), (4, 0xD800DC00, 0xDBFFDFFF)],
+    "UTF8": [(1, 0x00, 0x7F), (2, 0xC280, 0xDFBF), (3, 0xE08080, 0xEFBFBF), (4, 0xF0808080, 0xF48FBFBF)],
+    "UTF32": [(4, 0x0000, 0x10FFFF)],
+}
+_PREDEF_UNI = re.compile(r"Uni(?:JIS|JIS2004|JISX0213|JISX02132004|JISPro|GB|CNS|KS|AKR)-(UCS2|UTF16|UTF8|UTF32)(?:-HW)?-[HV]")
+_ISO2022 = [(2, 0x2121, 0x7E7E)]
+# (name pattern, Python codec, ISO-2022 form (add 0x80 to each byte), codespace)
+_PREDEF_LEGACY = [
+    (r"(?:78|78ms|83pv|90ms|90msp|90pv|Add|Ext)-RKSJ-[HV]", "cp932", False,
+     [(1, 0x00, 0x80), (1, 0xA0, 0xDF), (1, 0xFD, 0xFF), (2, 0x8140, 0x9FFC), (2, 0xE040, 0xFCFC)]),
+    (r"(?:78-)?EUC-[HV]", "euc_jp", False, [(1, 0x00, 0x80), (2, 0x8EA0, 0x8EDF), (2, 0xA1A1, 0xFEFE)]),
+    (r"(?:78|Add|Ext|NWP|Hojo|Hankaku|Hiragana|Katakana|Roman|WP-Symbol)?-?[HV]", "euc_jp", True, _ISO2022),
+    (r"(?:GB|GBpc|GBT|GBTpc)-EUC-[HV]", "gb2312", False, [(1, 0x00, 0x80), (1, 0xFD, 0xFF), (2, 0xA1A1, 0xFEFE)]),
+    (r"(?:GB|GBT)-[HV]", "gb2312", True, _ISO2022),
+    (r"GBKp?-EUC-[HV]", "gbk", False, [(1, 0x00, 0x80), (2, 0x8140, 0xFEFE)]),
+    (r"GBK2K-[HV]", "gb18030", False, [(1, 0x00, 0x80), (2, 0x8140, 0xFEFE), (4, 0x81308130, 0xFE39FE39)]),
+    (r"(?:B5|B5pc|ETen-B5|ETenms-B5)-[HV]", "cp950", False, [(1, 0x00, 0x80), (1, 0xFD, 0xFF), (2, 0xA140, 0xFEFE)]),
+    (r"HKscs-B5-[HV]", "big5hkscs", False, [(1, 0x00, 0x80), (2, 0x8740, 0xFEFE)]),
+    (r"(?:KSC|KSCpc)-EUC-[HV]", "euc_kr", False, [(1, 0x00, 0x80), (2, 0xA1A1, 0xFEFE)]),
+    (r"KSCms-UHC(?:-HW)?-[HV]", "cp949", False, [(1, 0x00, 0x80), (2, 0x8141, 0xFEFE)]),
+    (r"KSC-[HV]", "euc_kr", True, _ISO2022),
+    (r"KSC-Johab-[HV]", "johab", False, [(1, 0x00, 0x80), (2, 0x8441, 0xFFFF)]),
+]
+
+
+def predefined_cmap(name: str):
+    """Predefined CJK CMap name -> (kind, codec or UTF form, iso2022, codespace) or None. The text of codes in these
+    CMaps is decoded directly (Unicode CMaps by their UTF form, legacy CMaps with the matching Python codec) — the
+    code -> CID tables themselves are not built in."""
+    if not isinstance(name, str):
+        return None
+    m = _PREDEF_UNI.fullmatch(name)
+    if m:
+        return ("unicode", m.group(1), False, _CS_UNI[m.group(1)])
+    for pat, codec, iso, cs in _PREDEF_LEGACY:
+        if re.fullmatch(pat, name):
+            return ("codec", codec, iso, cs)
+    return None
+
+
+_COLLECTIONS = {}
+
+
+def adobe_collection(ordering: str):
+    """Adobe-<ordering> CID -> Unicode (Japan1, GB1, CNS1, Korea1, KR) decoded on first use, else None."""
+    if ordering in _COLLECTIONS:
+        return _COLLECTIONS[ordering]
+    from . import cid_unicode_data
+    parts = cid_unicode_data.TABLES.get(ordering)
+    m = None
+    if parts:
+        import base64
+        import zlib
+        txt = zlib.decompress(base64.b85decode("".join(parts))).decode()
+        m = {}
+        prev_c, prev_u = -1, 0
+        for ln in txt.split("\n"):
+            gap, cnt, val = ln.split(",")
+            c = prev_c + 1 + int(gap, 16)
+            n = int(cnt, 16)
+            if n == 0:
+                m[c] = "".join(chr(int(h, 16)) for h in val.split("+"))
+                prev_c = c
+                continue
+            u = prev_u + int(val, 16)
+            for k in range(n):
+                m[c + k] = chr(u + k)
+            prev_c, prev_u = c + n - 1, u + n - 1
+    _COLLECTIONS[ordering] = m
+    return m
+
 
 class Font:
     def __init__(self, doc: Doc, fd, name):
@@ -1274,6 +1520,11 @@ class Font:
         self.cid_to_gid_desc = None
         self.width_check = None
         self._code_names = {}      # simple fonts: code -> glyph name (Differences / built-in / StandardEncoding)
+        self._tu_codespace = None  # ToUnicode codespace when it disagrees with the Encoding CMap's (reported)
+        self._tu_base = None       # ToUnicode 'usecmap' of an Adobe-<Ordering>-UCS2 CMap: that table
+        self.predef = None         # Type0 with a predefined CJK CMap: (kind, codec, iso2022, codespace)
+        self.collection = None     # Type0: Adobe character collection (CIDSystemInfo Registry Adobe) with a CID table
+        self.collection_name = None
         enc = r(self.d.get("Encoding"))
         self._enc = enc
         tu = r(self.d.get("ToUnicode"))
@@ -1283,6 +1534,9 @@ class Font:
                 try:
                     self.cmap = parse_cmap(data)
                     self.codespace = self.cmap["codespace"]
+                    um = re.fullmatch(r"Adobe-(Japan1|GB1|CNS1|Korea1|KR)-UCS2", self.cmap.get("usecmap") or "")
+                    if um:  # ToUnicode built on Adobe's CID -> Unicode CMap: codes it does not list come from that table
+                        self._tu_base = adobe_collection(um.group(1))
                     if tu.ref:
                         doc.streams_used.add(tu.ref.num)
                 except Exception as ex:  # noqa: BLE001
@@ -1326,6 +1580,11 @@ class Font:
                         ecs = ec["codespace"]
                         if ec.get("cid"):
                             self._code_cid = ec["cid"]
+                        base_pre = predefined_cmap(ec.get("usecmap"))
+                        if base_pre:  # embedded CMap on top of a predefined one ('usecmap'): its codespace + text
+                            ecs = list(ecs) + [r_ for r_ in base_pre[3] if r_ not in ecs]
+                            if not self._code_cid:
+                                self.predef = base_pre
                         if not cname:
                             m = re.search(rb"/CMapName\s*/([^\s/\[\]<>(){}]+)", data)
                             cname = m.group(1).decode("latin-1") if m else None
@@ -1333,13 +1592,39 @@ class Font:
                         doc.rep.warn(f"font {name}: embedded CMap: {ex}")
                 if enc.ref:
                     doc.streams_used.add(enc.ref.num)
-                if ecs and not self.codespace:
+                if ecs:
+                    if self.codespace and self.codespace != ecs:
+                        self._tu_codespace = self.codespace
                     self.codespace = ecs
                 self.encoding_desc = f"embedded CMap {cname or '(unnamed)'}"
                 if not self.cmap:
                     self.encoding_desc += " (no ToUnicode — codes shown as CIDs)"
-            elif enc not in ("Identity-H", "Identity-V") and not self.cmap:
-                self.encoding_desc = f"{enc} (predefined CMap, no ToUnicode — codes shown as CIDs)"
+            elif enc in ("Identity-H", "Identity-V"):
+                # the Encoding CMap splits the codes, not the ToUnicode CMap (whose codespace is often bogus, e.g.
+                # <00>-<FF> + <0100>-<FFFF> while every code is 2 bytes)
+                if self.codespace and self.codespace != [(2, 0, 0xFFFF)]:
+                    self._tu_codespace = self.codespace
+                self.codespace = [(2, 0, 0xFFFF)]
+            else:
+                self.predef = predefined_cmap(enc)
+                if self.predef:
+                    self.codespace = self.predef[3]
+                    if not self.cmap:
+                        how = (f"{self.predef[1]} code units" if self.predef[0] == "unicode"
+                               else f"the {self.predef[1]} codec")
+                        self.encoding_desc = f"{enc} (predefined CMap, no ToUnicode — text decoded from {how})"
+                elif not self.cmap:
+                    self.encoding_desc = f"{enc} (predefined CMap, no ToUnicode — codes shown as CIDs)"
+            csi = r(df.get("CIDSystemInfo"))
+            if isinstance(csi, dict):
+                reg, ordg = text_string(r(csi.get("Registry"))), text_string(r(csi.get("Ordering")))
+                if reg and ordg:
+                    self.collection_name = f"{reg}-{ordg}-{_int(r(csi.get('Supplement')))}"
+                if reg == "Adobe" and ordg in ("Japan1", "GB1", "CNS1", "Korea1", "KR") and not self.predef:
+                    try:
+                        self.collection = adobe_collection(ordg)
+                    except Exception as ex:  # noqa: BLE001
+                        doc.rep.warn(f"font {name}: Adobe-{ordg} CID table not loaded: {type(ex).__name__}: {ex}")
         else:
             self.fd = r(self.d.get("FontDescriptor"))
             fc = _int(r(self.d.get("FirstChar")))
@@ -1362,8 +1647,8 @@ class Font:
             if base_name is None:
                 base_name = ("Symbolic (built-in)" if std14.startswith(("Symbol", "ZapfDingbats")) else "StandardEncoding")
             self.table = std_table(base_name if isinstance(base_name, str) else "StandardEncoding")
-            if std14.startswith("Symbol"):
-                self.table = [chr(i) if 32 <= i < 127 else "\ufffd" for i in range(256)]
+            if base_name == "Symbolic (built-in)":
+                self.table = builtin_std14_table("Symbol" if std14.startswith("Symbol") else "ZapfDingbats")
             self.encoding_desc = base_name
             self._diffs = diffs
             self._base_given = isinstance(enc, str) or (isinstance(enc, dict) and enc.get("BaseEncoding") is not None)
@@ -1405,6 +1690,8 @@ class Font:
                     code = x
                 elif isinstance(x, str) and 0 <= code < 256:
                     u = glyph_to_unicode(x)
+                    if u is None and "dingbat" in str(self.base or "").lower():
+                        u = _zapf().get(x)
                     if u is None:
                         u = _code_named_glyph(x, code)
                     self.table[code] = u if u is not None else "\ufffd"
@@ -1431,6 +1718,8 @@ class Font:
         for c, nm in bm.items():
             if 0 <= c < 256:
                 u = glyph_to_unicode(nm)
+                if u is None and "dingbat" in str(self.base or "").lower():
+                    u = _zapf().get(nm)
                 if u is None:
                     u = _code_named_glyph(nm, c)
                 tbl[c] = u if u is not None else "\ufffd"
@@ -1619,19 +1908,71 @@ class Font:
             u = None
             if self.cmap and c in self.cmap["map"]:
                 u = self.cmap["map"][c]
+            elif self.cmap and self._tu_by_int().get((code, len(c))) is not None:
+                u = self._tu_by_int()[(code, len(c))]
+            elif self._tu_base is not None and code in self._tu_base:
+                u = self._tu_base[code]
             elif self.table is not None:
                 u = self.table[code & 0xFF]
+            elif self.predef is not None:
+                u = self._predef_text(c, code)
             elif self.two_byte:
-                u = self.cid_unicode.get(self.code_to_cid(c), "\ufffd") if self.cid_unicode else "\ufffd"
+                cid = self.code_to_cid(c)
+                u = self.cid_unicode.get(cid) if self.cid_unicode else None
+                if u is None and self.collection:
+                    u = self.collection.get(cid)
+                if u is None:
+                    u = "\ufffd"
+            if u == "\ufffd" and code == 32 and len(c) == 1:
+                u = " "  # code 32 without a glyph / named .notdef: drawn as (word-spaced) blank by every viewer
             wkey = code
             if self.two_byte and self._code_cid is not None:  # /W is indexed by CID: map the code through the embedded CMap
                 cid = self._code_cid.get(c)
                 wkey = cid if cid is not None else code
-            w = self.widths.get(wkey, self.default_w if self.two_byte else 0.0)
+            elif self.predef is not None:
+                # code -> CID tables of predefined CMaps are not built in: ASCII in the Unicode CMaps and single-byte
+                # codes of the legacy CMaps take the width of CID code - 31 (the roman CIDs 1-95 of every Adobe
+                # collection) when /W has it, else half the default width; other codes the default width
+                wkey = None
+                if (len(c) == 1 or (self.predef[0] == "unicode" and code < 0x7F)) and 0x20 <= code < 0x7F:
+                    wkey = code - 31 if code - 31 in self.widths else -1
+            if wkey == -1:
+                w = self.default_w / 2
+            else:
+                w = self.widths.get(wkey, self.default_w if self.two_byte else 0.0)
             if not w:
                 w = 500.0 if not self.two_byte else 1000.0
             out.append((u or "", w * self.scale, len(c) == 1 and code == 32))
         return out
+
+    def _tu_by_int(self) -> dict:
+        """ToUnicode entries whose source code has another byte length than the font's codes (<29> vs <0029>):
+        {(code value, code length): text}, built once; only keys that do not collide with a real entry."""
+        t = getattr(self, "_tu_int", None)
+        if t is None:
+            t = {}
+            lens = {n for n, _, _ in self.codespace} or {1, 2}
+            for k, v in self.cmap["map"].items():
+                for n in lens:
+                    if n != len(k) and (len(k) < n or k[:len(k) - n].strip(b"\0") == b""):
+                        kk = int.from_bytes(k, "big").to_bytes(n, "big") if int.from_bytes(k, "big") < 256 ** n else None
+                        if kk is not None and kk not in self.cmap["map"]:
+                            t.setdefault((int.from_bytes(k, "big"), n), v)
+            self._tu_int = t
+        return t
+
+    def _predef_text(self, c: bytes, code: int) -> str:
+        kind, form, iso, _ = self.predef
+        try:
+            if kind == "unicode":
+                if form == "UCS2" or form == "UTF32":
+                    return chr(code) if code <= 0x10FFFF and not 0xD800 <= code <= 0xDFFF else "\ufffd"
+                return c.decode("utf-16-be" if form == "UTF16" else "utf-8")
+            if iso:
+                c = bytes(b | 0x80 for b in c)
+            return c.decode(form)
+        except (UnicodeDecodeError, ValueError, LookupError):
+            return "\ufffd"
 
     def type3_em(self) -> float:
         """text-space em of one unit of font size: 1 for normal fonts; for Type3 the FontMatrix scale times the
@@ -1651,6 +1992,15 @@ class Font:
              "encoding": self.encoding_desc, "to_unicode": bool(self.cmap),
              "embedded": self.embedded or False,
              "descendant": getattr(self, "cid_subtype", None)}
+        if self._tu_codespace:
+            d["to_unicode_codespace_ignored"] = [[n, f"{lo:0{2 * n}X}", f"{hi:0{2 * n}X}"] for n, lo, hi in self._tu_codespace]
+        if self.collection_name:
+            d["cid_system_info"] = self.collection_name
+            if self.collection and not self.cmap:
+                d["cid_unicode_fallback"] = f"Adobe {self.collection_name.split('-')[1]} CID -> Unicode table"
+        if self.predef:
+            d["predefined_cmap"] = {"kind": self.predef[0], "decoded_with": self.predef[1],
+                                    "codespace": [[n, f"{lo:0{2 * n}X}", f"{hi:0{2 * n}X}"] for n, lo, hi in self.predef[3]]}
         if self.program:
             d["font_program"] = {("used_by" if k == "fonts" else k): v for k, v in self.program.items()
                                  if k not in ("builtin_map", "report") and not k.startswith("_")}
@@ -2087,9 +2437,12 @@ class TextRun:
         self.chars += len(u)
 
 
-def layout(spans, rotate=0, box=None) -> list:
+def layout(spans, rotate=0, box=None, stats=None) -> list:
     """Group glyph spans into lines (reading order: top-to-bottom, left-to-right in the dominant text
-    direction, so text drawn rotated - or upright on a /Rotate page - reads as lines) -> list of strings."""
+    direction, so text drawn rotated - or upright on a /Rotate page - reads as lines) -> list of strings.
+    The same glyph drawn again within 0.1 em (at most 0.3 of its advance) horizontally and twice that vertically at
+    the same size (fake bold, shadow / outline effects: 'gguueesstt') is kept once, like poppler's duplicate removal;
+    stats['overprinted_glyphs'] counts the drops."""
     if not spans:
         return []
     dirs = {}
@@ -2117,7 +2470,22 @@ def layout(spans, rotate=0, box=None) -> list:
         ss = sorted(ln["spans"], key=lambda s: s[0])
         txt = ""
         last_end = None
+        recent = []
         for x, y, h, u, xe, syn in ss:
+            # the threshold is also capped by the glyph's own advance: h can be far larger than the glyph (Type 3
+            # FontBBox em, anamorphic matrices), and a real double letter is one advance away
+            adv = abs(xe - x)
+            tol = min(0.1 * h, 0.3 * adv)  # zero-advance glyphs (combining marks) are never merged
+            if (not syn and u.strip() and tol > 0 and "\ufffd" not in u and not unicodedata.category(u[0]).startswith("M")
+                    and any(ru == u and abs(rx - x) < tol and abs(ry - y) < 2 * tol
+                            and abs(rh - h) <= 0.02 * h for rx, ry, ru, rh in recent)):
+                if stats is not None:
+                    stats["overprinted_glyphs"] = stats.get("overprinted_glyphs", 0) + 1
+                continue
+            if not syn and u.strip():
+                recent.append((x, y, u, h))
+                if len(recent) > 8:
+                    del recent[0]
             if syn:
                 if txt and not txt.endswith(" "):
                     txt += " "
@@ -2282,8 +2650,11 @@ class PdfConverter:
                 run.run(bytes(buf), res, [1, 0, 0, 1, 0, 0], 0, f"page {i + 1}")
             except RecursionError:
                 rep.warn(f"page {i + 1}: content recursion too deep")
-            lines = layout(run.spans, rot)
+            lstats = {}
+            lines = layout(run.spans, rot, stats=lstats)
             ent["text_direction"] = _dominant_dir(run.spans)
+            if lstats.get("overprinted_glyphs"):
+                ent["overprinted_glyphs_dropped"] = lstats["overprinted_glyphs"]
             ent["content_length"] = len(buf)
             ent["operators"] = run.ops
             if run.unknown_ops:

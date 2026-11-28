@@ -54,7 +54,8 @@ def test_cid_fonts_cidtogidmap_charset_and_unicode_fallback():
     assert not rep.errors
     lines = rep.data["pages"][0]["text"].split("\n")
     assert lines[:3] == ["AЖ€", "€ЖA", "Ag"]  # C3: /W looked up by CID 3 (4000), not by code 0x41 -> no gap before g
-    assert lines[3] == "\ufffd\ufffd" and lines[4] == "\ufffd"  # bare CID CFF without cmap / predefined CMap: not guessed
+    assert lines[3] == "\ufffd\ufffd"  # bare CID CFF without cmap (Ordering Identity): not guessed
+    assert lines[4] == "A"  # C5: predefined UniJIS-UCS2-H -> the code is UCS-2 text
     c1 = fonts["C1"]
     assert c1["cid_to_gid"] == "Identity"
     assert c1["cid_glyphs"][3] == {"cid": 3, "gid": 3, "glyph": "Euro", "unicode": "€", "unicode_from": "glyph name",
@@ -72,7 +73,8 @@ def test_cid_fonts_cidtogidmap_charset_and_unicode_fallback():
     assert [g["glyph"] for g in c4["cid_glyphs"]][:3] == [".notdef", "cid00003", "cid00537"]
     # FDArray FontMatrix (1/2048) applied to the CFF widths
     assert c4["width_check"]["matching"] == 1 and c4["width_check"]["mismatches"][0]["cid"] == 537
-    assert "code -> CID unknown" in fonts["C5"]["encoding"]
+    assert "code -> CID unknown" in fonts["C5"]["encoding"] and "UCS2 code units" in fonts["C5"]["encoding"]
+    assert fonts["C5"]["predefined_cmap"]["kind"] == "unicode"
     assert fonts["C5"]["cid_to_gid"] == "Identity (default, no CIDToGIDMap)"
     # the CIDToGIDMap stream was interpreted -> not dumped raw
     objs = {o["num"]: o for o in rep.data["objects"]}

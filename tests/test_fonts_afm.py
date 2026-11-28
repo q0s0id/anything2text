@@ -101,7 +101,7 @@ def test_real_urw_afm():
     assert r.data["afm"]["header"]["UnderlinePosition"] == -229 and r.data["afm"]["header"]["IsFixedPitch"] is False
     u = glyph(r, "universal")
     assert (u["code"], u["width"], u["bbox"]) == (34, 713, [31, 0, 681, 673])
-    assert glyph(r, "numbersign")["unicode"] == "#" and r.summary["unicode_guessed"] == 45
+    assert glyph(r, "numbersign")["unicode"] == "#" and r.summary["unicode_guessed"] == 190
 
 
 @pytest.mark.skipif(not os.path.exists(os.path.join(URW, "StandardSymbolsPS.t1")), reason="URW base35 not installed")

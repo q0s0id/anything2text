@@ -23,7 +23,7 @@ from a2t.registry import convert_file  # noqa: E402
 # is pinned here instead (MuPDF agrees on S1/S2 of fonts_truetype_symbolic.pdf: '€AЖ$ ' and '€B').
 KNOWN = {
     "fonts_truetype_symbolic.pdf": {1: "€AЖ$ €B ЖB"},
-    "fonts_cid_programs.pdf": {1: "AЖ€ €ЖA Ag \ufffd\ufffd \ufffd"},
+    "fonts_cid_programs.pdf": {1: "AЖ€ €ЖA Ag \ufffd\ufffd A"},
 }
 
 

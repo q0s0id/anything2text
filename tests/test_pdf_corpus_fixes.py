@@ -1,0 +1,168 @@
+"""Fixes from the real-world PDF corpus run (2026-11-28; pdf.js test/pdfs + py-pdf/sample-files vs pdftotext):
+full Adobe Glyph List + TeX names, Symbol / ZapfDingbats built-in encodings, predefined CJK CMaps, Adobe CID
+collections, ToUnicode usecmap / bogus codespace, code 32 without glyph, overprinted (fake bold) glyphs, damaged
+Flate streams. The PDFs are built in the tests (synthetic)."""
+import zlib
+
+from a2t.core import Options
+from a2t.formats import pdf as P
+from a2t.registry import convert_bytes
+
+
+def build_pdf(fonts: dict, content: bytes, extra: dict | None = None, raw_content: bytes | None = None) -> bytes:
+    """fonts: {resource name: font dict bytes (may reference extra objects)}; extra: {num: object bytes}."""
+    objs = {1: b"<< /Type /Catalog /Pages 2 0 R >>", 2: b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>"}
+    fres = []
+    n = 10
+    for name, fd in fonts.items():
+        objs[n] = fd
+        fres.append(b"/%s %d 0 R" % (name.encode(), n))
+        n += 1
+    objs[3] = (b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << "
+               + b" ".join(fres) + b" >> >> >>")
+    if raw_content is not None:
+        objs[4] = b"<< /Length %d /Filter /FlateDecode >>\nstream\n" % len(raw_content) + raw_content + b"\nendstream"
+    else:
+        objs[4] = b"<< /Length %d >>\nstream\n" % len(content) + content + b"\nendstream"
+    objs.update(extra or {})
+    out = bytearray(b"%PDF-1.7\n")
+    offs = {}
+    for k in sorted(objs):
+        offs[k] = len(out)
+        out += b"%d 0 obj\n" % k + objs[k] + b"\nendobj\n"
+    x = len(out)
+    top = max(objs) + 1
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % top
+    for k in range(1, top):
+        out += (b"%010d 00000 n \n" % offs[k]) if k in offs else b"0000000000 65535 f \n"
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (top, x)
+    return bytes(out)
+
+
+def text_of(data: bytes):
+    rep = convert_bytes(data, "t.pdf", Options())
+    return rep, rep.data["pages"][0]["text"]
+
+
+def type0(base: bytes, enc: bytes, csi=b"(Adobe) /Ordering (Identity)", extra=b"") -> tuple:
+    return (b"<< /Type /Font /Subtype /Type0 /BaseFont /%s /Encoding %s /DescendantFonts [20 0 R]%s >>" % (base, enc, extra),
+            {20: b"<< /Type /Font /Subtype /CIDFontType0 /BaseFont /%s /CIDSystemInfo << /Registry %s /Supplement 0 >> "
+                 b"/DW 1000 >>" % (base, csi)})
+
+
+def test_glyph_list_names():
+    g = P.glyph_to_unicode
+    assert (g("alpha"), g("Aogonek"), g("afii10017"), g("arrowdblright")) == ("α", "Ą", "А", "⇒")
+    assert (g("f_f_i"), g("uni0041.sc"), g("uni00410042"), g("u1F600")) == ("ffi", "A", "AB", "😀")
+    # TeX (CMSY / CMMI / CMEX / AMS) names outside the AGL, CMEX size variants
+    assert (g("prime"), g("negationslash"), g("angbracketleft"), g("epsilon1")) == ("′", "\u0338", "⟨", "ε")
+    assert (g("parenleftbig"), g("summationdisplay"), g("integraltext"), g("braceleftBigg")) == ("(", "∑", "∫", "{")
+    assert g("arrowhookleft") == "↩" and g("subsetnoteql") == "⊊"
+    # ZapfDingbats names stay out of the general table (subset fonts use /a12 for unrelated glyphs)
+    assert g("a12") is None and g(".notdef") is None and g("uniD800") is None and g("f_xyzzy") is None
+
+
+def test_symbol_and_zapfdingbats_builtin_encodings():
+    data = build_pdf({"F1": b"<< /Type /Font /Subtype /Type1 /BaseFont /Symbol >>",
+                      "F2": b"<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats >>",
+                      "F3": b"<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats /Encoding << /Differences [65 /a20] >> >>"},
+                     b"BT /F1 12 Tf 72 700 Td (abp\\245) Tj ET BT /F2 12 Tf 72 680 Td (4n) Tj ET "
+                     b"BT /F3 12 Tf 72 660 Td (A) Tj ET")
+    rep, t = text_of(data)
+    assert t.split("\n") == ["αβπ∞", "✔■", "✔"]
+    assert not rep.warnings
+
+
+def test_predefined_cjk_cmaps_decode_text():
+    fonts, extra = {}, {}
+    cases = [(b"/90ms-RKSJ-H", "A\u3042\u65e5"), (b"/EUC-H", "\u3042"), (b"/GBK-EUC-H", "\u4e2d\u6587"),
+             (b"/KSCms-UHC-H", "\ud55c"), (b"/UniGB-UTF16-H", "\u76ee\U00020bb7"), (b"/UniJIS-UTF8-H", "A\u3042"),
+             (b"/B5pc-H", "\u4e2d"), (b"/H", "\u3042"), (b"/GBK2K-H", "\u20ac")]
+    content = b""
+    for i, (enc, txt) in enumerate(cases):
+        nm = f"C{i}"
+        fd, ex = type0(b"Cjk%d" % i, enc, b"(Adobe) /Ordering (Japan1)")
+        fd = fd.replace(b"[20 0 R]", b"[%d 0 R]" % (40 + i))
+        extra[40 + i] = ex[20]
+        fonts[nm] = fd
+        codec = {b"/90ms-RKSJ-H": "cp932", b"/EUC-H": "euc_jp", b"/GBK-EUC-H": "gbk", b"/KSCms-UHC-H": "cp949",
+                 b"/UniGB-UTF16-H": "utf-16-be", b"/UniJIS-UTF8-H": "utf-8", b"/B5pc-H": "cp950", b"/GBK2K-H": "gb18030"}
+        raw = (bytes(b & 0x7F for b in txt.encode("euc_jp")) if enc == b"/H" else txt.encode(codec[enc]))
+        content += b"BT /%s 12 Tf 72 %d Td <%s> Tj ET\n" % (nm.encode(), 700 - 20 * i, raw.hex().encode())
+    rep, t = text_of(build_pdf(fonts, content, extra))
+    assert t.split("\n") == [c[1] for c in cases]
+    f0 = next(f for f in rep.data["fonts"] if f["resource"] == "C0")
+    assert f0["predefined_cmap"]["decoded_with"] == "cp932" and "cp932 codec" in f0["encoding"]
+    assert f0["predefined_cmap"]["codespace"][3] == [2, "8140", "9FFC"]
+    assert not any("no Unicode mapping" in w for w in rep.warnings)
+
+
+def test_adobe_collection_cid_to_unicode():
+    j = P.adobe_collection("Japan1")
+    assert j[34] == "A" and j[1] == " " and j[843] == "\u3042"
+    assert P.adobe_collection("GB1")[34] == "A" and P.adobe_collection("Korea1")[34] == "A"
+    assert P.adobe_collection("CNS1")[34] == "A" and P.adobe_collection("KR")[34] == "A"
+    assert P.adobe_collection("Nonexistent") is None
+    fd, ex = type0(b"KozMinPro-Regular", b"/Identity-H", b"(Adobe) /Ordering (Japan1)")
+    rep, t = text_of(build_pdf({"F1": fd}, b"BT /F1 12 Tf 72 700 Td <0022034B> Tj ET", ex))
+    assert t == "A\u3042"
+    f = rep.data["fonts"][0]
+    assert f["cid_system_info"] == "Adobe-Japan1-0" and "Japan1" in f["cid_unicode_fallback"]
+    # Ordering Identity: no table, CIDs stay unmapped
+    fd, ex = type0(b"Foo", b"/Identity-H")
+    rep, t = text_of(build_pdf({"F1": fd}, b"BT /F1 12 Tf 72 700 Td <0022> Tj ET", ex))
+    assert t == "\ufffd"
+
+
+def test_to_unicode_usecmap_and_bogus_codespace():
+    # ToUnicode built on /Adobe-Korea1-UCS2 usecmap (only three own entries) + a codespace claiming 1-byte codes
+    tu = (b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap /Adobe-Korea1-UCS2 usecmap\n"
+          b"/CMapName /X-Korea1 def 2 begincodespacerange <00> <FF> <0100> <FFFF> endcodespacerange\n"
+          b"1 beginbfchar <0029> <0048> endbfchar endcmap CMapName currentdict /CMap defineresource pop end end")
+    fd, ex = type0(b"Unidocs", b"/Identity-H", b"(Unidocs) /Ordering (Korea1)", b" /ToUnicode 30 0 R")
+    ex[30] = b"<< /Length %d >>\nstream\n" % len(tu) + tu + b"\nendstream"
+    rep, t = text_of(build_pdf({"F1": fd}, b"BT /F1 12 Tf 72 700 Td <00290022> Tj ET", ex))
+    assert t == "HA"  # <0029> from the ToUnicode entry, <0022> (CID 34) from Adobe-Korea1-UCS2; codes split as 2 bytes
+    f = rep.data["fonts"][0]
+    assert f["to_unicode_codespace_ignored"] == [[1, "00", "FF"], [2, "0100", "FFFF"]]
+
+
+def test_to_unicode_one_byte_keys_for_two_byte_codes():
+    tu = (b"begincmap 1 begincodespacerange <00> <FF> endcodespacerange 2 beginbfchar <48> <0048> <69> <0069> endbfchar "
+          b"endcmap")
+    fd, ex = type0(b"Odd", b"/Identity-H", extra=b" /ToUnicode 30 0 R")
+    ex[30] = b"<< /Length %d >>\nstream\n" % len(tu) + tu + b"\nendstream"
+    rep, t = text_of(build_pdf({"F1": fd}, b"BT /F1 12 Tf 72 700 Td <00480069> Tj ET", ex))
+    assert t == "Hi"
+
+
+def test_code_32_without_glyph_is_a_space():
+    data = build_pdf({"F1": b"<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman /Encoding << /Differences [32 /.notdef] >> >>"},
+                     b"BT /F1 12 Tf 72 700 Td (two words) Tj ET")
+    rep, t = text_of(data)
+    assert t == "two words" and not rep.warnings
+
+
+def test_overprinted_glyphs_dropped():
+    # fake bold: every glyph drawn twice, 0.3 pt apart (Tc -> negative re-advance); real double letters survive
+    content = b"BT /F1 12 Tf 72 700 Td "
+    x = 0.0
+    for ch in b"look":
+        content += b"1 0 0 1 %.2f 700 Tm (%c) Tj 1 0 0 1 %.2f 700 Tm (%c) Tj " % (72 + x, ch, 72.3 + x, ch)
+        x += 7
+    content += b"ET"
+    rep, t = text_of(build_pdf({"F1": b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"}, content))
+    assert t == "look"
+    assert rep.data["pages"][0]["overprinted_glyphs_dropped"] == 4
+
+
+def test_damaged_flate_content_keeps_the_good_part():
+    good = b"BT /F1 12 Tf 72 700 Td (Hello world) Tj ET\n" + b"% padding " * 400
+    z = bytearray(zlib.compress(good + b"BT /F1 12 Tf 72 600 Td (lost tail) Tj ET\n" * 50))
+    cut = len(z) * 3 // 4
+    z[cut:cut + 8] = b"\xff" * 8  # corrupt the deflate data three quarters in
+    data = build_pdf({"F1": b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"}, b"", raw_content=bytes(z))
+    rep, t = text_of(data)
+    assert t.startswith("Hello world")
+    part = P._inflate_partial(bytes(z), 1 << 20)
+    assert part.startswith(good[:200]) and len(part) >= len(good) // 2
