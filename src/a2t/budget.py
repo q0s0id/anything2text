@@ -96,6 +96,11 @@ def inflate_cap(max_out: int | None = None, floor: int | None = None) -> int:
     return max(cap, 0)
 
 
+def remaining() -> int:
+    """Bytes left in the per-conversion decompression total."""
+    return max(MAX_INFLATE_TOTAL - _state().inflated, 0)
+
+
 def charge(n: int) -> None:
     _state().inflated += n
 

@@ -102,7 +102,9 @@ def test_squashfs_superblock():
     assert sb["version"] == "4.0" and sb["compression"] == "xz" and sb["block_size"] == 131072 and sb["inodes"] == 7
     assert sb["flags"] == ["duplicates", "exportable"] and sb["tables"]["fragment"] == 470 and sb["bytes_used"] == 496
     assert sb["tables"]["export"] is None and sb["tables"]["xattr_id"] is None
-    assert len(r.data["image"]) == 496 and r.data["padding_after_bytes_used"] == 4096 - 496
+    assert r.data["padding_after_bytes_used"] == 4096 - 496
+    # random bytes where the tables should be: warnings (no crash), raw image kept (full decoding: test_squashfs.py)
+    assert r.data["tree"] == [] and r.warnings and len(r.unparsed[0]) == 496
 
 
 def test_lz4_frame_file():

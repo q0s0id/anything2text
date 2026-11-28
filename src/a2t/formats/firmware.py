@@ -1,7 +1,7 @@
 """Archive / firmware pieces met inside unknown binaries (and as files): cpio (newc / crc / odc / old binary),
 Microsoft Cabinet (.cab; stored + MSZIP folders decompressed, LZX / Quantum listed), flattened device tree
-(.dtb / .dtbo: header, memory reservations, node tree with decoded properties, DTS text) and SquashFS
-superblocks (all fields; the filesystem tables are kept raw). Stdlib only. The ``*_walk`` / ``*_length``
+(.dtb / .dtbo: header, memory reservations, node tree with decoded properties, DTS text) and SquashFS 4
+images (superblock here; tables, file tree and file data in a2t.formats.squashfs_fs). Stdlib only. The ``*_walk`` / ``*_length``
 helpers are shared with the binary carver (a2t.formats.binscan)."""
 from __future__ import annotations
 
@@ -541,7 +541,10 @@ class SquashfsConverter:
     id = "squashfs"
     name = "SquashFS image"
     extensions = (".squashfs", ".sqsh", ".sfs", ".snap")
-    description = "SquashFS 4.x superblock (compression, block size, counts, flags, mkfs time, table offsets); image kept raw."
+    description = ("SquashFS 4.x: superblock, compressor options, id / fragment / export / xattr tables, full file tree (path, "
+                   "mode, uid/gid, mtime, size, symlink target, device numbers, xattrs, hard links) from the inode + directory "
+                   "tables, file data (blocks, sparse blocks, fragments) converted as children; gzip / xz / lzma / lz4 / zstd "
+                   "decoded (LZO only when stored uncompressed).")
 
     def sniff(self, head, path):
         try:
@@ -551,6 +554,7 @@ class SquashfsConverter:
             return 0.0
 
     def convert(self, data, path, opts) -> Report:
+        from .squashfs_fs import Sqfs, MODE_BITS, mode_string
         rep = Report(self.id, self.name)
         try:
             sb = squashfs_super(data)
@@ -561,13 +565,120 @@ class SquashfsConverter:
         used = min(sb["bytes_used"], len(data))
         if sb["bytes_used"] > len(data):
             rep.warn(f"image truncated: bytes_used {sb['bytes_used']}, file {len(data)}")
-        rep.data = {"superblock": sb, "image": Blob(data[:used], 0, "SquashFS image (filesystem tables not decoded)")}
+        e = "<" if sb["endianness"] == "little" else ">"
+        flags = struct.unpack_from(e + "H", data, 24)[0]
+        fs = Sqfs(data, sb, 0, flags)
+        tables = {}
+        fs.load_tables(tables)
+        try:
+            nodes = fs.walk()
+        except RecursionError as ex:  # pragma: no cover - walk is iterative
+            fs.problem(f"tree walk: {ex}")
+            nodes = []
+        tree = []
+        by_inode = {}
+        extracted = failed = 0
+        for n in nodes:
+            kind = n["kind"]
+            r = {"path": n["path"], "type": kind}
+            if "perm" in n:
+                r["mode"] = oct(MODE_BITS.get(kind, 0) | n["perm"])
+                r["mode_string"] = mode_string(kind, n["perm"])
+                r["uid"], r["gid"] = fs.id_of(n["uid_index"]), fs.id_of(n["gid_index"])
+                if r["uid"] is None or r["gid"] is None:
+                    r["id_problem"] = f"uid/gid index {n['uid_index']}/{n['gid_index']} outside the id table ({len(fs.ids)})"
+                r["mtime"] = n["mtime"]
+                r["mtime_utc"] = _utc(n["mtime"])
+                r["nlink"] = n.get("nlink")
+            r["inode"] = n.get("inode")
+            r["inode_type"] = (("extended " if n.get("extended") else "basic ") + kind) if "perm" in n else None
+            if kind == "file" and "size" in n:
+                r["size"] = n["size"]
+                r["blocks"] = len(n["block_sizes"])
+                if n["frag"] != 0xFFFFFFFF:
+                    r["fragment"] = {"index": n["frag"], "offset": n["frag_offset"]}
+                if n.get("sparse"):
+                    r["sparse_bytes"] = n["sparse"]
+                sparse_blocks = sum(1 for b in n["block_sizes"] if not b & 0xFFFFFF)
+                if sparse_blocks:
+                    r["sparse_blocks"] = sparse_blocks
+            elif kind == "directory" and "dir_size" in n:
+                r["size"] = n["dir_size"]
+                if n.get("dir_index"):
+                    r["directory_index_entries"] = len(n["dir_index"])
+            elif kind == "symlink" and "target" in n:
+                r["size"] = len(n["target"].encode())
+                r["link_target"] = n["target"]
+            elif "major" in n:
+                r["device"] = {"major": n["major"], "minor": n["minor"]}
+            elif kind in ("fifo", "socket") and "perm" in n:
+                r["size"] = 0
+            if "xattr_index" in n:
+                x = fs.xattrs(n["xattr_index"])
+                if x is not None:
+                    r["xattrs"] = x
+            if n.get("problem"):
+                r["problem"] = n["problem"]
+            if kind == "file" and "size" in n:
+                first = by_inode.get(n["inode"])
+                if first is not None:
+                    r["hard_link_to"] = first["path"]
+                    if "child" in first:
+                        r["child"] = first["child"]
+                        r["detected"] = first.get("detected")
+                else:
+                    by_inode[n["inode"]] = r
+                    if n["size"] and not fs.unsupported:
+                        cap = budget.inflate_cap()
+                        try:
+                            body = fs.file_data(n, cap)
+                        except (FwError, struct.error, ValueError) as ex:
+                            r["problem"] = str(ex)
+                            if "budget" in str(ex):
+                                budget.note(rep, "SquashFS file extraction", cap, file=n["path"])
+                            else:
+                                fs.problem(f"{n['path']}: {ex}")
+                            failed += 1
+                        else:
+                            r["child"] = len(rep.children)
+                            ch = convert_child(body, f"{path}!{n['path']}", opts)
+                            r["detected"] = ch.format_id
+                            rep.children.append(ch)
+                            extracted += 1
+                    elif n["size"]:
+                        failed += 1
+            tree.append(r)
+        if fs.unsupported:
+            rep.warn(f"SquashFS compressor {fs.unsupported} is not supported (no pure-Python decoder): compressed tables "
+                     "and file data were not decoded; image kept raw")
+        exp = getattr(fs, "export", None)
+        if exp is not None:
+            tables["export_table"] = {"entries": len(exp)}
+            bad = [n["path"] for n in nodes if "perm" in n and not (0 < n["inode"] <= len(exp) and exp[n["inode"] - 1] == n["ref"])]
+            if bad:
+                fs.problem(f"export table disagrees with {len(bad)} inode(s), e.g. {bad[0]}")
+            tables["export_table"]["consistent"] = not bad
+        for p in fs.problems:
+            if not (fs.unsupported and "decompression not supported" in p):
+                rep.warn(p)
+        rep.data = {"superblock": sb, **tables, "tree": tree}
+        if fs.problems or fs.unsupported or failed:
+            rep.unparsed.append(Blob(data[:used], 0, "SquashFS image (not fully decoded)"))
         if used < len(data):
             tail = data[used:]
             rep.data["padding_after_bytes_used"] = len(tail)
             if tail.strip(b"\0"):
                 rep.unparsed.append(Blob(tail, used, "bytes after bytes_used"))
+        kinds = {}
+        for r in tree:
+            kinds[r["type"]] = kinds.get(r["type"], 0) + 1
         rep.summary = {"kind": f"SquashFS {sb['version']}", "compression": sb["compression"], "inodes": sb["inodes"],
-                       "block_size": sb["block_size"], "bytes_used": sb["bytes_used"], "mkfs_time_utc": sb["mkfs_time_utc"]}
-        rep.warn("SquashFS directory/inode tables are not decoded yet (superblock only; image kept raw)")
+                       "block_size": sb["block_size"], "bytes_used": sb["bytes_used"], "mkfs_time_utc": sb["mkfs_time_utc"],
+                       "entries": len(tree), "by_type": kinds, "files_extracted": extracted,
+                       "total_file_bytes": sum(r.get("size", 0) for r in tree if r["type"] == "file" and "hard_link_to" not in r)}
+        if failed:
+            rep.summary["files_not_extracted"] = failed
+        rep.markdown_sections.append(("File tree", table([{k: r.get(k) for k in ("path", "mode_string", "uid", "gid", "size",
+                                                                                 "mtime_utc", "link_target", "device", "detected",
+                                                                                 "problem") if k in r} for r in tree], opts)))
         return rep
