@@ -1,0 +1,8 @@
+{
+ "cut_rgb_12_progressive.jpg": "08ebfd8f33945efa3187b191efa0ed5ee07de7c0633046bf3794d55f3f389324",
+ "gray_arithmetic.jpg": "076ab96f51cb282385554570f82e7087b9a8f1915d30117216eaa446dc2f4b10",
+ "rgb_12_progressive.jpg": "0fadd505a1b208caec07a51d4ae71f5555873b944f4ea3273459c80f659bf4d7",
+ "rgb_420.jpg": "2acd76b1255a680d5f1640123d2b6e0deb1982c978e961dee8eb7246a1dfc38b",
+ "rgb_422_progressive_restart.jpg": "1ecb77062c2fb18433b17176127a0f908fbadfd8b84d676ecf8826c5c5ab5282",
+ "rgb_444_optimized.jpg": "c9ae05a2066014d052d351487fa3fbd5e9b5d15f61f82fe6c24f287b18a8d9ac"
+}

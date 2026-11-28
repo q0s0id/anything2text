@@ -1431,8 +1431,8 @@ def _jpeg_pixels(data: bytes, frame, rep, orientation=None) -> dict:
     if dec.full and dec.precision != 8:
         _mode, prec, full = dec.full
         nc = 1 if mode == "L" else 3 if mode == "RGB" else 4
-        image["precision"] = (f"{prec}-bit samples (lossless JPEG); the preview and colour statistics are scaled to "
-                              f"8 bits")
+        image["precision"] = (f"{prec}-bit samples ({'lossless JPEG' if dec.lossless else 'DCT'}); the preview and "
+                              "colour statistics are scaled to 8 bits")
         image["sample_range"] = {ch: [min(full[i::nc]), max(full[i::nc])]
                                  for i, ch in enumerate({1: "Y", 3: "RGB", 4: "CMYK"}[nc])}
     if dc_only:

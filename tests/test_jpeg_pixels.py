@@ -375,3 +375,39 @@ def test_arithmetic_corrupt_data_is_contained():
         except jpegdec.JpegError:
             continue
         assert (w, h, mode) == (77, 53, "RGB") and len(px) == 77 * 53 * 3
+
+
+def test_cut_refinement_scan_new_coefficient_past_se(tmp_path):
+    """A quality-100 progressive 4:2:0 file cut inside an AC refinement scan: the zero bits after the cut can decode
+    a newly non-zero coefficient whose run passes Se; libjpeg still stores it at jpeg_natural_order[k] (k = Se + 1,
+    64 -> 63 through the padded table). a2t used to drop it (found with libjpeg-turbo 3.2 cut-point sweeps)."""
+    import hashlib
+    import io
+    import random
+    import subprocess
+    import sys
+    from PIL import Image
+    rnd = random.Random(0)
+    w, h = rnd.randint(30, 70), rnd.randint(30, 70)
+    im = Image.new("RGB", (w, h))
+    im.putdata([((x * 7 + y * 3 + rnd.randint(0, 60)) % 256, (y * 5 + rnd.randint(0, 90)) % 256,
+                 (x * y + rnd.randint(0, 40)) % 256) for y in range(h) for x in range(w)])
+    b = io.BytesIO()
+    im.save(b, "JPEG", quality=100, progressive=True, subsampling=2)
+    d = b.getvalue()
+    sos = [i for i in range(len(d) - 1) if d[i] == 0xFF and d[i + 1] == 0xDA]
+    cases = []
+    for i in sos:  # 8 cut points inside each scan's entropy-coded data
+        a = i + 2 + int.from_bytes(d[i + 2:i + 4], "big")
+        e = a
+        while not (d[e] == 0xFF and d[e + 1] != 0 and not 0xD0 <= d[e + 1] <= 0xD7):
+            e += 1
+        for cut in range(a + 1, e, max(1, (e - a) // 8)):
+            p = tmp_path / f"r{len(cases)}.jpg"
+            p.write_bytes(d[:cut])
+            cases.append(p)
+    env = dict(os.environ, JSIMD_FORCENONE="1")
+    ref = subprocess.run([sys.executable, "-c", _REF_SCRIPT, *map(str, cases)], env=env, capture_output=True,
+                         text=True, check=True).stdout.split()
+    for p, want in zip(cases, ref):
+        assert hashlib.sha256(jpegdec.to_rgba(*jpegdec.Decoder(p.read_bytes()).decode())).hexdigest() == want, p.name

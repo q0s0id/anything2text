@@ -1,9 +1,10 @@
 """Pure-Python JPEG pixel decoder (clean-room from ITU-T T.81 and the IJG / libjpeg-turbo behaviour it mirrors):
 baseline and extended sequential (SOF0 / SOF1) and progressive (SOF2) Huffman JPEGs and their arithmetic-coded
-counterparts (SOF9 / SOF10, QM coder with DAC conditioning, as libjpeg's jdarith.c), 8-bit, 1 / 3 / 4 components,
+counterparts (SOF9 / SOF10, QM coder with DAC conditioning, as libjpeg's jdarith.c), 8 or 12-bit, 1 / 3 / 4 components,
 any sampling factors, restart intervals. Reconstruction matches libjpeg-turbo's defaults bit for bit: the islow
 integer IDCT, "fancy" (triangle) upsampling for 2x1 / 1x2 / 2x2 chroma, the fixed-point YCbCr -> RGB tables, Adobe
-CMYK / YCCK. Not decoded (JpegError): lossless (SOF3 / SOF11), hierarchical, 12-bit."""
+CMYK / YCCK; lossless JPEG (SOF3, 2 – 16 bit) as libjpeg-turbo 3 decodes it. Not decoded (JpegError): SOF11 (arithmetic
+lossless), hierarchical."""
 
 from __future__ import annotations
 
@@ -203,6 +204,7 @@ def _segments(d: bytes, p: int):
 F0298, F0390, F0541, F0765, F0899, F1175 = 2446, 3196, 4433, 6270, 7373, 9633
 F1501, F1847, F1961, F2053, F2562, F3072 = 12299, 15137, 16069, 16819, 20995, 25172
 _CLAMP = bytes(max(0, min(255, (i - 1024 if i >= 512 else i) + 128)) for i in range(1024))
+_CLAMP12 = [max(0, min(4095, (i - 16384 if i >= 8192 else i) + 2048)) for i in range(16384)]
 
 
 def _idct(c, q, out, o, stride):
@@ -285,6 +287,87 @@ def _idct(c, q, out, o, stride):
         o += stride
 
 
+def _idct12(c, q, out, o, stride):
+    """12-bit jpeg_idct_islow (PASS1_BITS 1, RANGE_MASK 16383, centre 2048) -> 8x8 samples into the list out."""
+    ws = [0] * 64
+    for x in range(8):
+        if not (c[8 + x] or c[16 + x] or c[24 + x] or c[32 + x] or c[40 + x] or c[48 + x] or c[56 + x]):
+            dc = (c[x] * q[x]) << 1
+            for k in range(x, 64, 8):
+                ws[k] = dc
+            continue
+        z2 = c[16 + x] * q[16 + x]
+        z3 = c[48 + x] * q[48 + x]
+        z1 = (z2 + z3) * F0541
+        t2 = z1 - z3 * F1847
+        t3 = z1 + z2 * F0765
+        z2 = c[x] * q[x]
+        z3 = c[32 + x] * q[32 + x]
+        t0 = (z2 + z3) << 13
+        t1 = (z2 - z3) << 13
+        t10, t13, t11, t12 = t0 + t3, t0 - t3, t1 + t2, t1 - t2
+        t0 = c[56 + x] * q[56 + x]
+        t1 = c[40 + x] * q[40 + x]
+        t2 = c[24 + x] * q[24 + x]
+        t3 = c[8 + x] * q[8 + x]
+        z1, z2, z3, z4 = t0 + t3, t1 + t2, t0 + t2, t1 + t3
+        z5 = (z3 + z4) * F1175
+        t0 *= F0298
+        t1 *= F2053
+        t2 *= F3072
+        t3 *= F1501
+        z1 *= -F0899
+        z2 *= -F2562
+        z3 = z3 * -F1961 + z5
+        z4 = z4 * -F0390 + z5
+        t0 += z1 + z3
+        t1 += z2 + z4
+        t2 += z2 + z3
+        t3 += z1 + z4
+        ws[x] = (t10 + t3 + 2048) >> 12
+        ws[56 + x] = (t10 - t3 + 2048) >> 12
+        ws[8 + x] = (t11 + t2 + 2048) >> 12
+        ws[48 + x] = (t11 - t2 + 2048) >> 12
+        ws[16 + x] = (t12 + t1 + 2048) >> 12
+        ws[40 + x] = (t12 - t1 + 2048) >> 12
+        ws[24 + x] = (t13 + t0 + 2048) >> 12
+        ws[32 + x] = (t13 - t0 + 2048) >> 12
+    cl = _CLAMP12
+    for y in range(0, 64, 8):
+        r0, r1, r2, r3, r4, r5, r6, r7 = ws[y:y + 8]
+        if not (r1 or r2 or r3 or r4 or r5 or r6 or r7):
+            v = cl[((r0 + 8) >> 4) & 16383]
+            out[o:o + 8] = [v] * 8
+            o += stride
+            continue
+        z1 = (r2 + r6) * F0541
+        t2 = z1 - r6 * F1847
+        t3 = z1 + r2 * F0765
+        t0 = (r0 + r4) << 13
+        t1 = (r0 - r4) << 13
+        t10, t13, t11, t12 = t0 + t3, t0 - t3, t1 + t2, t1 - t2
+        z1, z2, z3, z4 = r7 + r1, r5 + r3, r7 + r3, r5 + r1
+        z5 = (z3 + z4) * F1175
+        t0 = r7 * F0298
+        t1 = r5 * F2053
+        t2 = r3 * F3072
+        t3 = r1 * F1501
+        z1 *= -F0899
+        z2 *= -F2562
+        z3 = z3 * -F1961 + z5
+        z4 = z4 * -F0390 + z5
+        t0 += z1 + z3
+        t1 += z2 + z4
+        t2 += z2 + z3
+        t3 += z1 + z4
+        out[o:o + 8] = [cl[((t10 + t3 + 65536) >> 17) & 16383], cl[((t11 + t2 + 65536) >> 17) & 16383],
+                        cl[((t12 + t1 + 65536) >> 17) & 16383], cl[((t13 + t0 + 65536) >> 17) & 16383],
+                        cl[((t13 - t0 + 65536) >> 17) & 16383], cl[((t12 - t1 + 65536) >> 17) & 16383],
+                        cl[((t11 - t2 + 65536) >> 17) & 16383], cl[((t10 - t3 + 65536) >> 17) & 16383]]
+        o += stride
+
+
+
 NEVER = [-1] * 64
 NEVER0 = [0] * 64
 
@@ -318,6 +401,7 @@ class Decoder:
         self.arith = False
         self.lossless = False
         self.precision = 8
+        self.p12 = False
         self.full = None
         self.dac_l, self.dac_u, self.dac_k = [0] * 16, [1] * 16, [5] * 16  # DAC conditioning (T.81 defaults)
         self.dcstats, self.acstats = {}, {}
@@ -420,8 +504,9 @@ class Decoder:
         self.precision = prec
         if self.lossless and not 2 <= prec <= 16:
             raise JpegError(f"lossless JPEG with {prec}-bit samples (libjpeg allows 2 – 16)")
-        if prec != 8 and not self.lossless:
-            raise JpegError(f"{prec}-bit samples not decoded")
+        if prec not in (8, 12) and not self.lossless:
+            raise JpegError(f"{prec}-bit DCT samples (only 8 and 12 exist)")
+        self.p12 = prec == 12 and not self.lossless
         if not w or not h:
             raise JpegError("zero width / height (DNL) not decoded")
         if w * h > self.max_pixels * (64 if self.dc_only and not self.lossless else 1):
@@ -724,6 +809,16 @@ class Decoder:
                 else:
                     flat.extend([v for v in row for _ in range(fh)][:w])
             planes.append(flat)
+        return self._deep_output(planes, w, h, colorspace)
+
+    def _deep_output(self, planes, w, h, colorspace):
+        """Full-size planes at native precision (lossless 2 – 16 bit, or 12-bit DCT) -> self.full (interleaved
+        samples after libjpeg's colour conversion) and the 8-bit (w, h, mode, bytes) preview."""
+        comps = self.frame[3]
+        prec = self.precision
+        maxv = (1 << prec) - 1
+        sbits = 8 if prec <= 8 else 12 if prec <= 12 else 16  # libjpeg's sample size
+        what = "lossless" if self.lossless else f"{prec}-bit"
         nc = len(comps)
         if nc == 2:  # DNG-style LJ92 tiles: two interleaved columns of one raster
             self.notes.append("two-component lossless JPEG shown as one grey raster with the components interleaved "
@@ -736,13 +831,17 @@ class Decoder:
             if colorspace:
                 rgb = colorspace == "RGB"
             if not rgb:
-                planes = _ycc_generic(planes, 8 if prec <= 8 else 12 if prec <= 12 else 16)
-                self.notes.append("lossless YCbCr: converted to RGB with libjpeg's lossy-mode tables for the "
-                                  f"{8 if prec <= 8 else 12 if prec <= 12 else 16}-bit sample size (libjpeg-turbo "
-                                  "itself refuses colour conversion in lossless mode)")
+                planes = _ycc_generic(planes, sbits)
+                if self.lossless:
+                    self.notes.append("lossless YCbCr: converted to RGB with libjpeg's lossy-mode tables for the "
+                                      f"{sbits}-bit sample size (libjpeg-turbo itself refuses colour conversion in "
+                                      "lossless mode)")
         elif nc == 4:
-            if self.adobe == 2 and not colorspace:
-                raise JpegError("lossless YCCK not decoded")
+            if self.adobe == 2 and not colorspace:  # YCCK: YCbCr -> RGB, inverted, K kept (then Adobe-inverted)
+                if self.lossless:
+                    raise JpegError(f"{what} YCCK not decoded")
+                rgb3 = _ycc_generic(planes[:3], sbits)
+                planes = [[maxv - v for v in pl] for pl in rgb3] + [planes[3]]
             if self.adobe is not None and not colorspace:
                 planes = [[maxv - v for v in pl] for pl in planes]
         n = w * h
@@ -1015,7 +1114,7 @@ class Decoder:
                         if r < 0:
                             break
                     k += 1
-                if s and k <= 63:
+                if s:  # k may be se + 1 (even 64: ZZ is padded with 63 like jpeg_natural_order) on corrupt data
                     blk[ZZ[k]] = s
                 k += 1
         if self.eobrun:
@@ -1034,7 +1133,8 @@ class Decoder:
         if q is None:
             raise JpegError(f"missing quantization table {c.tq}")
         stride = c.bw * 8
-        out = bytearray(stride * c.bh * 8)
+        out = [0] * (stride * c.bh * 8) if self.p12 else bytearray(stride * c.bh * 8)
+        idct = _idct12 if self.p12 else _idct
         zero = None
         coefs = coefs or c.coefs
         for by in range(c.bh):
@@ -1044,7 +1144,7 @@ class Decoder:
                     if zero is None:
                         zero = [0] * 64
                     blk = zero
-                _idct(blk, q, out, by * 8 * stride + bx * 8, stride)
+                idct(blk, q, out, by * 8 * stride + bx * 8, stride)
         return stride, out
 
     # ---------------------------------------------------------------- block smoothing
@@ -1170,28 +1270,30 @@ class Decoder:
         """Component plane -> full-size w x h bytes, libjpeg-turbo fancy upsampling where it applies."""
         fh, fv = self.hmax // c.h if self.hmax % c.h == 0 else 0, self.vmax // c.v if self.vmax % c.v == 0 else 0
         cw, ch = c.w, c.hgt
+        mk, mka, join = (list, lambda n: [0] * n, lambda rs: [v for r in rs for v in r]) if self.p12 else \
+            (bytes, bytearray, b"".join)
         rows = [plane[y * stride:y * stride + cw] for y in range(ch)]
         if (fh, fv) == (1, 1):
-            return b"".join(r[:w] for r in rows[:h])
+            return join(r[:w] for r in rows[:h])
         if not fh or not fv:
             raise JpegError(f"sampling {c.h}x{c.v} of {self.hmax}x{self.vmax} not decoded")
         fancy_h = fh == 2 and cw > 2
         if fh == 2 and fv == 1 and fancy_h:
-            out = [_h2v1(r, cw) for r in rows]
+            out = [_h2v1(r, cw, mka, mk) for r in rows]
         elif fh == 1 and fv == 2:
             out = []
             for y in range(ch):
                 r = rows[y]
                 up, dn = rows[max(y - 1, 0)], rows[min(y + 1, ch - 1)]
-                out.append(bytes((3 * a + b + 1) >> 2 for a, b in zip(r, up)))
-                out.append(bytes((3 * a + b + 2) >> 2 for a, b in zip(r, dn)))
+                out.append(mk((3 * a + b + 1) >> 2 for a, b in zip(r, up)))
+                out.append(mk((3 * a + b + 2) >> 2 for a, b in zip(r, dn)))
         elif fh == 2 and fv == 2 and fancy_h:
             out = []
             for y in range(ch):
                 r = rows[y]
                 for nb, b0, b1 in ((rows[max(y - 1, 0)], 8, 7), (rows[min(y + 1, ch - 1)], 8, 7)):
                     cs = [3 * a + b for a, b in zip(r, nb)]
-                    o = bytearray(2 * cw)
+                    o = mka(2 * cw)
                     o[0] = (cs[0] * 4 + 8) >> 4
                     o[1] = (cs[0] * 3 + cs[1] + 7) >> 4
                     for x in range(1, cw - 1):
@@ -1200,25 +1302,44 @@ class Decoder:
                         o[2 * x + 1] = (t + cs[x + 1] + 7) >> 4
                     o[2 * cw - 2] = (cs[cw - 1] * 3 + cs[cw - 2] + 8) >> 4
                     o[2 * cw - 1] = (cs[cw - 1] * 4 + 7) >> 4
-                    out.append(bytes(o))
+                    out.append(mk(o))
         else:  # box replication (int_upsample / h2v1 / h2v2 plain)
             out = []
             for r in rows:
-                rr = bytes(x for x in r for _ in range(fh))
+                rr = mk(x for x in r for _ in range(fh))
                 out.extend([rr] * fv)
-        return b"".join(r[:w] for r in out[:h])
+        return join(r[:w] for r in out[:h])
+
+    def _p12_planes(self, w, h):
+        """12-bit DCT image -> full-size integer planes (IDCT / smoothing / upsampling as for 8 bits)."""
+        comps = self.frame[3]
+        if self.dc_only:
+            w, h = -(-w // 8), -(-h // 8)
+            planes = []
+            for c in comps:
+                stride, pl = self._dc_plane(c)
+                fh, fv = self.hmax // c.h, self.vmax // c.v
+                rows = [[x for x in pl[y * stride:(y + 1) * stride] for _ in range(fh)][:w] for y in range(c.bh)]
+                flat = [v for r in rows for _ in range(fv) for v in r][:w * h]
+                planes.append(flat + [2048] * (w * h - len(flat)))
+            return planes
+        smooth = self._smoothing_ok()
+        if smooth:
+            self.notes.append("incomplete progressive image: missing low-frequency coefficients estimated from "
+                              "the neighbouring blocks (libjpeg block smoothing)")
+        return [self._upsample(c, *self._plane(c, self._smoothed(c) if smooth else None), w, h) for c in comps]
 
     def _dc_plane(self, c):
         """dc_only: one sample per block (jpeg_idct_1x1: DESCALE(dc * q0, 3) + 128, clamped) -> (stride, plane)."""
         q = self.qt.get(c.tq)
         if q is None:
             raise JpegError(f"missing quantization table {c.tq}")
-        q0, cl = q[0], _CLAMP
+        q0, cl, mask = (q[0], _CLAMP12, 16383) if self.p12 else (q[0], _CLAMP, 1023)
         vals = []
         for v in c.coefs:
             dc = v if isinstance(v, int) else v[0] if v else 0
-            vals.append(cl[((dc * q0 + 4) >> 3) & 1023])
-        return c.bw, bytes(vals)
+            vals.append(cl[((dc * q0 + 4) >> 3) & mask])
+        return c.bw, vals if self.p12 else bytes(vals)
 
     def decode(self, colorspace: str | None = None):
         """-> (width, height, mode, bytes): mode 'L' (1 byte / pixel), 'RGB' or 'CMYK' (Adobe inversion undone).
@@ -1228,6 +1349,9 @@ class Decoder:
         _m, w, h, comps = self.frame
         if self.lossless:
             return self._lossless_output(colorspace)
+        if self.p12:
+            return self._deep_output(self._p12_planes(w, h), w if not self.dc_only else -(-w // 8),
+                                     h if not self.dc_only else -(-h // 8), colorspace)
         if self.dc_only:
             w, h = -(-w // 8), -(-h // 8)
             planes = []
@@ -1271,8 +1395,8 @@ class Decoder:
         return w, h, "CMYK", bytes(out)
 
 
-def _h2v1(r, cw):
-    o = bytearray(2 * cw)
+def _h2v1(r, cw, mka=bytearray, mk=bytes):
+    o = mka(2 * cw)
     o[0] = r[0]
     o[1] = (r[0] * 3 + r[1] + 2) >> 2
     for x in range(1, cw - 1):
@@ -1281,7 +1405,7 @@ def _h2v1(r, cw):
         o[2 * x + 1] = (t + r[x + 1] + 2) >> 2
     o[2 * cw - 2] = (r[cw - 1] * 3 + r[cw - 2] + 1) >> 2
     o[2 * cw - 1] = r[cw - 1]
-    return bytes(o)
+    return mk(o)
 
 
 # libjpeg jdcolor.c fixed-point tables (SCALEBITS 16)
