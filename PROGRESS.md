@@ -1,8 +1,48 @@
 # anything2text — progress log
 
-Last updated: 2026-11-29 01:55 MSK (latest: **incomplete progressive JPEGs: libjpeg block smoothing**, before that **ZIP method 98 (PPMd variant I) decoded**, before that **Release v0.3.0**, before that **JPEG Multi-Picture Format (MPO / phone gain maps / depth maps) + appended JPEGs as children**, before that **Exif thumbnails (child + fallback preview), complete Exif / GPS tag names, TIFF old-style JPEG thumbnail IFDs**, before that **Exif / TIFF Orientation applied to JPEG and TIFF previews**, before that **JPEG 1/8-scale DC preview for big photos**, before that **JPEG pixels decoded (pure-Python baseline + progressive, identical to libjpeg-turbo; also JPEG-in-TIFF)**, before that **TIFF fax pages (CCITT RLE / Group 3 / Group 4) + zstd decoded**, before that **TIFF deeper decoding (16/32-bit, float, planar, CMYK, predictor 3)**, before that **WebP real-world check (Google gallery, all identical) + VP8 speed-up + animation budget**, before that **split ZIP pieces: .z01 opens the whole set, later pieces point to it**, before that **WebP animations composited (blend / dispose, identical to libwebp)**, before that **lossy WebP decoded (pure-Python VP8 + ALPH alpha planes, pixel-exact with libwebp)**, before that **split ZIPs joined (.z01 + .zip sets, raw .zip.001 pieces)**, before that **RAR 5 samples from RAR 7.12, identical to unrar; 16 MB speed check**, before that **RAR 1.5 / 2.0 decompression + ciphers (pure-Python `rar15unpack` / `rar2unpack`, identical to unrar)**, before that **WebP (new `webp` converter, pure-Python VP8L lossless decode, pixel-exact vs Pillow)**, before that **Deflate64 decoded (ZIP method 9, 7z)**, before that **RAR archives (new `rar` converter: RAR 1.5 – 4.x + RAR 5 listing, pure-Python RAR 5 decompression, multi-volume sets)**, before that **password-protected ZIP entries (ZipCrypto, WinZip AES)**, before that **7-Zip archives (new `7z` converter)**, before that **Release v0.1.2**, before that **Inno Setup 4.2 – 5.4 setups decoded (pre-5.5 layouts; old CALL filter bug fixed)**, before that **Inno Setup DiskSpanning slices read**, before that **Inno Setup [Code] disassembled (new `ifps` Pascal Script bytecode converter)**, before that **Inno Setup password-protected installers decrypted (ARC4 4.2 – 6.3 and XChaCha20 6.4 – 7.2, `--password`)**, before that **Inno Setup solid chunks decoded incrementally (Git for Windows: >12 min -> 36 s; Git / KeePass / WinSCP identical to innoextract)**, before that **Inno Setup 6.5 – 7.2 setup data fully decoded (setup data 6.5.0, 6.5.2, 6.6.0, 6.6.1, 6.7.0, 7.0.0.1, 7.0.0.3, 7.1.1, 7.2.0: encryption header, ISSigKeys, per-entry Bitness, zstd; 9 ISCC releases under Wine, field-by-field identical to innoextract PR #210 for 6.5.0 – 7.0.0.3)**, then Inno Setup 5.5.0 – 6.4.x and NSIS installers; suite see the Inno 6.5+ entry)
+Last updated: 2026-11-29 02:31 MSK (latest: **arithmetic-coded JPEGs (SOF9 / SOF10) + lossless JPEG (SOF3, 2 – 16 bit) decoded; DNG lossless-JPEG raw tiles**, before that **incomplete progressive JPEGs: libjpeg block smoothing**, before that **ZIP method 98 (PPMd variant I) decoded**, before that **Release v0.3.0**, before that **JPEG Multi-Picture Format (MPO / phone gain maps / depth maps) + appended JPEGs as children**, before that **Exif thumbnails (child + fallback preview), complete Exif / GPS tag names, TIFF old-style JPEG thumbnail IFDs**, before that **Exif / TIFF Orientation applied to JPEG and TIFF previews**, before that **JPEG 1/8-scale DC preview for big photos**, before that **JPEG pixels decoded (pure-Python baseline + progressive, identical to libjpeg-turbo; also JPEG-in-TIFF)**, before that **TIFF fax pages (CCITT RLE / Group 3 / Group 4) + zstd decoded**, before that **TIFF deeper decoding (16/32-bit, float, planar, CMYK, predictor 3)**, before that **WebP real-world check (Google gallery, all identical) + VP8 speed-up + animation budget**, before that **split ZIP pieces: .z01 opens the whole set, later pieces point to it**, before that **WebP animations composited (blend / dispose, identical to libwebp)**, before that **lossy WebP decoded (pure-Python VP8 + ALPH alpha planes, pixel-exact with libwebp)**, before that **split ZIPs joined (.z01 + .zip sets, raw .zip.001 pieces)**, before that **RAR 5 samples from RAR 7.12, identical to unrar; 16 MB speed check**, before that **RAR 1.5 / 2.0 decompression + ciphers (pure-Python `rar15unpack` / `rar2unpack`, identical to unrar)**, before that **WebP (new `webp` converter, pure-Python VP8L lossless decode, pixel-exact vs Pillow)**, before that **Deflate64 decoded (ZIP method 9, 7z)**, before that **RAR archives (new `rar` converter: RAR 1.5 – 4.x + RAR 5 listing, pure-Python RAR 5 decompression, multi-volume sets)**, before that **password-protected ZIP entries (ZipCrypto, WinZip AES)**, before that **7-Zip archives (new `7z` converter)**, before that **Release v0.1.2**, before that **Inno Setup 4.2 – 5.4 setups decoded (pre-5.5 layouts; old CALL filter bug fixed)**, before that **Inno Setup DiskSpanning slices read**, before that **Inno Setup [Code] disassembled (new `ifps` Pascal Script bytecode converter)**, before that **Inno Setup password-protected installers decrypted (ARC4 4.2 – 6.3 and XChaCha20 6.4 – 7.2, `--password`)**, before that **Inno Setup solid chunks decoded incrementally (Git for Windows: >12 min -> 36 s; Git / KeePass / WinSCP identical to innoextract)**, before that **Inno Setup 6.5 – 7.2 setup data fully decoded (setup data 6.5.0, 6.5.2, 6.6.0, 6.6.1, 6.7.0, 7.0.0.1, 7.0.0.3, 7.1.1, 7.2.0: encryption header, ISSigKeys, per-entry Bitness, zstd; 9 ISCC releases under Wine, field-by-field identical to innoextract PR #210 for 6.5.0 – 7.0.0.3)**, then Inno Setup 5.5.0 – 6.4.x and NSIS installers; suite see the Inno 6.5+ entry)
 
 ## Done
+
+- Arithmetic-coded + lossless JPEG, DNG lossless tiles (2026-11-29 02:00–02:29 MSK, commit 085994d; suite 1599
+  passed, 15 skipped). `jpegdec`:
+  - SOF9 / SOF10 (arithmetic sequential / progressive): T.81 Annex D QM decoder (Table D.2 as libjpeg's jaricom.c),
+    DC / AC statistics bins per table reset at every scan start and restart, DAC conditioning (L / U / K) with
+    T.81 defaults, all four progressive scan kinds, libjpeg's error state (bad code -> rest of the interval skipped,
+    no check in DC refinement), 16-bit wrap of DC predictions. A marker or the end of the data reads as zero bytes,
+    libjpeg decodes every MCU (no "insufficient data" stop), so block smoothing on a cut progressive arithmetic file
+    uses the current status for every row. 1/8 DC preview: sequential arithmetic capped at 6 MP (the QM decoder
+    walks every coefficient, ~1.4 s / MP); full decode ~2.5 s / MP (pure Python).
+  - SOF3 (lossless, Huffman), as libjpeg-turbo 3 decodes it: 2 – 16-bit precision, predictors 1 – 7, the 1-D
+    first-row predictor 2^(P-Pt-1) at scan start and every restart, category 16 = 32768, 16-bit wrap, point
+    transform, restart intervals (must be whole MCU rows, as libjpeg requires), interleaved and per-component
+    scans, any integral sampling with box upsampling (libjpeg does no fancy upsampling in lossless mode); a cut file
+    gives zero differences with the predictors reset per MCU row (mid-grey), as libjpeg. `Decoder.full` keeps the
+    native-precision samples; the 8-bit preview is v >> (P-8) (P > 8) or scaled to 0..255 (P < 8). Two-component
+    (DNG LJ92) tiles become one grey raster with the components interleaved per column. Lossless YCbCr is
+    converted with libjpeg's lossy-mode tables for the sample size (libjpeg-turbo itself refuses colour conversion
+    in lossless mode: "Unsupported color conversion request"), with a note. SOF11 / hierarchical stay "not decoded".
+  - jpeg converter: marker names for SOF5 – SOF15, DAC, DNL, DHP, EXP; DAC segments decoded (table, L / U / K);
+    SOS segments decoded (components + tables, spectral selection / successive approximation, or predictor + point
+    transform for lossless frames); lossless images get `image.precision` + per-channel `image.sample_range`.
+  - tiff: compression 7 strips / tiles whose JPEG is SOF3 (DNG raws) decode at full precision (2 – 16 bit, any
+    spp, CFA 32803 shown as a grey mosaic with an "not demosaiced" note, LinearRaw 34892 as grey / RGB), no colour
+    conversion; damaged tiles are listed in problems.
+  Verified against libjpeg-turbo built from source (3.2.0 = Pillow 13's version, `-DWITH_SIMD=0`, in
+  /workspace/a2t-scratch/ljt32; Debian's djpeg 2.1.5 is no reference for cut progressive files — its block
+  smoothing differs from 3.2's on Huffman files too): `tools/crosscheck_jpeg_arith.py` (random images from
+  `tools/arithjpeg_enc.c` — gray / RGB / CMYK, sampling up to 4x2, quality 5 – 100, restarts, random DAC L / U / K —
+  and `jpegtran -arithmetic` transcodes): over 2000 complete files identical to Pillow, 27972 cut points
+  identical to djpeg 3.2; `tools/crosscheck_jpeg_lossless.py` (cjpeg 3.2 -lossless, 2 – 16 bit, all predictors,
+  Pt, restarts, -sample 2x2 / 2x1 / 1x2): 1440 files + 31799 cut points identical to djpeg 3.2 at full precision.
+  Finding: Pillow 13 cannot open an arithmetic JPEG longer than its read buffer (~64 KiB: "broken data stream" —
+  its suspending source cannot feed libjpeg's jdarith), so a2t now previews files Pillow fails on. Samples:
+  tests/samples/jpeg/*arith* (tools/gen_jpeg_arith_samples.py, jpegtran transcodes of the Huffman samples + a DAC
+  file), tests/samples/jpeg_lossless (tools/gen_jpeg_lossless_samples.py, with djpeg 3.2 sample hashes in
+  expected.json). Tests: test_jpeg_pixels +10, test_jpeg_lossless (22), test_tiff_lossless_jpeg (6: a reference
+  LJ92 encoder round-trips every predictor / precision / 1 – 4 components; 12 / 14 / 16-bit CFA DNGs with 2- and
+  4-component tiles; LinearRaw RGB; a cut tile). Fuzz (`tools/fuzz_samples.py --dir <the 14 new JPEGs> --seeds
+  25`): 4326 runs, 0 escaped / internal / hang / render.
 
 - Incomplete progressive JPEGs: block smoothing (2026-11-29 01:38–01:50 MSK, commit 84f00c0; suite 1551 passed, 15
   skipped): `jpegdec` now tracks libjpeg's progression status (Al per zigzag coefficient per component, and the status
@@ -1644,11 +1684,15 @@ glTF only count-checked (keyframe values not compared); no real ODF, OBJ/MTL or 
 - WebP follow-ups (from 2026-11-28 20:10 MSK): (VP8 lossy pixel decode + ALPH alpha planes DONE 22:37 MSK, pixel-exact with libwebp; animation compositing DONE 22:44 MSK; Google gallery check + VP8 LUT speed-up DONE 22:58 MSK); VP8L speed (pure Python, budget 4 MP); child PNGs are re-decoded by the png converter (a third of the time on animations).
 - (JPEG pixels, 2026-11-28 23:56 MSK) next: (libjpeg's block smoothing for incomplete progressive files DONE 2026-11-29 01:50 MSK); speed (pure
   Python ~1 s / MP, budget 2.1 MP; 1/8 DC preview for bigger ones DONE 00:04 MSK — libjpeg's 2x2 chroma IDCT would make
-  it exact for subsampled files; (Exif thumbnail as a fallback preview DONE 2026-11-29 00:42 MSK; MPF / appended images as children DONE 00:50 MSK)); arithmetic
-  coding (SOF9 / SOF10); 12-bit; lossless (SOF3, also needed for DNG); (Exif orientation applied to the preview DONE 2026-11-29 00:45 MSK, TIFF too).
+  it exact for subsampled files; (Exif thumbnail as a fallback preview DONE 2026-11-29 00:42 MSK; MPF / appended images as children DONE 00:50 MSK)); (arithmetic
+  coding SOF9 / SOF10 DONE 2026-11-29 02:29 MSK — next: QM decoder speed, ~2.5 s / MP); 12-bit DCT JPEGs (SOF1 / SOF2 precision 12: needs 16-bit
+  sample planes, the 12-bit islow IDCT (PASS1_BITS 1) and 12-bit range limits; libjpeg-turbo 3.2 in /workspace/a2t-scratch/ljt32 can make
+  references: cjpeg -precision 12); (lossless SOF3 DONE 02:29 MSK, also DNG tiles — next: SOF11 arithmetic lossless has no libjpeg reference;
+  a real camera DNG corpus check vs rawpy / dng_validate: BlackLevel / WhiteLevel / linearization tables, CFA pattern names, ActiveArea crop);
+  (Exif orientation applied to the preview DONE 2026-11-29 00:45 MSK, TIFF too).
 - (TIFF, 2026-11-28 19:35 MSK) next (tiled path verified 2026-11-28 19:50 MSK; 16-bit / float samples, planar
   configuration 2, CMYK DONE 23:35 MSK; CCITT G3/G4 fax + zstd DONE 23:43 MSK; JPEG-in-TIFF (7) DONE 23:56 MSK): uncompressed YCbCr / CIELab, old-style JPEG (6) strip data without JPEGInterchangeFormat (the interchange-format case DONE 2026-11-29 00:42 MSK),
-  DNG lossless JPEG (CFA raws → stats of the mosaic), WebP-in-TIFF (50001), CCITT uncompressed-mode extension; MakerNote decoding (Nikon / Canon / Sony); real camera DNG /
+  (DNG lossless JPEG (CFA raws → stats of the mosaic) DONE 2026-11-29 02:29 MSK), WebP-in-TIFF (50001), CCITT uncompressed-mode extension; MakerNote decoding (Nikon / Canon / Sony); real camera DNG /
   NEF / CR2 cross-check vs exiftool / rawpy; carve TIFF inside unknown binaries.
 - (Archives, 2026-11-28 17:58 MSK; 7z / encrypted ZIP / RAR done this session) next: (RAR 1.5 – 4.x decompression,
   RAR 3.x / 4.x AES-128, RAR 1.5 / 2.0 ciphers and RAR 1.5 – 4.x comments DONE by 21:31 MSK; RAR 5 samples from RAR
