@@ -4,7 +4,7 @@ Last updated: 2026-11-28 22:44 MSK (latest: **WebP animations composited (blend 
 
 ## Done
 
-- WebP animation compositing (2026-11-28 22:38–22:44 MSK, commit SEE_GIT_LOG; suite 1459 passed, 3 skipped): webp.py
+- WebP animation compositing (2026-11-28 22:38–22:44 MSK, commit 4c43650; suite 1459 passed, 3 skipped): webp.py
   `_composite` renders every ANMF frame onto the canvas the way libwebp's WebPAnimDecoder does (transparent canvas,
   key-frame rule, dirty-rectangle clearing, dispose-to-background, alpha blend only outside a just-disposed rectangle,
   non-premultiplied blending in libwebp's fixed point) -> a `frameN_canvas.png` child per frame (`canvas_png_child`),
