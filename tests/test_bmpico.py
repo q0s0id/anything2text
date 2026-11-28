@@ -236,3 +236,64 @@ def test_pe_icon_groups_cursor_groups_and_bitmaps_are_rebuilt():
         rebuilt = X._bmp_file(b[14:])
         assert rebuilt == b[:2] + struct.pack("<I", len(b)) + b"\0\0\0\0" + b[10:14] + b[14:]
         assert ours(rebuilt)[2] == pillow_rgba(b)
+
+
+# ---------------------------------------------------------------- .ani (RIFF ACON); samples: tools/gen_ani_samples.py
+
+def _ani_chunk(cid, body):
+    return cid + struct.pack("<I", len(body)) + body + (b"\0" if len(body) & 1 else b"")
+
+
+def test_ani_cursor_timeline_frames_and_pixels():
+    b = open(os.path.join(D, "spin.ani"), "rb").read()
+    r = convert_bytes(b, "spin.ani", Options())
+    assert r.format_id == "ani" and not r.warnings and not r.errors and not r.unparsed
+    assert r.summary == {"frames": 4, "steps": 6, "loop_ms": 1250.0, "cursor": True, "size": "32x32",
+                         "title": "a2t spinner", "author": "anything2text"}
+    h = r.data["header"]
+    assert (h["frames"], h["steps"], h["width"], h["bit_count"], h["display_rate"]) == (4, 6, 32, 32, 10)
+    assert h["flag_names"] == ["AF_ICON", "AF_SEQUENCE"]
+    assert [s["frame"] for s in r.data["steps"]] == [0, 1, 2, 3, 2, 1]
+    assert [s["jiffies"] for s in r.data["steps"]] == [5, 10, 15, 20, 15, 10]
+    assert r.data["total_jiffies"] == 75
+    for k, f in enumerate(r.data["frames"]):
+        assert (f["hotspot_x"], f["hotspot_y"], f["width"], f["child_format"]) == (3 + k, 5 + k, 32, "ico")
+        raw = b[f["offset"]:f["offset"] + f["size"]]
+        assert raw[:4] == b"\0\0\2\0" and r.children[f["child"]].data["type"] == "cursor"
+        assert _child_rgba(raw, 0) == Image.open(io.BytesIO(raw)).convert("RGBA").tobytes()
+    md = render(r, Options())
+    assert "Timeline" in md and "a2t spinner" in md
+
+
+def test_ani_raw_dib_frames_become_bmp_children():
+    b = open(os.path.join(D, "rawdib.ani"), "rb").read()
+    r = convert_bytes(b, "rawdib.ani", Options())
+    assert r.format_id == "ani" and not r.warnings and r.data["kind"] == "raw DIB frames"
+    assert [c.format_id for c in r.children] == ["bmp", "bmp"]
+    assert [c.summary["bit_count"] for c in r.children] == [24, 8]
+    assert [s["ms"] for s in r.data["steps"]] == [500.0, 500.0]
+    for f in r.data["frames"]:
+        fb = B.dib_to_bmp_file(b[f["offset"]:f["offset"] + f["size"]])
+        assert ours(fb)[2] == pillow_rgba(fb)
+
+
+def test_ani_beats_generic_riff_and_handles_damage():
+    from a2t.registry import pick
+    b = open(os.path.join(D, "spin.ani"), "rb").read()
+    assert pick(b, "x.bin").id == "ani" and pick(b[:64], "x.ani").id == "ani"
+    # seq pointing past the frames, rate count mismatch, unknown chunk kept, no anih
+    fr = b[b.rindex(b"fram") - 8:]  # the LIST fram chunk (last in the file)
+    body = (_ani_chunk(b"anih", struct.pack("<9I", 36, 4, 3, 32, 32, 32, 1, 7, 3)) + _ani_chunk(b"rate", struct.pack("<2I", 1, 2))
+            + _ani_chunk(b"seq ", struct.pack("<3I", 0, 9, 1)) + _ani_chunk(b"zzzz", b"abc") + fr)
+    r = convert_bytes(b"RIFF" + struct.pack("<I", 4 + len(body)) + b"ACON" + body, "d.ani", Options())
+    w = " | ".join(r.warnings)
+    assert "rate chunk has 2 entries for 3 steps" in w and "point at frames that do not exist" in w
+    assert [s["jiffies"] for s in r.data["steps"]] == [1, 2, 7]
+    assert r.data["other_chunks"][0]["id"] == "zzzz" and len(r.children) == 4
+    body = fr
+    r = convert_bytes(b"RIFF" + struct.pack("<I", 4 + len(body)) + b"ACON" + body, "n.ani", Options())
+    assert any("no (complete) anih" in m for m in r.warnings) and len(r.children) == 4 and len(r.data["steps"]) == 4
+    for cut in range(0, len(b), 97):
+        r = convert_bytes(b[:cut], "t.ani", Options())  # never raises
+        if r.format_id == "ani" and cut > 12:
+            assert r.warnings or r.errors or cut >= len(b)

@@ -22,13 +22,13 @@ Markdown output can be capped with `--max-md-bytes`; the JSON stays complete.
 
 ## What it reads
 
-There are **110 converters** (`python3 -m a2t --list-formats`). By family:
+There are **111 converters** (`python3 -m a2t --list-formats`). By family:
 
 - **q0idmation and related**: `.q0s`, `.q1s`, `.q0v`/`.qvs`, QVM bytecode and `.qir` bundles, `.q7s`, `.q0build`
 - **Music, animation, Flash**: MIDI, FL Studio (`.flp`), Adobe Animate/Flash `.fla` (XFL and legacy binary), `.swf`
   (shapes as SVG, fonts, ActionScript 1/2/3 pseudocode)
 - **Audio, video, images**: WAV (incl. ATRAC3plus), MP3, FLAC, Ogg, MP4/MOV/3GP, FLV, AVI, MKV/WebM, PNG, GIF, JPEG, BMP/DIB,
-  ICO/CUR
+  ICO/CUR, animated cursors (.ani)
 - **Art and 3D**: PSD/PSB, Aseprite, Blender, glTF/GLB/VRM, FBX, OBJ, STL, PLY, COLLADA, 3DS
 - **Executables and apps**: PE (`.exe`/`.dll`, …), ELF, Mach-O, Android APK (manifest, resources, DEX), iOS IPA,
   Windows Installer `.msi`/`.msm` (every table, install paths, embedded cabinets)
@@ -128,6 +128,7 @@ binds to localhost by default, limits uploads (`--max-bytes`, default 64 MiB) an
 | msi | .msi .msm .msp .mst .pcp (+ sniffed OLE2 with an MSI string pool) | Windows Installer databases: every table decoded (string pool + codepage, column types/keys), summary information, product properties, install file list with target paths, features, custom actions, registry, shortcuts; embedded cabinets (LZX too) and Binary/Icon streams as children, cabinet members tagged with their target path; Authenticode signature summarised |
 | bmp | .bmp .dib .rle | Windows bitmaps: file + DIB header (CORE/INFO/V2-V5: bit masks, colour space, ICC profile), palette, pixels decoded (1/2/4/8/16/24/32 bpp, RGB / bit fields / RLE8 / RLE4, top-down) -> colour stats + ASCII preview; BI_JPEG/BI_PNG payload as a child; pixel array kept |
 | ico | .ico .cur | Icon / cursor directory (sizes, bit counts, hotspots); every image as a lossless PNG child (DIB XOR bitmap + AND mask / 32-bpp alpha decoded, PNG entries passed through) |
+| ani | .ani | Animated cursors / icons (RIFF ACON): anih header, INFO title/author, `rate` + `seq ` -> per-step timeline (frame, jiffies, ms), every frame (.cur/.ico or raw DIB) as a child; cross-checked against win2xcur + Pillow (tools/crosscheck_ani.py) |
 | chm | .chm .chw .chi .its | Microsoft Compiled HTML Help: headers + full directory, LZX-compressed section decoded (clean-room LZX, damaged reset spans isolated), title/default topic/compiler from #SYSTEM, topic table, contents tree (.hhc) and keyword index (.hhk); every page converted as a child in table-of-contents order |
 | html | .html .htm .xhtml | HTML pages as Markdown + title/meta/links/images/tables/scripts/forms, charset detection, data: URIs as children |
 | gltf / obj / mtl | .gltf .glb .vrm .obj .mtl | glTF 2.0 scenes (node tree, meshes, materials, skins, animations with keyframe values, cameras, lights, embedded images as children); OBJ groups/counts/faces/bounds; MTL materials |

@@ -489,18 +489,9 @@ def version_strings(node) -> dict:
 
 
 def _bmp_file(dib: bytes) -> bytes:
-    """RT_BITMAP holds a bare DIB: prepend the BITMAPFILEHEADER (pixel offset = header + masks + palette)."""
-    hs = struct.unpack_from("<I", dib)[0]
-    if hs == 12:
-        bpp = struct.unpack_from("<H", dib, 10)[0]
-        pal = 3 * (1 << bpp) if bpp <= 8 else 0
-    else:
-        bpp, comp = struct.unpack_from("<HI", dib, 14)
-        used = struct.unpack_from("<I", dib, 32)[0] if len(dib) >= 36 else 0
-        pal = 4 * (used or (1 << bpp if bpp <= 8 else 0))
-        if hs == 40 and comp in (3, 6):
-            pal += 12 if comp == 3 else 16
-    return b"BM" + struct.pack("<IHHI", 14 + len(dib), 0, 0, 14 + hs + pal) + dib
+    """RT_BITMAP holds a bare DIB: prepend the BITMAPFILEHEADER (see bmpico.dib_to_bmp_file)."""
+    from .bmpico import dib_to_bmp_file
+    return dib_to_bmp_file(dib)
 
 
 def _icon_groups(leaves, rep, path, opts, convert_child):

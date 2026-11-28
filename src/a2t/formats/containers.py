@@ -1179,7 +1179,7 @@ def pcm_stats(fmt: dict, data: bytes) -> dict:
 class RiffConverter:
     id = "riff"
     name = "RIFF container (WAV / AVI / WEBP / other)"
-    extensions = (".wav", ".wave", ".at3", ".avi", ".webp", ".ani", ".rmi", ".sf2", ".dls")
+    extensions = (".wav", ".wave", ".at3", ".avi", ".webp", ".rmi", ".sf2", ".dls")
     description = "Chunk tree with offsets; WAV fmt/fact/cue/smpl/LIST INFO decoded (incl. WAVEFORMATEXTENSIBLE + ATRAC3/ATRAC3plus), duration, per-channel peak/RMS, loudness sparkline."
 
     def sniff(self, head, path):

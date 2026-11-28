@@ -6,7 +6,10 @@ V2/V3 masks, V4 colour space, V5 ICC profile) and the ICONDIR / CURSORDIR layout
   absolute runs), bottom-up and top-down -> colour statistics + ASCII preview; embedded JPEG/PNG (BI_JPEG/BI_PNG) as a
   child; the pixel array is kept as a blob.
 * ``ico`` (.ico/.cur): directory (sizes, colours, planes / hotspots, bit counts), every image: PNG ones as PNG children,
-  DIB ones decoded (XOR bitmap + AND transparency mask, 32-bpp alpha) -> lossless PNG children; raw image bytes kept."""
+  DIB ones decoded (XOR bitmap + AND transparency mask, 32-bpp alpha) -> lossless PNG children; raw image bytes kept.
+* ``ani`` (.ani): RIFF ACON animated cursors / icons — anih header (frames, steps, size, display rate, AF_ICON /
+  AF_SEQUENCE), LIST INFO title / author, ``rate`` (per-step jiffies) + ``seq `` (step -> frame) -> a per-step timeline
+  in milliseconds; every LIST fram ``icon`` frame (.ico / .cur, or a raw DIB) converted as a child."""
 from __future__ import annotations
 
 import struct
@@ -218,6 +221,20 @@ def icon_dib_rgba(b: bytes):
             if (row[x >> 3] >> (7 - (x & 7))) & 1:
                 rgba[(y * w + x) * 4 + 3] = 0
     return h, w, ht, bytes(rgba), pal, True
+def dib_to_bmp_file(dib: bytes) -> bytes:
+    """A bare DIB (RT_BITMAP resource, raw .ani frame, clipboard CF_DIB): prepend the BITMAPFILEHEADER (pixel offset = header + masks + palette)."""
+    hs = struct.unpack_from("<I", dib)[0]
+    if hs == 12:
+        bpp = struct.unpack_from("<H", dib, 10)[0]
+        pal = 3 * (1 << bpp) if bpp <= 8 else 0
+    else:
+        bpp, comp = struct.unpack_from("<HI", dib, 14)
+        used = struct.unpack_from("<I", dib, 32)[0] if len(dib) >= 36 else 0
+        pal = 4 * (used or (1 << bpp if bpp <= 8 else 0))
+        if hs == 40 and comp in (3, 6):
+            pal += 12 if comp == 3 else 16
+    return b"BM" + struct.pack("<IHHI", 14 + len(dib), 0, 0, 14 + hs + pal) + dib
+
 
 def _palette_hex(pal):
     return ["#%02X%02X%02X" % c for c in pal]
@@ -352,4 +369,137 @@ class IcoConverter:
         rep.markdown_sections.append(("Images", table([{k: e.get(k) for k in ("index", "width", "height", "bit_count", "hotspot_x",
                                                                              "hotspot_y", "format", "size", "problem") if k in e}
                                                       for e in ents], opts)))
+        return rep
+
+
+ANI_FLAGS = {1: "AF_ICON", 2: "AF_SEQUENCE"}
+ANIH_FIELDS = ("cb_size", "frames", "steps", "width", "height", "bit_count", "planes", "display_rate", "flags")
+INFO_NAMES = {"INAM": "title", "IART": "author", "ICOP": "copyright", "ICMT": "comment", "ISFT": "software",
+              "ICRD": "created"}
+
+
+@register
+class AniConverter:
+    id = "ani"
+    name = "Windows animated cursor / icon (ANI)"
+    extensions = (".ani",)
+    description = ("RIFF ACON: anih header, INFO title/author, rate + seq chunks -> per-step frame / duration "
+                   "timeline; every frame (an .ico/.cur, or a raw DIB) converted as a child.")
+
+    def sniff(self, head, path):
+        return 0.95 if head[:4] == b"RIFF" and head[8:12] == b"ACON" else 0.0
+
+    @staticmethod
+    def _chunks(data, start, end, rep, where):
+        out, p = [], start
+        while p + 8 <= end:
+            cid = data[p:p + 4].decode("latin-1")
+            ln = struct.unpack_from("<I", data, p + 4)[0]
+            if p + 8 + ln > end:
+                rep.warn(f"{where}: chunk {cid!r} at {p} declares {ln} bytes, only {end - p - 8} left")
+                ln = end - p - 8
+            out.append((cid, p, data[p + 8:p + 8 + ln]))
+            p += 8 + ln + (ln & 1)
+        if p < end and data[p:end].strip(b"\0"):
+            rep.unparsed.append(Blob(data[p:end], p, f"{where}: trailing bytes"))
+        return out
+
+    def convert(self, data, path, opts) -> Report:
+        rep = Report(self.id, self.name)
+        if len(data) < 12 or data[:4] != b"RIFF" or data[8:12] != b"ACON":
+            rep.errors.append({"converter": self.id, "error": "not a RIFF ACON file"})
+            rep.unparsed.append(Blob(data, 0, "data"))
+            return rep
+        size = struct.unpack_from("<I", data, 4)[0]
+        end = min(len(data), 8 + size)
+        if 8 + size != len(data):
+            rep.warn(f"RIFF size says {8 + size} bytes, file has {len(data)}")
+            if 8 + size < len(data) and data[8 + size:].strip(b"\0"):
+                rep.unparsed.append(Blob(data[8 + size:], 8 + size, "bytes after the RIFF chunk"))
+        anih, rate, seq, info, frames, other, chunks = None, None, None, {}, [], [], []
+        for cid, off, body in self._chunks(data, 12, end, rep, "RIFF ACON"):
+            chunks.append({"id": cid, "offset": off, "length": len(body)})
+            if cid == "anih" and len(body) >= 36 and anih is None:
+                anih = dict(zip(ANIH_FIELDS, struct.unpack_from("<9I", body)))
+                anih["flag_names"] = [n for b, n in ANI_FLAGS.items() if anih["flags"] & b]
+                if anih["cb_size"] != 36:
+                    rep.warn(f"anih cbSize is {anih['cb_size']} (expected 36)")
+                if len(body) > 36:
+                    other.append({"id": "anih (extra bytes)", "data": Blob(body[36:], off + 44, "anih bytes past 36")})
+            elif cid in ("rate", "seq ") and (rate if cid == "rate" else seq) is None:
+                vals = list(struct.unpack_from(f"<{len(body) // 4}I", body))
+                if len(body) % 4:
+                    rep.warn(f"{cid!r} chunk length {len(body)} is not a multiple of 4")
+                if cid == "rate":
+                    rate = vals
+                else:
+                    seq = vals
+            elif cid == "LIST" and body[:4] == b"INFO":
+                for sid, soff, sb in self._chunks(data, off + 12, off + 8 + len(body), rep, "LIST INFO"):
+                    info[INFO_NAMES.get(sid, sid)] = sb.split(b"\0", 1)[0].decode("cp1252", "replace")
+            elif cid == "LIST" and body[:4] == b"fram":
+                for sid, soff, sb in self._chunks(data, off + 12, off + 8 + len(body), rep, "LIST fram"):
+                    if sid == "icon":
+                        frames.append((soff + 8, sb))
+                    else:
+                        other.append({"id": f"fram/{sid}", "offset": soff, "data": Blob(sb, soff + 8, f"fram {sid} chunk")})
+            else:
+                other.append({"id": cid, "offset": off, "data": Blob(body, off + 8, f"{cid} chunk")})
+        if anih is None:
+            rep.warn("no (complete) anih header chunk; frames converted, timing unknown")
+            anih = {}
+        is_icon = bool(anih.get("flags", 1) & 1)
+        fr_out = []
+        for i, (foff, fb) in enumerate(frames):
+            f = {"index": i, "offset": foff, "size": len(fb)}
+            if is_icon or fb[:4] == b"\0\0\2\0" or fb[:4] == b"\0\0\1\0":
+                ext = ".cur" if fb[2:4] == b"\2\0" else ".ico"
+                blob = fb
+            elif len(fb) >= 16 and struct.unpack_from("<I", fb)[0] in DIB_SIZES:
+                ext, blob = ".bmp", dib_to_bmp_file(fb)
+                f["raw_dib"] = Blob(fb, foff, f"frame {i} (raw DIB)")
+            else:
+                ext, blob = ".bin", fb
+            ch = convert_child(blob, f"{path}!/frame{i}{ext}", opts)
+            f["child"], f["child_format"] = len(rep.children), ch.format_id
+            if ch.format_id == "ico" and isinstance(ch.data, dict) and ch.data.get("images"):
+                im = ch.data["images"][0]
+                f.update({k: im[k] for k in ("width", "height", "hotspot_x", "hotspot_y", "bit_count") if k in im})
+                f["images"] = len(ch.data["images"])
+            rep.children.append(ch)
+            fr_out.append(f)
+        nfr, nst = anih.get("frames", len(frames)), anih.get("steps")
+        if anih and nfr != len(frames):
+            rep.warn(f"anih says {nfr} frames, LIST fram holds {len(frames)}")
+        if nst is None:
+            nst = len(seq) if seq is not None else len(frames)
+        if seq is not None and len(seq) != nst:
+            rep.warn(f"seq chunk has {len(seq)} entries for {nst} steps")
+        if rate is not None and len(rate) != nst:
+            rep.warn(f"rate chunk has {len(rate)} entries for {nst} steps")
+        if seq is not None and not anih.get("flags", 2) & 2:
+            rep.warn("seq chunk present but AF_SEQUENCE is not set (Windows ignores it)")
+        disp = anih.get("display_rate", 0)
+        steps, bad = [], []
+        for s in range(min(nst, 1 << 16)):
+            fi = seq[s] if seq is not None and s < len(seq) else s
+            j = rate[s] if rate is not None and s < len(rate) else disp
+            if fi >= len(frames):
+                bad.append(s)
+            steps.append({"step": s, "frame": fi, "jiffies": j, "ms": round(j * 1000 / 60, 3)})
+        if bad:
+            rep.warn(f"steps {bad[:20]} point at frames that do not exist")
+        total = sum(st["jiffies"] for st in steps)
+        rep.data = {"header": anih, "info": info, "kind": "icon frames" if is_icon else "raw DIB frames",
+                    "rate": rate, "sequence": seq, "steps": steps,
+                    "total_jiffies": total, "total_ms": round(total * 1000 / 60, 3), "frames": fr_out, "chunks": chunks}
+        if other:
+            rep.data["other_chunks"] = other
+        rep.summary = {"frames": len(frames), "steps": len(steps), "loop_ms": rep.data["total_ms"],
+                       "cursor": any(f.get("child_format") == "ico" and "hotspot_x" in f for f in fr_out),
+                       "size": f"{fr_out[0].get('width', anih.get('width'))}x{fr_out[0].get('height', anih.get('height'))}" if fr_out else None,
+                       **{k: info[k] for k in ("title", "author") if k in info}}
+        rep.markdown_sections.append(("Timeline (1 jiffy = 1/60 s)", table(steps, opts)))
+        rep.markdown_sections.append(("Frames", table([{k: f.get(k) for k in ("index", "width", "height", "bit_count", "hotspot_x",
+                                                                            "hotspot_y", "child_format", "size")} for f in fr_out], opts)))
         return rep
