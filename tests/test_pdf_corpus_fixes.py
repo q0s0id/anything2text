@@ -252,3 +252,26 @@ def test_wrong_xref_offsets_and_root_recovered_by_scanning():
     rep = convert_bytes(body + tail2, "t.pdf", Options())
     assert rep.data["pages"][0]["text"] == "Recovered"
     assert any("points at object 3" in w and "found by scanning" in w for w in rep.warnings)
+
+
+def test_xref_chain_continues_after_shared_prev():
+    # pdf.js prefilled_f1040: a hybrid update (table + /XRefStm stream) where both name the same /Prev; the second
+    # visit of that offset used to stop the whole chain, losing the original section (no pages at all)
+    import struct
+    out = bytearray(build_pdf(HELV, b"BT /F1 12 Tf 72 700 Td (Chain) Tj ET"))
+    off_a = int(re.findall(rb"startxref\n(\d+)", bytes(out))[-1])
+    o5 = len(out)
+    out += b"5 0 obj\n<< /Producer (update 1) >>\nendobj\n"
+    off_b = len(out)
+    out += b"xref\n5 1\n%010d 00000 n \ntrailer\n<< /Size 11 /Root 1 0 R /Info 5 0 R /Prev %d >>\nstartxref\n%d\n%%%%EOF\n" % (
+        o5, off_a, off_b)
+    off_s = len(out)
+    data = struct.pack(">BIH", 1, off_s, 0)
+    out += (b"6 0 obj\n<< /Type /XRef /Size 11 /W [1 4 2] /Index [6 1] /Prev %d /Length %d >>\nstream\n" % (off_b, len(data))
+            + data + b"\nendstream\nendobj\n")
+    off_c = len(out)
+    out += (b"xref\n0 0\ntrailer\n<< /Size 11 /Root 1 0 R /Info 5 0 R /Prev %d /XRefStm %d >>\nstartxref\n%d\n%%%%EOF\n"
+            % (off_b, off_s, off_c))
+    rep = convert_bytes(bytes(out), "t.pdf", Options())
+    assert len(rep.data["xref"]["sections"]) == 4
+    assert rep.data["pages"][0]["text"] == "Chain" and rep.data["info"]["Producer"] == "update 1"

@@ -997,10 +997,11 @@ class Doc:
         trailers = []
         while offs and len(self.sections) < MAX_XREF_SECTIONS:
             off = offs.pop(0)
-            if off in seen or not 0 <= off < len(b):
-                if off not in seen:
-                    self.rep.warn(f"xref offset {off} outside file")
-                break
+            if off in seen:
+                continue  # two sections naming the same /Prev (hybrid XRefStm + table): the chain goes on
+            if not 0 <= off < len(b):
+                self.rep.warn(f"xref offset {off} outside file")
+                continue
             seen.add(off)
             try:
                 sec = self._read_section(off)
