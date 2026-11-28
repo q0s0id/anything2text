@@ -179,3 +179,13 @@ def test_detection_and_truncation():
     assert r.format_id == "webp" and r.warnings
     r = convert_bytes(data[:20], "tiny.webp")
     json.dumps(r.to_json())
+
+
+def test_animation_decode_budget(monkeypatch):
+    import a2t.formats.webp as wp
+    monkeypatch.setattr(wp, "MAX_ANIM_FRAMES", 2)
+    r, _ = conv("lossy_anim.webp")
+    fr = r.data["frames"]
+    assert len(fr) == 3 and fr[2].get("not_decoded") and not fr[1].get("not_decoded")
+    assert len(r.warnings) == 1 and "budget" in r.warnings[0]
+    assert "canvas_png_child" in fr[1] and "canvas_png_child" not in fr[2]

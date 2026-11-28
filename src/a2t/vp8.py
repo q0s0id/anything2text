@@ -344,33 +344,44 @@ def _simple(P, p, step, n, vstep, t2):
 def _loop(P, p, hs, vs, n, thresh, it, hev, inner):
     t2 = 2 * thresh + 1
     for _ in range(n):
-        p3, p2, p1, p0 = P[p - 4 * hs], P[p - 3 * hs], P[p - 2 * hs], P[p - hs]
-        q0, q1, q2, q3 = P[p], P[p + hs], P[p + 2 * hs], P[p + 3 * hs]
-        if (4 * abs(p0 - q0) + abs(p1 - q1) <= t2 and abs(p3 - p2) <= it and abs(p2 - p1) <= it
-                and abs(p1 - p0) <= it and abs(q3 - q2) <= it and abs(q2 - q1) <= it and abs(q1 - q0) <= it):
-            if abs(p1 - p0) > hev or abs(q1 - q0) > hev:
-                a = 3 * (q0 - p0) + _sc1(p1 - q1)
-                P[p - hs] = _c1(p0 + _sc2((a + 3) >> 3))
-                P[p] = _c1(q0 - _sc2((a + 4) >> 3))
-            elif inner:
-                a = 3 * (q0 - p0)
-                a1 = _sc2((a + 4) >> 3)
-                a3 = (a1 + 1) >> 1
-                P[p - 2 * hs] = _c1(p1 + a3)
-                P[p - hs] = _c1(p0 + _sc2((a + 3) >> 3))
-                P[p] = _c1(q0 - a1)
-                P[p + hs] = _c1(q1 - a3)
-            else:
-                a = _sc1(3 * (q0 - p0) + _sc1(p1 - q1))
-                a1 = (27 * a + 63) >> 7
-                a2 = (18 * a + 63) >> 7
-                a3 = (9 * a + 63) >> 7
-                P[p - 3 * hs] = _c1(p2 + a3)
-                P[p - 2 * hs] = _c1(p1 + a2)
-                P[p - hs] = _c1(p0 + a1)
-                P[p] = _c1(q0 - a1)
-                P[p + hs] = _c1(q1 - a2)
-                P[p + 2 * hs] = _c1(q2 - a3)
+        p1, p0, q0, q1 = P[p - 2 * hs], P[p - hs], P[p], P[p + hs]
+        d0 = p0 - q0 if p0 > q0 else q0 - p0
+        d1 = p1 - q1 if p1 > q1 else q1 - p1
+        if 4 * d0 + d1 > t2:
+            p += vs
+            continue
+        dp = p1 - p0 if p1 > p0 else p0 - p1
+        dq = q1 - q0 if q1 > q0 else q0 - q1
+        if dp > it or dq > it:
+            p += vs
+            continue
+        p3, p2, q2, q3 = P[p - 4 * hs], P[p - 3 * hs], P[p + 2 * hs], P[p + 3 * hs]
+        if abs(p3 - p2) > it or abs(p2 - p1) > it or abs(q3 - q2) > it or abs(q2 - q1) > it:
+            p += vs
+            continue
+        if dp > hev or dq > hev:
+            a = 3 * (q0 - p0) + _sc1(p1 - q1)
+            P[p - hs] = _c1(p0 + _sc2((a + 3) >> 3))
+            P[p] = _c1(q0 - _sc2((a + 4) >> 3))
+        elif inner:
+            a = 3 * (q0 - p0)
+            a1 = _sc2((a + 4) >> 3)
+            a3 = (a1 + 1) >> 1
+            P[p - 2 * hs] = _c1(p1 + a3)
+            P[p - hs] = _c1(p0 + _sc2((a + 3) >> 3))
+            P[p] = _c1(q0 - a1)
+            P[p + hs] = _c1(q1 - a3)
+        else:
+            a = _sc1(3 * (q0 - p0) + _sc1(p1 - q1))
+            a1 = (27 * a + 63) >> 7
+            a2 = (18 * a + 63) >> 7
+            a3 = (9 * a + 63) >> 7
+            P[p - 3 * hs] = _c1(p2 + a3)
+            P[p - 2 * hs] = _c1(p1 + a2)
+            P[p - hs] = _c1(p0 + a1)
+            P[p] = _c1(q0 - a1)
+            P[p + hs] = _c1(q1 - a2)
+            P[p + 2 * hs] = _c1(q2 - a3)
         p += vs
 
 
@@ -380,13 +391,25 @@ def _clip8(v):
     return v >> 6 if not v & ~16383 else 0 if v < 0 else 255
 
 
+_YT = [(y * 19077) >> 8 for y in range(256)]
+_VR = [((v * 26149) >> 8) - 14234 for v in range(256)]
+_UG = [((u * 6419) >> 8) - 8708 for u in range(256)]
+_VG = [(v * 13320) >> 8 for v in range(256)]
+_UB = [((u * 33050) >> 8) - 17685 for u in range(256)]
+_CO = 40000  # offset of the clip table (sums lie in [-31710, 51743])
+_CL = bytes(_clip8(v - _CO) for v in range(_CO + 52000))
+
+
 def _upsample_pair(ty, by, tu, tv, cu, cv, w, out_t, out_b):
     """libwebp UpsampleRgbLinePair: top row (ty) and optional bottom row (by) from two chroma rows."""
+    YT, VR, UG, VG, UB, CL = _YT, _VR, _UG, _VG, _UB, _CL
+
     def put(y, u, v, out, x):
-        yy = (y * 19077) >> 8
-        out[3 * x] = _clip8(yy + ((v * 26149) >> 8) - 14234)
-        out[3 * x + 1] = _clip8(yy - ((u * 6419) >> 8) - ((v * 13320) >> 8) + 8708)
-        out[3 * x + 2] = _clip8(yy + ((u * 33050) >> 8) - 17685)
+        yy = YT[y] + _CO
+        x *= 3
+        out[x] = CL[yy + VR[v]]
+        out[x + 1] = CL[yy - UG[u] - VG[v]]
+        out[x + 2] = CL[yy + UB[u]]
     tlu, tlv, lu, lv = tu[0], tv[0], cu[0], cv[0]
     put(ty[0], (3 * tlu + lu + 2) >> 2, (3 * tlv + lv + 2) >> 2, out_t, 0)
     if by is not None:

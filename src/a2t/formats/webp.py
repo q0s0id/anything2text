@@ -14,6 +14,8 @@ from .containers import convert_child, parse_tiff_ifds
 
 VP8X_FLAGS = {0x20: "icc", 0x10: "alpha", 0x08: "exif", 0x04: "xmp", 0x02: "animation"}
 MAX_VP8L_DECODE_PIXELS = 4_000_000  # pure Python: keep wall time sane
+MAX_ANIM_FRAMES = 400
+MAX_ANIM_PIXELS = 12_000_000  # summed frame-rectangle pixels decoded per animation
 
 
 class VP8LError(ValueError):
@@ -556,6 +558,8 @@ class WebPConverter:
         dirty = None
         for f in frames:
             px = f.get("_px")
+            if f.get("not_decoded"):
+                return  # decode budget: already warned
             if not px or (px[0], px[1]) != (f["width"], f["height"]) or f["x"] + f["width"] > cw or f["y"] + f["height"] > ch:
                 rep.warn(f"frame {f['index']}: not decoded or outside the canvas; compositing stopped there")
                 return
@@ -629,6 +633,7 @@ class WebPConverter:
             if 8 + size < len(data) and data[8 + size:].strip(b"\0"):
                 rep.unparsed.append(Blob(data[8 + size:], 8 + size, "bytes after the RIFF chunk"))
         chunks, vp8x, anim, frames, exif, xmp, icc, image = [], None, None, [], None, None, None, None
+        frame_px = 0  # frame pixels decoded so far (animation budget)
         kind, pend = None, None
         for cid, off, body in self._chunks(data, 12, end, rep, "RIFF WEBP"):
             alph, pend = pend, (body if cid == "ALPH" else None)  # ALPH precedes its VP8 chunk
@@ -694,9 +699,17 @@ class WebPConverter:
                      "blend": "no_blend" if fl & 2 else "alpha_blend", "dispose": "background" if fl & 1 else "none",
                      "reserved_bits": fl >> 2}
                 subs, alph = [], None
+                dec = len(frames) < MAX_ANIM_FRAMES and frame_px + f["width"] * f["height"] <= MAX_ANIM_PIXELS
+                if dec:
+                    frame_px += f["width"] * f["height"]
+                elif not any(fr.get("not_decoded") for fr in frames):
+                    rep.warn(f"animation decode budget ({MAX_ANIM_FRAMES} frames / {MAX_ANIM_PIXELS // 1_000_000} MP of "
+                             f"frame pixels) reached at frame {len(frames)}: later frames are listed, their bitstreams kept")
+                if not dec:
+                    f["not_decoded"] = True
                 for sid, soff, sb in self._chunks(data, off + 24, off + 8 + len(body), rep, f"ANMF {len(frames)}"):
                     subs.append(self._bitstream(sid, soff, sb, rep, path, opts, f"frame{len(frames)}",
-                                                decode=len(frames) < 64, alph=alph))
+                                                decode=dec, alph=alph))
                     alph = sb if sid == "ALPH" else None
                     if sid in ("VP8 ", "VP8L"):
                         f["codec"] = "lossy" if sid == "VP8 " else "lossless"
