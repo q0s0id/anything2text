@@ -120,3 +120,137 @@ def test_inno_loader_table_revision2():
     t = I.parse_loader(body + struct.pack("<I", zlib.crc32(body)), 0)
     assert t["revision"] == 2 and t["crc_ok"] and (t["setup0_offset"], t["setup1_offset"], t["exe_offset"]) == (800, 600, 900)
     assert t["size"] == 64
+
+
+# ----------------------------------------------------------------------------------- setup data 6.5 - 7.2 (ISCC)
+# Real ISCC output for each setup data version (tools/gen_inno_samples.py --iscc): the setup-0 / setup-1 bytes as
+# compiled by that Inno Setup release under Wine, rewrapped behind a tiny PE stub (setup.e32 replaced).
+ISCC = [("inno_iscc_650.exe", "6.5.0"), ("inno_iscc_652.exe", "6.5.2"), ("inno_iscc_660.exe", "6.6.0"),
+        ("inno_iscc_661.exe", "6.6.1"), ("inno_iscc_670.exe", "6.7.0"), ("inno_iscc_7001.exe", "7.0.0.1"),
+        ("inno_iscc_7003.exe", "7.0.0.3"), ("inno_iscc_711.exe", "7.1.1"), ("inno_iscc_720.exe", "7.2.0"),
+        ("inno_iscc_720_zstd.exe", "7.2.0"), ("inno_iscc_661_same_images.exe", "6.6.1")]
+
+
+def _vt(s):
+    t = tuple(int(x) for x in s.split("."))
+    return t + (0,) * (4 - len(t))
+
+
+@pytest.mark.parametrize("name,version", ISCC)
+def test_inno_iscc_new_layouts(name, version):
+    v = _vt(version)
+    r = convert_bytes(load(name), name)
+    assert r.format_id == "pe" and not r.warnings, r.warnings
+    assert r.summary["overlay_bytes"] == 0
+    n = r.data["inno_setup"]
+    assert n["setup_data_version"] == version and n["unicode"] and "setup_data_layout" in n
+    assert n["setup_ldr"]["revision"] == 2 and n["setup_e32"]["crc_ok"] and "header_block_unparsed" not in n
+    assert n["encryption_header"]["crc_ok"] and n["encryption_header"]["use"] == "none"
+    h = n["header"]
+    assert (h["app_name"], h["app_version"], h["app_publisher"], h["app_copyright"]) == ("A2T Inno Sample", "1.2.3", "q0s", "(c) q0s")
+    assert h["default_dir_name"] == "{autopf}\\A2TInno" and h["setup_mutex"] == "A2TInnoSetupMutex"
+    assert h["close_applications_filter_excludes"] == "keep.exe" and h["seven_zip_library_name"] == ""
+    assert h["architectures_install_in_64bit_mode"] == "x64compatible"
+    assert ("base_filename" in h) is (v < (7, 1, 1, 0))
+    assert h["privileges_required"] == "lowest" and h["privileges_required_overrides_allowed"] == ["commandline", "dialog"]  # dialog implies commandline
+    assert (h["wizard_resize_percent_x"], h["wizard_resize_percent_y"]) == (110, 105)
+    assert h["compression"] == ("zstd" if "zstd" in name else "lzma2")
+    assert h["license_text"] == "MIT-like test license\r\n" and h["compiled_code"]["bytes"] > 0
+    assert ("compiled_code_version" in h) is (v >= (7, 0, 0, 3))
+    if v >= (7, 0, 0, 3):
+        assert h["compiled_code_version"].startswith("7.")
+    opts = set(h["options"])
+    assert {"DisableStartupPrompt", "CreateAppDir", "AppendDefaultDirName"} <= opts and "EncryptionUsed" not in opts
+    if v >= (6, 7, 0):  # UsePrevious* became strings ("no" from UsePreviousAppDir=no)
+        assert h["use_previous_app_dir"] == "no" and h["use_previous_group"] == "yes"
+        assert not any(o.startswith("UsePrevious") and o not in ("UsePreviousLanguage", "UsePreviousPrivileges") for o in opts)
+        assert h["wizard_back_image_opacity"] == 50 and h["wizard_light_control_styling"] == "only_required"
+        assert "WizardBevelsHidden" in opts  # a back image implies the windows11 special style (Compile.pas)
+    else:
+        assert "UsePreviousGroup" in opts and "UsePreviousAppDir" not in opts
+    if v >= (6, 6, 0):
+        assert h["wizard_dark_style"] == "dynamic" and "WizardModern" in opts and "wizard_style" not in h
+    else:
+        assert h["wizard_style"] == "modern"
+    if v >= (6, 6, 1):
+        assert h["wizard_image_opacity"] == 200
+    if v >= (6, 5, 2):
+        assert len(h["wizard_image_back_color"]) == 8
+    cnt = h["counts"]
+    assert (cnt["language"], cnt["file"], cnt["file_location"], cnt["issig_key"], cnt["registry"], cnt["run"]) == (2, 9, 3, 1, 3, 3)
+    assert [(x["name"], x["language_id"]) for x in n["languages"]] == [("en", 1033), ("ru", 1049)]
+    assert all(x["messages"]["crc_ok"] for x in n["languages"]) and n["languages"][0]["dialog_font"] == ("Segoe UI" if v >= (6, 6, 0) else "Tahoma")
+    if v >= (6, 6, 0):
+        assert n["languages"][0]["dialog_font_base_scale_height"] > 0 and "title_font" not in n["languages"][0]
+    assert [(m["language"], m["value"]) for m in n["custom_messages"] if m["name"] == "Greeting"] == [("en", "Hello"), ("ru", "Привет от q0s")]
+    assert n["issig_keys"][0]["public_x"].startswith("515dc7d6") and n["issig_keys"][0]["public_y"].startswith("f3c21f6b")
+    assert [c["level"] for c in n["components"]] == [0, 0] and n["components"][0]["options"] == ["Fixed"]
+    F = n["files"]
+    assert [f["destination"] for f in F] == ["", "{app}\\MyProg.exe", "{app}\\readme.txt", "{app}\\docs\\readme_copy.txt",
+                                            "{app}\\sub\\data.bin", "{app}\\x64\\MyProg.exe", "{app}\\plugins\\", "{app}\\tool.bin",
+                                            "{app}\\hash.bin"]
+    assert F[0]["file_type"] == "uninstaller_exe" and [f["location"] for f in F] == [-1, 0, 1, 1, 2, 0, -1, -1, -1]
+    assert F[5]["check"] == "Is64BitInstallMode" and F[6]["source"] == "{src}\\plugins\\*" and F[6]["excludes"] == "*.bak"
+    assert F[6]["options"] == ["RecurseSubDirsExternal"]  # external = no location; ISCC applies Excludes itself otherwise
+    F = F[:6] + F[7:]
+    assert F[6]["verification"] == {"type": "issig", "issig_allowed_keys": [0]}
+    assert (F[6]["download_user_name"], F[6]["download_password"], F[6]["external_size"]) == ("user", "pw", 4096)
+    assert F[7]["verification"] == {"type": "hash", "sha256": "2f6294f9aa09f59a574b5dcd33be54e16b39377984f3d5658cda44950fa0f8fc"}
+    assert "Download" in F[6]["options"] and "IgnoreVersion" in F[7]["options"]
+    reg, run = n["registry_entries"], n["run_entries"]
+    assert [(x["root"], x["value_name"], x["value_type"]) for x in reg] == [("HKCU", "Path", "string"), ("HKCU", "Runs", "dword"), ("HKLM", "Big", "qword")]
+    if v >= (7, 0, 0, 3):  # TSetupEntryBitness replaces the 32bit / 64bit flags
+        assert F[5]["bitness"] == reg[2]["bitness"] == run[2]["bitness"] == "64bit" and F[0]["bitness"] == "current_process"
+        assert "64bit" not in F[5]["options"] + reg[2]["options"] + run[2]["options"]
+    else:
+        assert "64bit" in F[5]["options"] and "64bit" in reg[2]["options"] and "64bit" in run[2]["options"]
+    assert "LogOutput" in run[2]["options"] and run[2]["parameters"] == "/c ver"
+    assert run[2].get("on_log") == ("A2TOnLog" if v >= (7, 0, 0, 1) else None)
+    assert all(e["checksum_ok"] and "sha256" in e for e in n["data_entries"])
+    kinds = [w["kind"] for w in n["wizard_images"]]
+    assert kinds[:2] == ["wizard_image", "wizard_small_image"] and all(w["detected"] in ("bmp", "png") for w in n["wizard_images"])
+    assert ("wizard_back_image" in kinds) is (v >= (6, 7, 0)) and ("wizard_image_dynamic_dark" in kinds) is (v >= (6, 6, 0))
+    if v >= (6, 6, 1) and ("zstd" in name or "same_images" in name):  # identical dark small image: stored as count -1
+        assert n["wizard_images_same_as_light"] == ["wizard_small_image_dynamic_dark"]
+        assert "wizard_small_image_dynamic_dark" not in kinds
+    else:
+        assert "wizard_images_same_as_light" not in n and ("wizard_small_image_dynamic_dark" in kinds) is (v >= (6, 6, 0))
+    assert [d["name"] for d in n["embedded_dlls"]] == (["decompressor.dll"] if "zstd" in name else [])
+    ch = {c.source.get("inno_destination"): c for c in r.children if c.source.get("inno_destination")}
+    assert ch["{app}\\sub\\data.bin"].source["sha256"] == hashlib.sha256(bytes(range(256)) * 40).hexdigest()
+    assert ch["{app}\\MyProg.exe"].format_id == "pe" and ch["{app}\\MyProg.exe"].source["sha256"] == \
+        hashlib.sha256(load("tiny32.dll")).hexdigest()
+    md = render(r)
+    for s in ("## Inno Setup [ISSigKeys]", "## Inno Setup [Files]", "https://example.invalid/a2t/tool.bin", "Привет от q0s"):
+        assert s in md
+
+
+def test_inno_iscc_encrypted():
+    r = convert_bytes(load("inno_iscc_670_full_encrypted.exe"), "enc.exe")
+    n = r.data["inno_setup"]
+    assert r.format_id == "pe" and n["encryption_header"]["use"] == "full" and n["encryption_header"]["kdf_iterations"] > 0
+    assert len(n["blocks"]) == 2 and all(b["encrypted"] and b["header_crc_ok"] for b in n["blocks"])
+    assert n["setup_e32"]["crc_ok"] and "files" not in n and r.summary["overlay_bytes"] == 0
+    assert any("Encryption=full" in w for w in r.warnings)
+    r = convert_bytes(load("inno_iscc_711_files_encrypted.exe"), "enc.exe")
+    n = r.data["inno_setup"]
+    assert n["encryption_header"]["use"] == "files" and "Password" in n["header"]["options"]
+    assert len(n["files"]) == 9 and all(e["encrypted"] and "ChunkEncrypted" in e["flags"] for e in n["data_entries"])
+    assert n["files"][1]["encrypted"] and not [c for c in r.children if c.source.get("inno_destination")]
+    assert any("encrypted chunks" in w for w in r.warnings) and r.summary["overlay_bytes"] == 0
+
+
+def test_inno_guarded_unknown_new_version():
+    """A setup data version that is newer than the transcribed ones stays guarded: no guessed record decode."""
+    b = bytearray(load("inno_iscc_720.exe"))
+    s0 = I.find_loader(bytes(b))["setup0_offset"]
+    b[s0:s0 + 64] = b"Inno Setup Setup Data (7.3.0)".ljust(64, b"\0")
+    r = convert_bytes(bytes(b), "new.exe")
+    n = r.data["inno_setup"]
+    assert n["setup_data_version"] == "7.3.0" and "files" not in n and "header" not in n
+    assert n["header_strings"]["app_name"] == "A2T Inno Sample" and n["setup_e32"]["crc_ok"]
+    assert any("outside the decoded range" in w for w in r.warnings)
+    # a damaged 6.7+ header block (64-bit block header) is reported, never raises
+    for cut in (s0 + 64 + 30, s0 + 64 + 60, s0 + 300):
+        r = convert_bytes(load("inno_iscc_720.exe")[:cut], "cut.exe")
+        assert r.format_id == "pe" and r.warnings

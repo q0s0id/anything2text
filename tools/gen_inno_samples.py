@@ -13,6 +13,15 @@ against innoextract with tools/crosscheck_inno.py.
   a call-filtered x86 file, one location shared by two [Files] entries, every record type, 2 languages
   (English / Russian) with compiled messages, a wizard image, compiled-code bytes, SHA-256 checksums.
 * inno_550_zlib_ansi.exe — data version 5.5.0 (ANSI, cp1251 Russian language), zlib chunks, SHA-1, decompressor DLL.
+
+    python3 tools/gen_inno_samples.py --iscc ~/.wine-inno/drive_c [WORKDIR] [DATAVERSION ...]
+
+* inno_iscc_<data version>.exe (6.5.0 6.5.2 6.6.0 6.6.1 6.7.0 7.0.0.1 7.0.0.3 7.1.1 7.2.0), + _zstd (7.2.0),
+  _full_encrypted (6.7.0), _files_encrypted (7.1.1) — real ISCC builds of one script (iss_script: every section incl.
+  [ISSigKeys], download / hash-verified / external entries, 64-bit entries, [Run] OnLog, dark / back wizard images),
+  compiled by each Inno Setup release under 32-bit Wine and rewrapped small (see ``rewrap``). The full-size builds
+  of all variants (lzma2 / zip / bzip / none / archive extraction / encryption) stay in WORKDIR for
+  tools/crosscheck_inno.py.
 """
 from __future__ import annotations
 
@@ -305,7 +314,218 @@ def build(v643: bool) -> bytes:
     return stub + setup1 + setup0 + e32blk
 
 
+# ------------------------------------------------------------------------------------------- real ISCC builds
+# Setup data versions 6.5 - 7.2: real installers compiled by each Inno Setup release's ISCC.exe under 32-bit Wine
+# (WINEARCH=win32; the releases from github.com/jrsoftware/issrc/releases installed with
+# ``wine innosetup-X.exe /VERYSILENT /CURRENTUSER /PORTABLE=1 /DIR=C:\isNNN``), then "rewrapped" into a small
+# sample: the real setup-0 (ID, encryption header, both header blocks) and setup-1 (file chunks) bytes exactly as
+# ISCC wrote them, behind the tiny PE stub + a new SetupLdr offset table, with the ~2 MB Setup program (setup.e32)
+# replaced by the call-filtered tiny32.dll. The records are therefore genuine ISCC output; only the loader is ours.
+ISCC = [  # (setup data version, Inno Setup release, folder under drive_c)
+    ("6.5.0", "6.5.0", "is650"), ("6.5.2", "6.5.2", "is652"), ("6.6.0", "6.6.0", "is660"), ("6.6.1", "6.6.1", "is661"),
+    ("6.7.0", "6.7.4", "is674"), ("7.0.0.1", "7.0.0-preview-2", "is700p2"), ("7.0.0.3", "7.0.2", "is702"),
+    ("7.1.1", "7.1.1", "is711"), ("7.2.0", "7.2.0-preview-1", "is720p1"),
+]
+# Variants compiled for the cross-check; only "full" (and the zstd / encryption ones below) are kept as samples.
+VARIANTS = ("full", "zip", "bzip", "none", "files_encrypted", "full_encrypted", "archive", "zstd", "same_images")
+# Public key of the [ISSigKeys] example in Inno Setup's documentation (MyKey2) - no private key involved.
+ISSIG_X = "515dc7d6c16d4a46272ceb3d158c5630a96466ab4d948e72c2029d737c823097"
+ISSIG_Y = "f3c21f6b5156c52a35f6f28016ee3e31a3ded60c325b81fb7b1f88c221081a61"
+
+
+def _vt(s):
+    return tuple(int(x) for x in s.split(".")) + (0,) * (4 - len(s.split(".")))
+
+
+def bmp(w, h, rgb):
+    """Tiny 24-bit BMP (wizard images)."""
+    row = (bytes(rgb) * w).ljust((w * 3 + 3) & ~3, b"\0")
+    px = row * h
+    return b"BM" + struct.pack("<IHHI", 54 + len(px), 0, 0, 54) + struct.pack("<IiiHHIIiiII", 40, w, h, 1, 24, 0, len(px), 2835, 2835, 0, 0) + px
+
+
+def iss_script(dv: str, variant: str) -> str:
+    v = _vt(dv)
+    comp = {"zip": "zip", "bzip": "bzip", "none": "none", "zstd": "zstd"}.get(variant, "lzma2")
+    solid = "no" if variant in ("zip", "bzip") else "yes"
+    S = ["[Setup]", "AppName=A2T Inno Sample", "AppVersion=1.2.3", "AppPublisher=q0s", "AppCopyright=(c) q0s",
+         "AppId={{8C5A1A2B-1111-2222-3333-444455556666}", "AppPublisherURL=https://example.invalid/a2t",
+         r"DefaultDirName={autopf}\A2TInno", "DefaultGroupName=A2T Inno", f"Compression={comp}",
+         f"SolidCompression={solid}", "OutputDir=out", f"OutputBaseFilename=a2t_{dv}_{variant}",
+         r"LicenseFile=src\license.txt", "PrivilegesRequired=lowest", "PrivilegesRequiredOverridesAllowed=dialog",
+         r"WizardImageFile=src\wiz.bmp", r"WizardSmallImageFile=src\wizsmall.bmp", "UsePreviousAppDir=no",
+         "ArchitecturesAllowed=x86compatible x64compatible", "ArchitecturesInstallIn64BitMode=x64compatible",
+         "CloseApplicationsFilterExcludes=keep.exe", "SetupMutex=A2TInnoSetupMutex", "LZMAUseSeparateProcess=no",
+         "LZMANumBlockThreads=1", "WizardSizePercent=110,105"]
+    if v >= (6, 6, 0):
+        S += ["WizardStyle=modern dynamic", r"WizardImageFileDynamicDark=src\wizdark.bmp",
+              # identical light / dark small images: 6.6.1+ stores the dark list as count -1 ("same as light"),
+              # which innoextract PR #210 does not handle (bad_alloc) -> only in the zstd / same_images variants
+              "WizardSmallImageFileDynamicDark=src\\" + ("wizsmall.bmp" if variant in ("zstd", "same_images")
+                                                          else "wizsmalldark.bmp")]
+    else:
+        S += ["WizardStyle=modern"]
+    if v >= (6, 6, 1):
+        S += ["WizardImageOpacity=200"]
+    if v >= (6, 7, 0):
+        S += [r"WizardBackImageFile=src\wizback.bmp", "WizardBackImageOpacity=50"]
+    if variant == "files_encrypted":
+        S += ["Password=a2t-test", "Encryption=yes"]
+    if variant == "full_encrypted":
+        S += ["Password=a2t-test", "Encryption=full"]
+    if variant == "archive":
+        S += ["ArchiveExtraction=enhanced/nopassword"]
+    S += ["", "[Languages]", 'Name: "en"; MessagesFile: "compiler:Default.isl"',
+          r'Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"', "",
+          "[CustomMessages]", "en.Greeting=Hello", "ru.Greeting=Привет от q0s", "",
+          "[Types]", 'Name: "full"; Description: "Full installation"',
+          'Name: "custom"; Description: "Custom"; Flags: iscustom', "",
+          "[Components]", 'Name: "main"; Description: "Main files"; Types: full custom; Flags: fixed',
+          'Name: "extra"; Description: "Extra data"; Types: full', "",
+          "[Tasks]", 'Name: "desktopicon"; Description: "Create a desktop icon"; Flags: unchecked', "",
+          "[Dirs]", r'Name: "{app}\logs"; Flags: uninsalwaysuninstall', ""]
+    S += ["[ISSigKeys]", f'Name: "a2tkey"; PublicX: "{ISSIG_X}"; PublicY: "{ISSIG_Y}"', ""]
+    S += ["[Files]", r'Source: "src\MyProg.exe"; DestDir: "{app}"; Components: main',
+          r'Source: "src\readme.txt"; DestDir: "{app}"; Flags: isreadme; Components: main',
+          r'Source: "src\readme.txt"; DestDir: "{app}\docs"; DestName: "readme_copy.txt"; Components: main',
+          r'Source: "src\sub\*"; DestDir: "{app}\sub"; Excludes: "*.tmp"; Flags: recursesubdirs; Components: extra',
+          r'Source: "src\MyProg.exe"; DestDir: "{app}\x64"; Flags: 64bit; Check: Is64BitInstallMode',
+          r'Source: "{src}\plugins\*"; DestDir: "{app}\plugins"; Excludes: "*.bak"; Flags: external recursesubdirs',
+          'Source: "https://example.invalid/a2t/tool.bin"; DestDir: "{app}"; DestName: "tool.bin"; '
+          'ExternalSize: 4096; Flags: external download ignoreversion issigverify; ISSigAllowedKeys: "a2tkey"; '
+          'DownloadUserName: "user"; DownloadPassword: "pw"',
+          'Source: "https://example.invalid/a2t/hash.bin"; DestDir: "{app}"; DestName: "hash.bin"; '
+          'ExternalSize: 10; Flags: external download ignoreversion; '
+          'Hash: "2f6294f9aa09f59a574b5dcd33be54e16b39377984f3d5658cda44950fa0f8fc"']
+    if variant == "archive":
+        S += [r'Source: "{src}\extra.7z"; DestDir: "{app}\extra"; Flags: external extractarchive ignoreversion '
+              'recursesubdirs createallsubdirs; ExtractArchivePassword: "zip-pw"']
+    S += ["", "[Icons]", r'Name: "{group}\A2T Prog"; Filename: "{app}\MyProg.exe"; Comment: "the sample program"',
+          r'Name: "{autodesktop}\A2T Prog"; Filename: "{app}\MyProg.exe"; Tasks: desktopicon', "",
+          "[INI]", r'Filename: "{app}\settings.ini"; Section: "main"; Key: "lang"; String: "{language}"', "",
+          "[Registry]",
+          r'Root: HKCU; Subkey: "Software\q0s\A2TInno"; ValueType: string; ValueName: "Path"; ValueData: "{app}"; Flags: uninsdeletekey',
+          r'Root: HKCU; Subkey: "Software\q0s\A2TInno"; ValueType: dword; ValueName: "Runs"; ValueData: "7"',
+          r'Root: HKLM64; Subkey: "Software\q0s\A2TInno64"; ValueType: qword; ValueName: "Big"; ValueData: "123456789012"; Flags: noerror; Check: IsAdminInstallMode', "",
+          "[InstallDelete]", r'Type: files; Name: "{app}\old.txt"', "",
+          "[UninstallDelete]", r'Type: filesandordirs; Name: "{app}\logs"', "",
+          "[Run]", r'Filename: "{app}\MyProg.exe"; Parameters: "/hello"; Description: "Launch"; Flags: postinstall nowait skipifsilent',
+          r'Filename: "{sys}\cmd.exe"; Parameters: "/c ver"; Flags: runhidden logoutput 64bit' +
+          ("; OnLog: A2TOnLog" if v >= (7, 0, 0, 1) else ""), "",
+          "[UninstallRun]", r'Filename: "{app}\MyProg.exe"; Parameters: "/bye"; RunOnceId: "bye"', "",
+          "[Code]", "procedure A2TOnLog(const S: String; const Error, FirstLine: Boolean);", "begin", "  Log('a2t: ' + S);", "end;", ""]
+    return "\r\n".join(S)
+
+
+def iscc_sources(d):
+    os.makedirs(os.path.join(d, "src", "sub"), exist_ok=True)
+    readme, data, _x86 = payloads()
+    files = {"MyProg.exe": open(os.path.join(OUT, "tiny32.dll"), "rb").read(), "readme.txt": readme,
+             "license.txt": b"MIT-like test license\r\n", os.path.join("sub", "data.bin"): data,
+             os.path.join("sub", "skip.tmp"): b"excluded", "wiz.bmp": bmp(8, 12, (200, 120, 40)),
+             "wizsmall.bmp": bmp(4, 4, (40, 120, 200)), "wizdark.bmp": bmp(8, 12, (30, 30, 30)),
+             "wizsmalldark.bmp": bmp(4, 4, (20, 20, 20)),
+             "wizback.bmp": bmp(6, 6, (90, 90, 160))}
+    for n, b in files.items():
+        with open(os.path.join(d, "src", n), "wb") as f:
+            f.write(b)
+
+
+def iscc_build(drive_c, dv, rel, folder, variant, work):
+    """Compile one variant with that release's ISCC.exe under Wine -> path of the setup .exe (None on failure)."""
+    import subprocess
+    os.makedirs(work, exist_ok=True)
+    iscc_sources(work)
+    iss = os.path.join(work, f"a2t_{dv}_{variant}.iss")
+    with open(iss, "wb") as f:
+        f.write(b"\xef\xbb\xbf" + iss_script(dv, variant).encode("utf-8"))
+    env = dict(os.environ, WINEARCH="win32", WINEDEBUG="-all")
+    env.setdefault("WINEPREFIX", os.path.dirname(os.path.abspath(drive_c)))
+    r = subprocess.run(["wine", f"C:\\{folder}\\ISCC.exe", "/Q", os.path.basename(iss)], cwd=work, env=env,
+                       capture_output=True, text=True, errors="replace", timeout=600)
+    out = os.path.join(work, "out", f"a2t_{dv}_{variant}.exe")
+    if r.returncode != 0 or not os.path.exists(out):
+        print(f"ISCC {rel} {variant}: failed ({r.returncode}): {(r.stdout + r.stderr).strip()[-400:]}")
+        return None
+    return out
+
+
+def _block_end(b, p, wide):
+    hl = 13 if wide else 9
+    stored = struct.unpack_from("<Q" if wide else "<I", b, p + 4)[0]
+    return p + hl + stored
+
+
+def rewrap(real: bytes, dv: str) -> bytes:
+    """Real ISCC setup.exe -> small sample: same setup-0 / setup-1 bytes, tiny stub + loader table + setup.e32."""
+    o = real.index(LDR_ID)
+    rev, tot, oe, ue, ce, o0, o1 = struct.unpack_from("<IqqIiqq", real, o + 12)
+    assert rev == 2, rev
+    wide = _vt(dv) >= (6, 7, 0)  # TCompressedBlockHeader.StoredSize is an Int64 from 6.7.0 on
+    p = o0 + 64 + 53  # ID + CRC32 + TSetupEncryptionHeader
+    e0 = _block_end(real, _block_end(real, p, wide), wide)  # block headers are plain even with Encryption=full
+    setup0 = real[o0:e0]
+    setup1 = real[o1:tot] if o1 else b""
+    if o1 and o1 < o0:
+        setup1 = real[o1:o0]
+    e32 = open(os.path.join(OUT, "tiny32.dll"), "rb").read()
+    e32blk = _wblock(encode_calls(e32), wide)
+
+    def table(stub_len):
+        n1 = stub_len
+        n0 = n1 + len(setup1)
+        ne = n0 + len(setup0)
+        t = ne + len(e32blk)
+        body = LDR_ID + struct.pack("<IqqIiqqI", 2, t, ne, len(e32), zlib.crc32(e32) - (1 << 32 if zlib.crc32(e32) >= 1 << 31 else 0),
+                                    n0, n1 if setup1 else 0, 0)
+        return body + struct.pack("<I", zlib.crc32(body))
+    stub = PE.build(False, False, with_rich=False, extra_resources=[(10, 11111, 0, table(0))])
+    stub = PE.build(False, False, with_rich=False, extra_resources=[(10, 11111, 0, table(len(stub)))])
+    return stub + setup1 + setup0 + e32blk
+
+
+def _wblock(payload: bytes, wide: bool) -> bytes:
+    c = lzma1(payload)
+    body = b"".join(struct.pack("<I", zlib.crc32(c[i:i + 4096])) + c[i:i + 4096] for i in range(0, len(c), 4096))
+    hdr = struct.pack("<QB" if wide else "<IB", len(body), 1)
+    return struct.pack("<I", zlib.crc32(hdr)) + hdr + body
+
+
+KEEP = {("full", None), ("zstd", "7.2.0"), ("full_encrypted", "6.7.0"), ("files_encrypted", "7.1.1"), ("same_images", "6.6.1")}
+
+
+def main_iscc(argv):
+    """--iscc DRIVE_C [WORKDIR] [VERSION ...]: compile every variant for every (or the given) data version, keep
+    the real setups in WORKDIR (default /tmp/a2t-inno-iscc, for tools/crosscheck_inno.py) and write the rewrapped
+    samples tests/samples/exe/inno_iscc_<version>[_<variant>].exe."""
+    drive_c = argv[0]
+    work = argv[1] if len(argv) > 1 and not argv[1][0].isdigit() else "/tmp/a2t-inno-iscc"
+    only = [a for a in argv[1:] if a[0].isdigit()]
+    for dv, rel, folder in ISCC:
+        if only and dv not in only:
+            continue
+        if not os.path.exists(os.path.join(drive_c, folder, "ISCC.exe")):
+            print(f"skip {dv}: no {folder}\\ISCC.exe (install Inno Setup {rel} there)")
+            continue
+        for variant in VARIANTS:
+            if (variant == "zstd" and _vt(dv) < (7, 2, 0)) or (variant == "same_images" and _vt(dv) < (6, 6, 1)):
+                continue
+            exe = iscc_build(drive_c, dv, rel, folder, variant, os.path.join(work, dv))
+            if not exe:
+                continue
+            real = open(exe, "rb").read()
+            print(f"built {dv} {variant}: {len(real)} bytes")
+            if (variant, None) in KEEP or (variant, dv) in KEEP:
+                name = f"inno_iscc_{dv.replace('.', '')}" + ("" if variant == "full" else f"_{variant}") + ".exe"
+                b = rewrap(real, dv)
+                with open(os.path.join(OUT, name), "wb") as f:
+                    f.write(b)
+                print("  sample", name, len(b))
+
+
 def main(argv):
+    if argv[:1] == ["--iscc"]:
+        return main_iscc(argv[1:])
     out = argv[0] if argv else OUT
     os.makedirs(out, exist_ok=True)
     for name, v in (("inno_643_lzma2.exe", True), ("inno_550_zlib_ansi.exe", False)):

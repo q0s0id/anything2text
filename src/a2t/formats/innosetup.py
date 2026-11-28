@@ -5,8 +5,9 @@ Layout of a single-file setup.exe (Inno Setup 5.1.5+):
 * SetupLdr offset table (RCDATA resource 11111, ID ``rDlPtS\\xcd\\xe6\\xd7{\\x0b*``): revision, total size, offsets of
   the compressed setup.e32 (the real Setup program), setup-0 (headers) and setup-1 (file data), table CRC32.
   Revision 2 (Inno Setup 6.5+) widens the offsets to 64 bits.
-* setup-0: the 64-byte ``Inno Setup Setup Data (x.y.z)`` ID, then two compressed blocks — [crc32 of the next 5 bytes]
-  [stored size][compressed flag] followed by CRC32-protected 4 KiB chunks holding an LZMA1 (zlib before 4.1.6)
+* 6.5+: after the ID a CRC32-protected TSetupEncryptionHeader (none / files / full, KDF salt + iterations, nonce).
+* setup-0: the 64-byte ``Inno Setup Setup Data (x.y.z)`` ID, then two compressed blocks — [crc32 of the next 5 / 9
+  bytes] [stored size, 32-bit (64-bit from 6.7.0)][compressed flag] followed by CRC32-protected 4 KiB chunks holding an LZMA1 (zlib before 4.1.6)
   stream. Block 1: TSetupHeader, languages, custom messages, permissions, types, components, tasks, dirs, files,
   icons, ini, registry, install/uninstall delete, run / uninstall run entries, wizard images, decompressor DLL.
   Block 2: file location (data) entries. Records are Delphi packed records: their String fields (UTF-16LE in
@@ -16,8 +17,14 @@ Layout of a single-file setup.exe (Inno Setup 5.1.5+):
   (chunk, offset in the decompressed chunk, size), optionally passed through the x86 CALL/JMP address filter, and
   verified with its stored SHA-256 / SHA-1 / MD5 / CRC32.
 
-Record layouts follow innoextract's loaders (5.x – 6.4.0.1) and Inno Setup's own Shared.Struct.pas for 6.4.2+.
-Decoded: setup data versions 5.5.0 – 6.4.x (ANSI and Unicode). Newer (6.5+ / 7.x) and older installers get the
+Record layouts follow innoextract's loaders (5.x – 6.4.0.1) and Inno Setup's own Shared.Struct.pas (+ the readers
+in Setup.MainFunc.pas / Compression.Base.pas) at the jrsoftware/issrc tags for 6.4.2 and every later setup data
+version: 6.5.0 (TSetupEncryptionHeader before block 1, [ISSigKeys] entries, 15-string file entries with a
+TSetupFileVerification, 7-Zip DLL), 6.5.2 (64-bit chunk offsets, image back colours), 6.6.0 (dark-style images +
+colours, 4-string languages), 6.6.1 (image opacity, count -1 = same images), 6.7.0 (UsePrevious* strings, 57-bit
+option sets, 64-bit block sizes, back images, Byte levels), 7.0.0.1 ([Run] OnLog), 7.0.0.3 (CompiledCodeVersion,
+per-entry Bitness instead of 32bit / 64bit flags), 7.1.1 (no BaseFilename), 7.2.0 (zstd, no PowerUser privileges).
+Decoded: 5.5.0 – 6.4.x (ANSI and Unicode) and the IDs in NEW_DECODED. Older and unknown newer installers get the
 loader table, version and block checks with an explicit warning instead of a guessed decode."""
 from __future__ import annotations
 
@@ -40,6 +47,12 @@ LDR_IDS = {
 _LDR_RE = re.compile(b"rDlPtS|nS5W7dT")
 MIN_DECODED = (5, 5, 0, 0)
 MAX_DECODED = (6, 4, 99, 99)
+# Newer setup data versions whose layouts were transcribed from Shared.Struct.pas (issrc tags) and verified on real
+# ISCC builds / Inno Setup's own setups; any other newer ID stays guarded (loader, ID, blocks, header strings only).
+NEW_DECODED = {(6, 5, 0, 0): "6.5.0 - 6.5.1", (6, 5, 2, 0): "6.5.2 - 6.5.4", (6, 6, 0, 0): "6.6.0",
+               (6, 6, 1, 0): "6.6.1", (6, 7, 0, 0): "6.7.0 - 6.7.4, 7.0.0 preview 1",
+               (7, 0, 0, 1): "7.0.0 previews 2 - 3", (7, 0, 0, 3): "7.0.0 beta - 7.1.0", (7, 1, 1, 0): "7.1.1",
+               (7, 2, 0, 0): "7.2.0 preview 1"}
 
 
 class InnoError(ValueError):
@@ -223,9 +236,9 @@ class _R:
     def a(self) -> bytes:  # AnsiString
         return self.bstr()
 
-    def flags(self, names, pad32=True) -> list:
+    def flags(self, names, pad32=True, nbits=None) -> list:
         n = len(names)
-        nb = (n + 7) // 8
+        nb = ((nbits or n) + 7) // 8
         raw = self.take(nb)
         if nb == 3 and pad32:
             self.take(1)
@@ -261,6 +274,7 @@ def _ft(v):
 
 HIVES = {0x80000000: "HKCR", 0x80000001: "HKCU", 0x80000002: "HKLM", 0x80000003: "HKU", 0x80000004: "HKPD",
          0x80000005: "HKCC", 0x80000006: "HKDD"}
+BITNESS = ["install_default", "32bit", "64bit", "native", "current_process"]  # TSetupEntryBitness (7.0+)
 ATTRS = [(1, "readonly"), (2, "hidden"), (4, "system"), (0x20, "archive"), (0x80, "normal"), (0x100, "temporary"), (0x800, "compressed")]
 
 
@@ -292,6 +306,10 @@ class _Layout:
         if self.ge(5, 6, 1): S += ["changes_environment", "changes_associations"]
         if self.ge(6, 3, 0): S += ["architectures_allowed", "architectures_install_in_64bit_mode"]
         if self.ge(6, 4, 2): S.append("close_applications_filter_excludes")
+        if self.ge(6, 5, 0): S.append("seven_zip_library_name")
+        if self.ge(6, 7, 0): S += ["use_previous_app_dir", "use_previous_group", "use_previous_setup_type",
+                                   "use_previous_tasks", "use_previous_user_info"]  # were option flags before
+        if self.ge(7, 1, 1): S.remove("base_filename")
         for k in S:
             h[k] = r.s()
         for k in ("license_text", "info_before_text", "info_after_text"):
@@ -305,20 +323,40 @@ class _Layout:
         if not self.u:
             lb = r.take(32)
             h["lead_bytes"] = [i for i in range(256) if lb[i // 8] >> (i % 8) & 1]
-        C = ["language", "custom_message", "permission", "type", "component", "task", "directory", "file",
-             "file_location", "icon", "ini", "registry", "install_delete", "uninstall_delete", "run", "uninstall_run"]
+        C = ["language", "custom_message", "permission", "type", "component", "task", "directory"] + \
+            (["issig_key"] if self.ge(6, 5, 0) else []) + \
+            ["file", "file_location", "icon", "ini", "registry", "install_delete", "uninstall_delete", "run", "uninstall_run"]
         h["counts"] = {k: r.i32() for k in C}
+        if self.ge(7, 0, 0, 3):  # version of the [Code] compiler (SetupBinVersion-style: major.minor.release.build)
+            ccv = r.u32()
+            h["compiled_code_version"] = f"{ccv >> 24}.{ccv >> 16 & 255}.{ccv >> 8 & 255}.{ccv & 255}"
         h.update(r.winver())
         if self.lt(6, 4, 0, 1):
             h["back_color"], h["back_color2"] = f"{r.u32():08X}", f"{r.u32():08X}"
         if self.lt(5, 5, 7):
             h["image_back_color"] = f"{r.u32():08X}"
         if self.ge(6, 0, 0):
-            h["wizard_style"] = r.enum(["classic", "modern"])
+            if self.lt(6, 6, 0):
+                h["wizard_style"] = r.enum(["classic", "modern"])
             h["wizard_resize_percent_x"], h["wizard_resize_percent_y"] = r.u32(), r.u32()
+        if self.ge(6, 6, 0):  # WizardStyle=modern etc. became option flags
+            h["wizard_dark_style"] = r.enum(["light", "dark", "dynamic"])
         if self.ge(5, 5, 7):
             h["image_alpha_format"] = r.enum(["ignored", "defined", "premultiplied"])
-        if self.ge(6, 4, 0):
+        if self.ge(6, 5, 2):
+            C = ["wizard_image_back_color", "wizard_small_image_back_color"] + (["wizard_back_color"] if self.ge(6, 7, 0) else [])
+            if self.ge(6, 6, 0):
+                C += [c + "_dynamic_dark" for c in C]
+            for k in C:
+                h[k] = f"{r.u32():08X}"
+        if self.ge(6, 6, 1):
+            h["wizard_image_opacity"] = r.u8()
+        if self.ge(6, 7, 0):
+            h["wizard_back_image_opacity"] = r.u8()
+            h["wizard_light_control_styling"] = r.enum(["all", "all_but_buttons", "only_required"])
+        if self.ge(6, 5, 0):
+            pass  # password test, KDF salt / iterations and base nonce moved to the TSetupEncryptionHeader before block 1
+        elif self.ge(6, 4, 0):
             h["password_test"] = r.take(4).hex()
             salt = r.take(44)
             h["encryption_kdf"] = {"salt": salt[:16].hex(), "iterations": struct.unpack_from("<i", salt, 16)[0],
@@ -333,7 +371,9 @@ class _Layout:
         h["slices_per_disk"] = r.u32()
         h["uninstall_log_mode"] = r.enum(["append", "new", "overwrite"])
         h["dir_exists_warning"] = r.enum(["auto", "no", "yes"])
-        if self.ge(5, 3, 7):
+        if self.ge(7, 2, 0):
+            h["privileges_required"] = r.enum(["none", "admin", "lowest"])
+        elif self.ge(5, 3, 7):
             h["privileges_required"] = r.enum(["none", "poweruser", "admin", "lowest"])
         else:
             h["privileges_required"] = r.enum(["none", "poweruser", "admin"])
@@ -341,8 +381,8 @@ class _Layout:
             h["privileges_required_overrides_allowed"] = r.flags(["commandline", "dialog"])
         h["show_language_dialog"] = r.enum(["yes", "no", "auto"])
         h["language_detection"] = r.enum(["uilanguage", "locale", "none"])
-        h["compression"] = r.enum(["stored", "zlib", "bzip2", "lzma1", "lzma2"]) if self.ge(5, 3, 9) else \
-            r.enum(["stored", "zlib", "bzip2", "lzma1"])
+        h["compression"] = r.enum(["stored", "zlib", "bzip2", "lzma1", "lzma2"] + (["zstd"] if self.ge(7, 2, 0) else [])) \
+            if self.ge(5, 3, 9) else r.enum(["stored", "zlib", "bzip2", "lzma1"])
         if self.lt(6, 3, 0):
             A = ["unknown", "x86", "x64", "ia64"] + (["arm64"] if self.ge(5, 6, 0) else [])
             h["architectures_allowed"] = r.flags(A)
@@ -360,22 +400,32 @@ class _Layout:
         F += ["EnableDirDoesntExistWarning", "Password", "AllowRootDirectory", "DisableFinishedPage"]
         if self.lt(5, 6, 1): F.append("ChangesAssociations")
         if self.lt(5, 3, 8): F.append("CreateUninstallRegKey")
-        F.append("UsePreviousAppDir")
+        up = self.lt(6, 7, 0)  # UsePrevious* flags (strings from 6.7.0 on)
+        if up: F.append("UsePreviousAppDir")
         if self.lt(6, 4, 0, 1): F.append("BackColorHorizontal")
-        F += ["UsePreviousGroup", "UpdateUninstallLogAppName", "UsePreviousSetupType", "DisableReadyMemo",
-              "AlwaysShowComponentsList", "FlatComponentsList", "ShowComponentSizes", "UsePreviousTasks",
-              "DisableReadyPage", "AlwaysShowDirOnReadyPage", "AlwaysShowGroupOnReadyPage", "AllowUNCPath",
-              "UserInfoPage", "UsePreviousUserInfo", "UninstallRestartComputer", "RestartIfNeededByRun",
-              "ShowTasksTreeLines", "AllowCancelDuringInstall", "WizardImageStretch", "AppendDefaultDirName",
-              "AppendDefaultGroupName", "EncryptionUsed"]
+        if up: F.append("UsePreviousGroup")
+        F.append("UpdateUninstallLogAppName")
+        if up: F.append("UsePreviousSetupType")
+        F += ["DisableReadyMemo", "AlwaysShowComponentsList", "FlatComponentsList", "ShowComponentSizes"]
+        if up: F.append("UsePreviousTasks")
+        F += ["DisableReadyPage", "AlwaysShowDirOnReadyPage", "AlwaysShowGroupOnReadyPage", "AllowUNCPath", "UserInfoPage"]
+        if up: F.append("UsePreviousUserInfo")
+        F += ["UninstallRestartComputer", "RestartIfNeededByRun", "ShowTasksTreeLines", "AllowCancelDuringInstall",
+              "WizardImageStretch", "AppendDefaultDirName", "AppendDefaultGroupName"]
+        if self.lt(6, 5, 0): F.append("EncryptionUsed")
         if self.lt(5, 6, 1): F.append("ChangesEnvironment")
         if not self.u: F.append("ShowUndisplayableLanguages")
         F += ["SetupLogging", "SignedUninstaller", "UsePreviousLanguage", "DisableWelcomePage"]
         if self.ge(5, 5, 0): F += ["CloseApplications", "RestartApplications", "AllowNetworkDrive"]
         if self.ge(5, 5, 7): F.append("ForceCloseApplications")
-        if self.ge(6, 0, 0): F += ["AppNameHasConsts", "UsePreviousPrivileges", "WizardResizable"]
+        if self.ge(6, 0, 0): F += ["AppNameHasConsts", "UsePreviousPrivileges"]
+        if self.ge(6, 0, 0) and self.lt(6, 6, 0): F.append("WizardResizable")
         if self.ge(6, 3, 0): F.append("UninstallLogging")
-        h["options"] = r.flags(F)
+        if self.ge(6, 6, 0): F += ["WizardModern", "WizardBorderStyled", "WizardKeepAspectRatio"]
+        if self.ge(6, 6, 0) and self.lt(6, 7, 0): F.append("WizardLightButtonsUnstyled")
+        if self.ge(6, 7, 0): F += ["RedirectionGuard", "WizardBevelsHidden"]
+        # 6.7.0+: the set is padded to 57 members (shUnusedPadding = 56) so it is 8 bytes in 32- and 64-bit builds
+        h["options"] = r.flags(F, nbits=57 if self.ge(6, 7, 0) else None)
         return h
 
     def cond(self, r, e):
@@ -385,11 +435,17 @@ class _Layout:
     # ------------------------------------------------------------------ entries
     def language(self, r):
         e = {"name": r.s(), "language_name": r.w()}
-        for k in ("dialog_font", "title_font", "welcome_font", "copyright_font"):
+        for k in (("dialog_font", "welcome_font") if self.ge(6, 6, 0) else ("dialog_font", "title_font", "welcome_font", "copyright_font")):
             e[k] = r.s()
         e["_data"] = r.a()
         for k in ("license_text", "info_before_text", "info_after_text"):
             e["_" + k] = r.a()
+        if self.ge(6, 6, 0):  # LanguageID: Word; DialogFontSize, DialogFontBaseScaleHeight / Width, WelcomeFontSize
+            e["language_id"] = r.u16()
+            e["dialog_font_size"], e["dialog_font_base_scale_height"], e["dialog_font_base_scale_width"] = r.i32(), r.i32(), r.i32()
+            e["welcome_font_size"] = r.i32()
+            e["right_to_left"] = bool(r.u8())
+            return e
         e["language_id"] = r.u32()
         if not self.u:
             e["codepage"] = r.u32() or 1252
@@ -424,7 +480,8 @@ class _Layout:
 
     def component(self, r):
         e = {"name": r.s(), "description": r.s(), "types": r.s(), "languages": r.s(), "check": r.s()}
-        e["extra_disk_space_required"], e["level"], e["used"] = r.u64(), r.i32(), bool(r.u8())
+        e["extra_disk_space_required"] = r.u64()
+        e["level"], e["used"] = (r.u8() if self.ge(6, 7, 0) else r.i32()), bool(r.u8())
         e.update(r.winver())
         e["options"] = r.flags(["Fixed", "Restart", "DisableNoUninstallWarning", "Exclusive", "DontInheritCheck"])
         e["size"] = r.u64()
@@ -433,7 +490,7 @@ class _Layout:
     def task(self, r):
         e = {"name": r.s(), "description": r.s(), "group_description": r.s(), "components": r.s(),
              "languages": r.s(), "check": r.s()}
-        e["level"], e["used"] = r.i32(), bool(r.u8())
+        e["level"], e["used"] = (r.u8() if self.ge(6, 7, 0) else r.i32()), bool(r.u8())
         e.update(r.winver())
         e["options"] = r.flags(["Exclusive", "Unchecked", "Restart", "CheckedOnce", "DontInheritCheck"])
         return e
@@ -448,20 +505,35 @@ class _Layout:
                                 "SetNtfsCompression", "UnsetNtfsCompression"])
         return e
 
+    def issig_key(self, r):
+        return {"public_x": r.s(), "public_y": r.s(), "runtime_id": r.s()}
+
     def file(self, r):
         e = {"source": r.s(), "destination": r.s(), "install_font_name": r.s(), "strong_assembly_name": r.s()}
         self.cond(r, e)
+        if self.ge(6, 5, 0):
+            for k in ("excludes", "download_issig_source", "download_user_name", "download_password", "extract_archive_password"):
+                e[k] = r.s()
+            keys = r.a()  # TSetupFileVerification: ISSigAllowedKeys (bit set of [ISSigKeys] indexes), SHA-256, type
+            hsh = r.take(32)
+            V = e["verification"] = {"type": r.enum(["none", "hash", "issig"])}
+            if V["type"] == "hash":
+                V["sha256"] = hsh.hex()
+            if V["type"] == "issig":
+                V["issig_allowed_keys"] = [i for i in range(len(keys) * 8) if keys[i // 8] >> (i % 8) & 1] or "all"
         e.update(r.winver())
         e["location"], e["attributes"], e["external_size"], e["permission"] = r.i32(), r.u32(), r.u64(), r.i16()
-        e["options"] = r.flags(["ConfirmOverwrite", "UninsNeverUninstall", "RestartReplace", "DeleteAfterInstall",
-                                "RegisterServer", "RegisterTypeLib", "SharedFile", "CompareTimeStamp",
-                                "FontIsNotTrueType", "SkipIfSourceDoesntExist", "OverwriteReadOnly",
-                                "OverwriteSameVersion", "CustomDestName", "OnlyIfDestFileExists", "NoRegError",
-                                "UninsRestartDelete", "OnlyIfDoesntExist", "IgnoreVersion", "PromptIfOlder",
-                                "DontCopy", "UninsRemoveReadOnly", "RecurseSubDirsExternal",
-                                "ReplaceSameVersionIfContentsDiffer", "DontVerifyChecksum", "UninsNoSharedFilePrompt",
-                                "CreateAllSubDirs", "32bit", "64bit", "ExternalSizePreset", "SetNtfsCompression",
-                                "UnsetNtfsCompression", "GacInstall"])
+        if self.ge(7, 0, 0, 3):
+            e["bitness"] = r.enum(BITNESS)
+        F = ["ConfirmOverwrite", "UninsNeverUninstall", "RestartReplace", "DeleteAfterInstall", "RegisterServer",
+             "RegisterTypeLib", "SharedFile", "CompareTimeStamp", "FontIsNotTrueType", "SkipIfSourceDoesntExist",
+             "OverwriteReadOnly", "OverwriteSameVersion", "CustomDestName", "OnlyIfDestFileExists", "NoRegError",
+             "UninsRestartDelete", "OnlyIfDoesntExist", "IgnoreVersion", "PromptIfOlder", "DontCopy",
+             "UninsRemoveReadOnly", "RecurseSubDirsExternal", "ReplaceSameVersionIfContentsDiffer",
+             "DontVerifyChecksum", "UninsNoSharedFilePrompt", "CreateAllSubDirs"] + \
+            (["32bit", "64bit"] if self.lt(7, 0, 0, 3) else []) + ["ExternalSizePreset", "SetNtfsCompression", "UnsetNtfsCompression", "GacInstall"] + \
+            (["Download", "ExtractArchive"] if self.ge(6, 5, 0) else [])
+        e["options"] = r.flags(F, nbits=57 if self.ge(6, 7, 0) else None)  # 6.7.0+: padded to 57 members (8 bytes)
         e["file_type"] = r.enum(["user_file", "uninstaller_exe"])
         return e
 
@@ -500,9 +572,12 @@ class _Layout:
         e["root"] = HIVES.get(hk | 0x80000000, f"{hk:08X}")
         e["permission"] = r.i16()
         e["value_type"] = r.enum(["none", "string", "expandsz", "dword", "binary", "multisz", "qword"])
+        if self.ge(7, 0, 0, 3):
+            e["bitness"] = r.enum(BITNESS)
         e["options"] = r.flags(["CreateValueIfDoesntExist", "UninsDeleteValue", "UninsClearValue",
                                 "UninsDeleteEntireKey", "UninsDeleteEntireKeyIfEmpty", "PreserveStringType",
-                                "DeleteKey", "DeleteValue", "NoError", "DontCreateKey", "32bit", "64bit"])
+                                "DeleteKey", "DeleteValue", "NoError", "DontCreateKey"] +
+                               (["32bit", "64bit"] if self.lt(7, 0, 0, 3) else []))
         return e
 
     def delete(self, r):
@@ -516,18 +591,23 @@ class _Layout:
         e = {"filename": r.s(), "parameters": r.s(), "working_dir": r.s(), "run_once_id": r.s(),
              "status_message": r.s(), "verb": r.s(), "description": r.s()}
         self.cond(r, e)
+        if self.ge(7, 0, 0, 1):
+            e["on_log"] = r.s()
         e.update(r.winver())
         e["show_command"] = r.i32()
         e["wait"] = r.enum(["until_terminated", "no_wait", "until_idle"])
+        if self.ge(7, 0, 0, 3):
+            e["bitness"] = r.enum(BITNESS)
         F = ["ShellExec", "SkipIfDoesntExist", "PostInstall", "Unchecked", "SkipIfSilent", "SkipIfNotSilent",
-             "HideWizard", "32bit", "64bit", "RunAsOriginalUser"]
+             "HideWizard"] + (["32bit", "64bit"] if self.lt(7, 0, 0, 3) else []) + ["RunAsOriginalUser"]
         if self.ge(6, 1, 0): F.append("DontLogParameters")
         if self.ge(6, 3, 0): F.append("LogOutput")
         e["options"] = r.flags(F)
         return e
 
     def data_entry(self, r):
-        e = {"first_slice": r.u32(), "last_slice": r.u32(), "chunk_offset": r.u32(), "offset_in_chunk": r.u64(),
+        e = {"first_slice": r.u32(), "last_slice": r.u32(), "chunk_offset": r.u64() if self.ge(6, 5, 2) else r.u32(),
+             "offset_in_chunk": r.u64(),
              "size": r.u64(), "chunk_compressed_size": r.u64()}
         if self.ge(6, 4, 0):
             e["sha256"] = r.take(32).hex()
@@ -557,11 +637,11 @@ class _Layout:
 
 ENTRY_ORDER = [("language", "languages"), ("custom_message", "custom_messages"), ("permission", "permissions"),
                ("type", "types"), ("component", "components"), ("task", "tasks"), ("directory", "directories"),
-               ("file", "files"), ("icon", "icons"), ("ini", "ini_entries"), ("registry", "registry_entries"),
+               ("issig_key", "issig_keys"), ("file", "files"), ("icon", "icons"), ("ini", "ini_entries"), ("registry", "registry_entries"),
                ("install_delete", "install_delete_entries"), ("uninstall_delete", "uninstall_delete_entries"),
                ("run", "run_entries"), ("uninstall_run", "uninstall_run_entries")]
 READER = {"language": "language", "custom_message": "message", "permission": "permission", "type": "type",
-          "component": "component", "task": "task", "directory": "directory", "file": "file", "icon": "icon",
+          "component": "component", "task": "task", "directory": "directory", "issig_key": "issig_key", "file": "file", "icon": "icon",
           "ini": "ini", "registry": "registry", "install_delete": "delete", "uninstall_delete": "delete",
           "run": "run", "uninstall_run": "run"}
 
@@ -666,6 +746,13 @@ class _Chunks:
             d = zlib.decompressobj()
             out = d.decompress(bytes(raw), max(cap, need))
             done = d.eof
+        elif self.method == "zstd":
+            from .. import zstd
+            try:
+                out = zstd.decompress(bytes(raw), max_output=max(cap, need))
+            except zstd.ZstdError as ex:
+                raise InnoError(f"zstd: {ex}") from None
+            done = True
         elif self.method == "bzip2":
             d = bz2.BZ2Decompressor()
             out = d.decompress(bytes(raw), max(cap, need))
@@ -753,16 +840,24 @@ def _parse_block1(b1: bytes, ver, uni) -> dict:
             r.cp = "cp1252" if any(x.get("codepage") == 1252 for x in lst) else f"cp{lst[0]['codepage']}"
     if ok:
         try:
-            for kind in ("wizard_image", "wizard_small_image"):
-                k = r.u32() if L.ge(5, 6, 0) else 1
-                if k > 64:
+            kinds = ["wizard_image", "wizard_small_image"] + (["wizard_back_image"] if L.ge(6, 7, 0) else [])
+            if L.ge(6, 6, 0):  # then the same lists for the dynamic dark style; 6.6.1+: count -1 = same as above
+                kinds += [k + "_dynamic_dark" for k in kinds]
+            for kind in kinds:
+                k = r.i32() if L.ge(5, 6, 0) else 1
+                if k == -1 and L.ge(6, 6, 1):
+                    P.setdefault("same_images", []).append(kind)
+                    continue
+                if not 0 <= k <= 64:
                     raise InnoError(f"implausible {kind} count {k}")
                 for j in range(k):
                     P["images"].append((kind, j, r.bstr()))
-            if H["compression"] in ("bzip2", "zlib"):
+            if H["compression"] in ("bzip2", "zlib", "zstd"):
                 P["dlls"].append(("decompressor.dll", r.bstr()))
             if "EncryptionUsed" in H["options"] and L.lt(6, 4, 0):
                 P["dlls"].append(("decrypt.dll", r.bstr()))
+            if H.get("seven_zip_library_name"):
+                P["dlls"].append((H["seven_zip_library_name"].replace("\\", "/").split("/")[-1] or "7z.dll", r.bstr()))
             P["left"] = len(b1) - r.p
         except (InnoError, struct.error) as ex:
             W.append(f"Inno wizard images / DLLs not decoded: {ex}")
@@ -793,40 +888,83 @@ def decode(data: bytes, ldr: dict, path: str, opts, rep, cov=None):
     ends = [ldr["offset"] + ldr["size"], s0 + 64]
     if cov is not None:
         cov.mark(s0, 64, "Inno setup-0 version ID")
-    supported = MIN_DECODED <= _v4(ver) <= MAX_DECODED
-    wide = ldr.get("revision") == 2 or _v4(ver) >= (6, 5, 0, 0)
+    supported = MIN_DECODED <= _v4(ver) <= MAX_DECODED or _v4(ver) in NEW_DECODED
+    if _v4(ver) in NEW_DECODED:
+        info["setup_data_layout"] = f"Inno Setup {NEW_DECODED[_v4(ver)]}"
+    wide = _v4(ver) >= (6, 7, 0, 0)  # TCompressedBlockHeader.StoredSize: Int64 from 6.7.0 (LongWord before)
     if not supported:
-        rep.warn(f"Inno Setup data version {_vs(ver)} is outside the decoded range ({_vs(MIN_DECODED)} - 6.4.x): "
-                 "loader table, version ID, block checks and the leading setup-header strings are reported; "
-                 "setup records and files are not decoded")
+        rep.warn(f"Inno Setup data version {_vs(ver)} is outside the decoded range ({_vs(MIN_DECODED)} - 6.4.x, "
+                 f"{', '.join(_vs(v) for v in NEW_DECODED)}): loader table, version ID, block checks and the leading "
+                 "setup-header strings are reported; setup records and files are not decoded")
     p0 = s0 + 64
+    full_enc = False
     if _v4(ver) >= (6, 5, 0, 0):  # TSetupEncryptionHeader, CRC32-protected, before the blocks
+        if p0 + 53 > len(data):
+            raise InnoError("setup-0 encryption header truncated")
         crc, use = struct.unpack_from("<IB", data, p0)
         eh = bytes(data[p0 + 4:p0 + 53])
-        info["encryption_header"] = {"crc_ok": zlib.crc32(eh) == crc, "use": ["none", "files", "full"][use] if use < 3 else use,
-                                     "kdf_salt": eh[1:17].hex(), "kdf_iterations": struct.unpack_from("<i", eh, 17)[0]}
+        n_off, n_slice, *n_rest = struct.unpack_from("<qi3i", eh, 21)
+        info["encryption_header"] = {
+            "crc_ok": zlib.crc32(eh) == crc, "use": ["none", "files", "full"][use] if use < 3 else f"unknown({use})",
+            "kdf_salt": eh[1:17].hex(), "kdf_iterations": struct.unpack_from("<i", eh, 17)[0],
+            "base_nonce": {"random_xor_start_offset": n_off, "random_xor_first_slice": n_slice,
+                           "remaining_random": [x & 0xFFFFFFFF for x in n_rest]},
+            "password_test": f"{struct.unpack_from('<I', eh, 45)[0]:08X}"}
+        if not info["encryption_header"]["crc_ok"]:
+            rep.warn("Inno setup-0 encryption header CRC32 mismatch")
         p0 += 53
         ends.append(p0)
+        if info["encryption_header"]["use"] == "files":
+            rep.warn("Inno installer uses Encryption=yes (XChaCha20, PBKDF2-SHA256 key): file chunks are encrypted "
+                     "and need the password; records are decoded, file contents are not")
         if info["encryption_header"]["use"] == "full":
-            rep.warn("Inno setup-0 is fully encrypted (Encryption=full): headers need the password; not decoded")
-            return info, max(ends)
-    try:
-        b1, e1, i1 = read_block(data, p0, ver, "setup-0 block 1 (headers)", rep, wide)
-    except (InnoError, lzma.LZMAError, zlib.error) as ex:
-        if supported:
-            raise
-        rep.warn(f"Inno setup-0 block 1 not read: {ex}")
-        return info, max(ends)
-    ends.append(e1)
-    b2, e2, i2 = None, e1, None
-    try:
-        b2, e2, i2 = read_block(data, e1, ver, "setup-0 block 2 (file locations)", rep, wide)
-        ends.append(e2)
-    except (InnoError, lzma.LZMAError, zlib.error) as ex:
-        rep.warn(f"Inno setup-0 block 2 not read: {ex}")
-    info["blocks"] = [i1] + ([i2] if i2 else [])
-    if cov is not None:
-        cov.mark(s0 + 64, e2 - s0 - 64, "Inno setup-0 blocks (decoded)")
+            full_enc = True
+            rep.warn("Inno setup-0 is fully encrypted (Encryption=full, XChaCha20): headers and files need the "
+                     "password; only the loader, setup.e32 and the block extents are decoded")
+    b1 = b2 = i2 = None
+    e2 = p0
+    if full_enc:  # the block headers (CRC32, size, compressed flag) are plain; their contents are not
+        info["blocks"] = []
+        q = p0
+        for what in ("setup-0 block 1 (headers, encrypted)", "setup-0 block 2 (file locations, encrypted)"):
+            hl = 13 if wide else 9
+            if q + hl > len(data):
+                rep.warn(f"Inno {what}: header past the end of the file")
+                break
+            crc, stored, comp = struct.unpack_from("<IQB" if wide else "<IIB", data, q)
+            ok = zlib.crc32(bytes(data[q + 4:q + hl])) == crc
+            info["blocks"].append({"offset": q, "stored_size": stored, "compressed": bool(comp), "header_crc_ok": ok,
+                                   "encrypted": True})
+            if not ok or q + hl + stored > len(data):
+                rep.warn(f"Inno {what}: bad block header or truncated")
+                break
+            q += hl + stored
+            ends.append(q)
+            e2 = q
+        if cov is not None and e2 > p0:
+            cov.mark(s0 + 64, e2 - s0 - 64, "Inno setup-0 blocks (encrypted)")
+    else:
+        try:
+            b1, e1, i1 = read_block(data, p0, ver, "setup-0 block 1 (headers)", rep, wide)
+        except (InnoError, lzma.LZMAError, zlib.error) as ex:
+            if supported:
+                raise
+            try:  # unknown newer version: the block header width is a guess, try the other one
+                b1, e1, i1 = read_block(data, p0, ver, "setup-0 block 1 (headers)", rep, not wide)
+                wide = not wide
+            except (InnoError, lzma.LZMAError, zlib.error):
+                rep.warn(f"Inno setup-0 block 1 not read: {ex}")
+                return info, max(ends)
+        ends.append(e1)
+        e2 = e1
+        try:
+            b2, e2, i2 = read_block(data, e1, ver, "setup-0 block 2 (file locations)", rep, wide)
+            ends.append(e2)
+        except (InnoError, lzma.LZMAError, zlib.error) as ex:
+            rep.warn(f"Inno setup-0 block 2 not read: {ex}")
+        info["blocks"] = [i1] + ([i2] if i2 else [])
+        if cov is not None:
+            cov.mark(s0 + 64, e2 - s0 - 64, "Inno setup-0 blocks (decoded)")
     # setup.e32
     eo = ldr.get("exe_offset")
     if eo:
@@ -852,6 +990,8 @@ def decode(data: bytes, ldr: dict, path: str, opts, rep, cov=None):
             rep.children.append(ch)
         except (InnoError, lzma.LZMAError, zlib.error, struct.error) as ex:
             rep.warn(f"Inno setup.e32 not decoded: {type(ex).__name__}: {ex}")
+    if full_enc:
+        return info, max(ends)
     if not supported:
         info["header_block_bytes"] = len(b1)
         info["header_strings"] = _leading_strings(b1, ver, uni, rep)
@@ -875,6 +1015,8 @@ def decode(data: bytes, ldr: dict, path: str, opts, rep, cov=None):
     cnt = H["counts"]
     for key, name in ENTRY_ORDER:
         info[name] = P["entries"].get(name, [])
+    if P.get("same_images"):
+        info["wizard_images_same_as_light"] = P["same_images"]  # count -1: dynamic-dark list = the light one
     if P["ok"]:
         info["wizard_images"] = []
         for kind, j, b in P["images"]:
@@ -949,6 +1091,7 @@ def _files(data, info, de, L, ldr, path, opts, rep, cov, ends):
         by_loc.setdefault(f["location"], []).append(f)
     done = {}
     seen_chunks = {}
+    enc = 0
     for e in de:
         compressed = "ChunkCompressed" in e["flags"]
         if L.lt(4, 2, 5):
@@ -958,6 +1101,12 @@ def _files(data, info, de, L, ldr, path, opts, rep, cov, ends):
         name = targets[0]["destination"] if targets else f"$inno_data/location_{e['index']}"
         if e["first_slice"] or e["last_slice"]:
             rep.warn(f"Inno file location {e['index']} is in disk slice {e['first_slice']}..{e['last_slice']}: not read")
+            continue
+        if "ChunkEncrypted" in e["flags"]:
+            e["encrypted"] = True
+            for f in targets:
+                f["encrypted"], f["size"], f["timestamp"] = True, e["size"], e["timestamp"]
+            enc += 1
             continue
         try:
             ck = chunks.get(e["chunk_offset"], e["chunk_compressed_size"], e["offset_in_chunk"] + e["size"],
@@ -986,6 +1135,9 @@ def _files(data, info, de, L, ldr, path, opts, rep, cov, ends):
             f["checksum_ok"] = e.get("checksum_ok")
             f["timestamp"] = e["timestamp"]
         done[e["index"]] = e
+    if enc:
+        rep.warn(f"Inno: {enc} file location(s) are in encrypted chunks (password needed; ARC4 / XChaCha20 not "
+                 "decrypted): contents not extracted")
     end1 = base
     for o, cs in seen_chunks.items():
         end1 = max(end1, base + o + 4 + cs)
@@ -1022,9 +1174,13 @@ def markdown(info: dict, opts, rep) -> None:
         rep.markdown_sections.append(("Inno Setup [Files]", table([
             {"destination": f["destination"], "source": f["source"], "size": f.get("size", f.get("external_size")),
              "time": f.get("timestamp"), "components": f["components"] or None, "tasks": f["tasks"] or None,
-             "flags": ", ".join(f["options"]) or None, "checksum_ok": f.get("checksum_ok"), "detected": f.get("detected")}
+             "flags": ", ".join(f["options"]) or None, **({"bitness": f["bitness"]} if "bitness" in f else {}),
+             **({"verification": f["verification"]["type"]} if "verification" in f else {}),
+             **({"encrypted": True} if f.get("encrypted") else {}),
+             "checksum_ok": f.get("checksum_ok"), "detected": f.get("detected")}
             for f in info["files"]], opts)))
     for key, title, cols in (("directories", "[Dirs]", ("name", "components", "tasks", "options")),
+                             ("issig_keys", "[ISSigKeys]", ("public_x", "public_y", "runtime_id")),
                              ("icons", "[Icons]", ("name", "filename", "parameters", "working_dir", "comment", "tasks")),
                              ("ini_entries", "[INI]", ("filename", "section", "key", "value")),
                              ("registry_entries", "[Registry]", ("root", "subkey", "value_name", "value_type", "value_data", "options")),
