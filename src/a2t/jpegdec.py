@@ -46,7 +46,7 @@ class _Bits:
     __slots__ = ("d", "p", "n", "over")
 
     def __init__(self, d: bytes):
-        self.d = d + b"\0\0\0\0"
+        self.d = d + bytes(264)  # zero padding for a whole block decoded past the end (64 x 32 bits + slack)
         self.p = 0
         self.n = len(d) * 8
         self.over = False
@@ -92,7 +92,7 @@ def _segments(d: bytes, p: int):
     while True:
         f = d.find(b"\xff", q)
         if f < 0 or f + 1 >= len(d):
-            cur += d[q:]
+            cur += d[q:f if f >= 0 else len(d)]  # a lone 0xFF at the very end is a fill byte, not data
             segs.append(bytes(cur))
             return segs, len(d)
         cur += d[q:f]
@@ -197,8 +197,11 @@ def _idct(c, q, out, o, stride):
         o += stride
 
 
+NEVER = [-1] * 64
+
+
 class _Comp:
-    __slots__ = ("id", "h", "v", "tq", "bw", "bh", "w", "hgt", "coefs", "pred", "dc", "ac")
+    __slots__ = ("id", "h", "v", "tq", "bw", "bh", "w", "hgt", "coefs", "pred", "dc", "ac", "bits", "prev_bits")
 
     def __init__(self, cid, h, v, tq):
         self.id, self.h, self.v, self.tq = cid, h, v, tq
@@ -244,6 +247,9 @@ class Decoder:
             ln = struct.unpack_from(">H", d, p + 2)[0]
             body = d[p + 4:p + 2 + ln]
             if ln < 2 or len(body) < ln - 2:
+                if self.frame and getattr(self, "scan_no", 0) and not tables_only:
+                    self.notes.append(f"file ends inside marker 0xFF{m:02X}; decoded the scans before it")
+                    return
                 raise JpegError(f"marker 0xFF{m:02X} runs past the end")
             p += 2 + ln
             if m == 0xDB:
@@ -324,6 +330,13 @@ class Decoder:
             c.coefs = [None] * (c.bw * c.bh)
         self.frame = (m, w, h, comps)
         self.progressive = m == 0xC2
+        # progression status for libjpeg's block smoothing: per component, the Al each zigzag coefficient is known
+        # to (-1: never seen) now and before that component's latest scan; the scan count; the last iMCU row the
+        # latest scan decoded with data left (rows below it fall back to the previous status)
+        for c in comps:
+            c.bits, c.prev_bits = [-1] * 64, [0] * 64
+        self.scan_no = 0
+        self.last_good = 0
 
     # ---------------------------------------------------------------- scans
     def _sos(self, b, d, p):
@@ -348,17 +361,26 @@ class Decoder:
         for c in sc:
             c.pred = 0
         self.eobrun = 0
+        self.scan_no += 1
+        if self.progressive:
+            for c in sc:
+                for k in range(min(ss, 1), max(se, 9) + 1):
+                    c.prev_bits[k] = c.bits[k] if self.scan_no > 1 else 0
+                for k in range(ss, se + 1):
+                    c.bits[k] = al
         if self.dc_only and self.progressive and ss > 0:
             return end  # AC bands do not change the DC preview
         if ns == 1:
             c = sc[0]
             bx, by = -(-c.w // 8), -(-c.hgt // 8)
             nunits = bx * by
+            imcu_units = bx * c.v
 
             def unit(i, c=c, bx=bx):
                 return ((c, (i // bx) * c.bw + i % bx),)
         else:
             nunits = self.mcux * self.mcuy
+            imcu_units = self.mcux
             offs = [(c, v * c.bw + hh) for c in sc for v in range(c.v) for hh in range(c.h)]
 
             def unit(i, offs=offs, mcux=self.mcux):
@@ -372,18 +394,41 @@ class Decoder:
             fn = self._block_ac_first if ah == 0 else self._block_ac_refine
         per = self.restart or nunits
         si = 0
+        starved = False
         scratch = [0] * 64 if self.dc_only and not self.progressive else None
         for start in range(0, nunits, per or 1):
             if si >= len(segs):
                 self.notes.append("entropy data ends before the last restart interval")
+                if start and not starved:
+                    # libjpeg finds no RSTn but the data was not short yet: it decodes the interval's first MCU
+                    # from zero bits, then stops
+                    br = _Bits(b"")
+                    for c in sc:
+                        c.pred = 0
+                    self.eobrun = 0
+                    self.last_good = start // imcu_units
+                    try:
+                        for c, bi in unit(start):
+                            blk = c.coefs[bi]
+                            if blk is None:
+                                blk = c.coefs[bi] = [0] * (1 if self.dc_only else 64)
+                            if scratch is not None:
+                                fn(br, c, scratch, ss, se, ah, al)
+                                c.coefs[bi] = scratch[0]
+                            else:
+                                fn(br, c, blk, ss, se, ah, al)
+                    except JpegError:
+                        pass
                 break
             br = _Bits(segs[si])
             si += 1
+            starved = False
             for c in sc:
                 c.pred = 0
             self.eobrun = 0
             try:
                 for ui in range(start, min(start + per, nunits)):
+                    self.last_good = ui // imcu_units  # libjpeg: the row of the MCU in which the data ran out
                     for c, bi in unit(ui):
                         if scratch is not None:  # sequential, DC only: decode into a scratch block, keep the DC
                             fn(br, c, scratch, ss, se, ah, al)
@@ -399,6 +444,9 @@ class Decoder:
                 self.notes.append(f"scan damaged ({ex}); later blocks of this interval left as decoded so far")
             if br.over:
                 self.notes.append("entropy data shorter than the scan needs (the rest of the interval left as is)")
+                starved = True
+                if si >= len(segs):
+                    break  # libjpeg: out of data before a marker -> nothing more is decoded in this scan
         return end
 
     def _block_seq(self, br, c, blk, ss, se, ah, al):
@@ -496,7 +544,7 @@ class Decoder:
             self.eobrun -= 1
 
     # ---------------------------------------------------------------- output
-    def _plane(self, c):
+    def _plane(self, c, coefs=None):
         """IDCT of every block -> (stride, bytearray) of the component's padded sample plane."""
         q = self.qt.get(c.tq)
         if q is None:
@@ -504,15 +552,135 @@ class Decoder:
         stride = c.bw * 8
         out = bytearray(stride * c.bh * 8)
         zero = None
+        coefs = coefs or c.coefs
         for by in range(c.bh):
             for bx in range(c.bw):
-                blk = c.coefs[by * c.bw + bx]
+                blk = coefs[by * c.bw + bx]
                 if blk is None:
                     if zero is None:
                         zero = [0] * 64
                     blk = zero
                 _idct(blk, q, out, by * 8 * stride + bx * 8, stride)
         return stride, out
+
+    # ---------------------------------------------------------------- block smoothing
+    def _smoothing_ok(self):
+        """libjpeg's smoothing_ok(): progressive, every component's DC at least partly known, the quantizers of the
+        DC and first 9 AC coefficients non-zero, and some of those AC coefficients not yet known to full precision
+        (an incomplete progressive file: a partial download, or a stream cut short)."""
+        if not self.progressive or self.dc_only:
+            return False
+        useful = False
+        for c in self.frame[3]:
+            q = self.qt.get(c.tq)
+            if q is None or any(q[i] == 0 for i in (0, 1, 8, 16, 9, 2, 3, 10, 17, 24)):
+                return False
+            if c.bits[0] < 0:
+                return False
+            if any(c.bits[k] for k in range(1, 10)):
+                useful = True
+        return useful
+
+    def _smoothed(self, c):
+        """libjpeg-turbo's decompress_smooth_data() (jdcoefct.c, 2.1+): for each block, the first AC coefficients that
+        are still zero and not known exactly are estimated from the DC values of the 5x5 neighbouring blocks; when no
+        AC data at all has arrived, the DC is re-estimated too (Gaussian-like kernel). Returns new coefficient blocks
+        (quantized, natural order); the stored coefficients stay as decoded."""
+        q = self.qt[c.tq]
+        Q00, Q01, Q10, Q20, Q11, Q02 = q[0], q[1], q[8], q[16], q[9], q[2]
+        Q03, Q12, Q21, Q30 = q[3], q[10], q[17], q[24]
+        coefs, bw, v = c.coefs, c.bw, c.v
+        total = self.mcuy
+        hib, wib = -(-c.hgt // 8), -(-c.w // 8)
+        last_col = wib - 1
+        new = list(coefs)
+        zero = [0] * 64
+
+        def est(num, qv, al):
+            pred = (((qv << 7) + num) if num >= 0 else ((qv << 7) - num)) // (qv << 8)
+            if al > 0 and pred >= 1 << al:
+                pred = (1 << al) - 1
+            return pred if num >= 0 else -pred
+
+        for irow in range(total):
+            block_rows = v if irow < total - 1 else (hib % v or v)
+            # rows after the one where the latest scan ran out of data use the status before that scan (libjpeg
+            # latches -1, "never seen", when only one scan was read)
+            bits = (c.prev_bits if self.scan_no > 1 else NEVER) if irow > self.last_good else c.bits
+            change_dc = all(bits[k] == -1 for k in range(1, 10))
+            image_block_rows = block_rows * total
+            for br in range(block_rows):
+                ibr = irow * block_rows + br
+                row = irow * v + br
+                prow = row - 1 if ibr > 0 else row
+                pprow = row - 2 if ibr > 1 else prow
+                nrow = row + 1 if ibr < image_block_rows - 1 else row
+                nnrow = row + 2 if ibr < image_block_rows - 2 else nrow
+                rows = [[(b[0] if b else 0) for b in coefs[r * bw:r * bw + bw]] for r in (pprow, prow, row, nrow, nnrow)]
+                D = []
+                for r in rows:
+                    D += [r[0]] * 5
+                for bn in range(wib):
+                    blk = coefs[row * bw + bn]
+                    ws = list(blk) if blk else list(zero)
+                    if bn == 0 and bn < last_col:
+                        for i, r in enumerate(rows):
+                            D[5 * i + 3] = D[5 * i + 4] = r[1]
+                    if bn + 1 < last_col:
+                        for i, r in enumerate(rows):
+                            D[5 * i + 4] = r[bn + 2]
+                    (DC01, DC02, DC03, DC04, DC05, DC06, DC07, DC08, DC09, DC10, DC11, DC12, DC13, DC14, DC15,
+                     DC16, DC17, DC18, DC19, DC20, DC21, DC22, DC23, DC24, DC25) = D
+                    al = bits[1]
+                    if al and ws[1] == 0:
+                        ws[1] = est(Q00 * ((-DC01 - DC02 + DC04 + DC05 - 3 * DC06 + 13 * DC07 - 13 * DC09 + 3 * DC10
+                                            - 3 * DC11 + 38 * DC12 - 38 * DC14 + 3 * DC15 - 3 * DC16 + 13 * DC17
+                                            - 13 * DC19 + 3 * DC20 - DC21 - DC22 + DC24 + DC25) if change_dc else
+                                           (-7 * DC11 + 50 * DC12 - 50 * DC14 + 7 * DC15)), Q01, al)
+                    al = bits[2]
+                    if al and ws[8] == 0:
+                        ws[8] = est(Q00 * ((-DC01 - 3 * DC02 - 3 * DC03 - 3 * DC04 - DC05 - DC06 + 13 * DC07
+                                            + 38 * DC08 + 13 * DC09 - DC10 + DC16 - 13 * DC17 - 38 * DC18
+                                            - 13 * DC19 + DC20 + DC21 + 3 * DC22 + 3 * DC23 + 3 * DC24 + DC25)
+                                           if change_dc else (-7 * DC03 + 50 * DC08 - 50 * DC18 + 7 * DC23)), Q10, al)
+                    al = bits[3]
+                    if al and ws[16] == 0:
+                        ws[16] = est(Q00 * ((DC03 + 2 * DC07 + 7 * DC08 + 2 * DC09 - 5 * DC12 - 14 * DC13 - 5 * DC14
+                                             + 2 * DC17 + 7 * DC18 + 2 * DC19 + DC23) if change_dc else
+                                            (-DC03 + 13 * DC08 - 24 * DC13 + 13 * DC18 - DC23)), Q20, al)
+                    al = bits[4]
+                    if al and ws[9] == 0:
+                        ws[9] = est(Q00 * ((-DC01 + DC05 + 9 * DC07 - 9 * DC09 - 9 * DC17 + 9 * DC19 + DC21 - DC25)
+                                           if change_dc else
+                                           (DC10 + DC16 - 10 * DC17 + 10 * DC19 - DC02 - DC20 + DC22 - DC24 + DC04
+                                            - DC06 + 10 * DC07 - 10 * DC09)), Q11, al)
+                    al = bits[5]
+                    if al and ws[2] == 0:
+                        ws[2] = est(Q00 * ((2 * DC07 - 5 * DC08 + 2 * DC09 + DC11 + 7 * DC12 - 14 * DC13 + 7 * DC14
+                                            + DC15 + 2 * DC17 - 5 * DC18 + 2 * DC19) if change_dc else
+                                           (-DC11 + 13 * DC12 - 24 * DC13 + 13 * DC14 - DC15)), Q02, al)
+                    if change_dc:
+                        al = bits[6]
+                        if al and ws[3] == 0:
+                            ws[3] = est(Q00 * (DC07 - DC09 + 2 * DC12 - 2 * DC14 + DC17 - DC19), Q03, al)
+                        al = bits[7]
+                        if al and ws[10] == 0:
+                            ws[10] = est(Q00 * (DC07 - 3 * DC08 + DC09 - DC17 + 3 * DC18 - DC19), Q12, al)
+                        al = bits[8]
+                        if al and ws[17] == 0:
+                            ws[17] = est(Q00 * (DC07 - DC09 - 3 * DC12 + 3 * DC14 + DC17 - DC19), Q21, al)
+                        al = bits[9]
+                        if al and ws[24] == 0:
+                            ws[24] = est(Q00 * (DC07 + 2 * DC08 + DC09 - DC17 - 2 * DC18 - DC19), Q30, al)
+                        num = Q00 * (-2 * DC01 - 6 * DC02 - 8 * DC03 - 6 * DC04 - 2 * DC05 - 6 * DC06 + 6 * DC07
+                                     + 42 * DC08 + 6 * DC09 - 6 * DC10 - 8 * DC11 + 42 * DC12 + 152 * DC13
+                                     + 42 * DC14 - 8 * DC15 - 6 * DC16 + 6 * DC17 + 42 * DC18 + 6 * DC19
+                                     - 6 * DC20 - 2 * DC21 - 6 * DC22 - 8 * DC23 - 6 * DC24 - 2 * DC25)
+                        ws[0] = est(num, Q00, 0)
+                    new[row * bw + bn] = ws
+                    for i in range(0, 25, 5):
+                        D[i:i + 4] = D[i + 1:i + 5]
+        return new
 
     def _upsample(self, c, stride, plane, w, h):
         """Component plane -> full-size w x h bytes, libjpeg-turbo fancy upsampling where it applies."""
@@ -583,7 +751,11 @@ class Decoder:
                 rows = [bytes(x for x in pl[y * stride:(y + 1) * stride] for _ in range(fh)) for y in range(c.bh)]
                 planes.append(b"".join(r[:w] for r in rows for _ in range(fv))[:w * h].ljust(w * h, b"\x80"))
         else:
-            planes = [self._upsample(c, *self._plane(c), w, h) for c in comps]
+            smooth = self._smoothing_ok()
+            if smooth:
+                self.notes.append("incomplete progressive image: missing low-frequency coefficients estimated from "
+                                  "the neighbouring blocks (libjpeg block smoothing)")
+            planes = [self._upsample(c, *self._plane(c, self._smoothed(c) if smooth else None), w, h) for c in comps]
         if len(comps) == 1:
             return w, h, "L", planes[0]
         if len(comps) == 3:

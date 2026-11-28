@@ -249,3 +249,77 @@ def test_appended_jpegs_become_children():
     assert [u.label for u in rep.unparsed] == ["padding after EOI"]
     last = next(c for c in rep.children if c.source["path"].endswith("!/appended2.jpg"))
     assert [u.label for u in last.unparsed] == ["bytes after EOI"]
+
+
+_REF_SCRIPT = """
+import hashlib, sys
+from PIL import Image, ImageFile
+ImageFile.LOAD_TRUNCATED_IMAGES = True
+for p in sys.argv[1:]:
+    print(hashlib.sha256(Image.open(p).convert("RGBA").tobytes()).hexdigest())
+"""
+
+
+def _progressive_sample(w, h, sub, restart=0, gray=False):
+    import io
+    import random
+    from PIL import Image
+    r = random.Random(w * 7 + h)
+    im = Image.new("RGB", (w, h))
+    px = im.load()
+    for y in range(h):
+        for x in range(w):
+            px[x, y] = ((x * 5 + r.randrange(30)) & 255, (y * 4 + x) & 255,
+                        (r.randrange(80) + 90) if (x // 12 + y // 9) % 2 else 30)
+    if gray:
+        im = im.convert("L")
+    kw = {"quality": 85, "progressive": True}
+    if not gray:
+        kw["subsampling"] = sub
+    if restart:
+        kw["restart_marker_blocks"] = restart
+    b = io.BytesIO()
+    im.save(b, "JPEG", **kw)
+    return b.getvalue()
+
+
+def test_incomplete_progressive_block_smoothing(tmp_path):
+    """Progressive JPEGs cut at scan boundaries and inside scans (with and without restart intervals): libjpeg-turbo
+    estimates the missing low AC coefficients (and, with no AC data yet, the DC) from the neighbouring blocks' DC
+    values. Reference: Pillow in a subprocess with JSIMD_FORCENONE=1 (the SIMD IDCT saturates differently on the
+    garbage block decoded from zero bits where the data ends)."""
+    import hashlib
+    import subprocess
+    import sys
+    cases = []
+    for k, (w, h, sub, rst, gray) in enumerate([(37, 29, 0, 0, True), (61, 45, 2, 0, False), (50, 33, 1, 0, False),
+                                                (64, 48, 2, 4, False), (120, 17, 2, 0, False)]):
+        d = _progressive_sample(w, h, sub, rst, gray)
+        sos = [i for i in range(len(d) - 1) if d[i] == 0xFF and d[i + 1] == 0xDA]
+        cuts = list(sos[1:])
+        for i in sos:  # inside each scan's entropy-coded data (a cut inside a marker segment is Pillow-specific)
+            a = i + 2 + int.from_bytes(d[i + 2:i + 4], "big")
+            b = a
+            while not (d[b] == 0xFF and d[b + 1] != 0 and not 0xD0 <= d[b + 1] <= 0xD7):
+                b += 1
+            cuts += [a + (b - a) // 3, a + 2 * (b - a) // 3, b - 1]
+        for j, cut in enumerate(cuts):
+            p = tmp_path / f"c{k}_{j}.jpg"
+            p.write_bytes(d[:cut])
+            cases.append(p)
+    env = dict(os.environ, JSIMD_FORCENONE="1")
+    ref = subprocess.run([sys.executable, "-c", _REF_SCRIPT, *map(str, cases)], env=env, capture_output=True,
+                         text=True, check=True).stdout.split()
+    assert len(ref) == len(cases)
+    smoothed = 0
+    for p, want in zip(cases, ref):
+        dec = jpegdec.Decoder(p.read_bytes())
+        got = hashlib.sha256(jpegdec.to_rgba(*dec.decode())).hexdigest()
+        assert got == want, p.name
+        smoothed += dec._smoothing_ok()
+    assert smoothed > len(cases) // 2
+
+
+def test_lone_ff_at_end_is_not_entropy_data():
+    segs, end = jpegdec._segments(b"\x12\x34\xff", 0)
+    assert segs == [b"\x12\x34"] and end == 3
