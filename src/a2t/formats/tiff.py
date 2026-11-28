@@ -7,6 +7,7 @@ import struct
 import zlib
 from array import array
 
+from .. import ccitt, zstd
 from ..core import Blob, Report
 from ..imaging import encode_png_rgba, stats_and_preview
 from ..registry import register
@@ -226,9 +227,10 @@ def _fp_unshuffle(row: bytearray, wc: int, bps: int, stride: int) -> bytes:
     return bytes(row[k * wc + c] for c in range(wc) for k in range(bps))
 
 
-def decode_samples(t: Tiff, raw: dict):
+def decode_samples(t: Tiff, raw: dict, notes: dict | None = None):
     """The image's samples at full precision -> (w, h, spp, bits, sample format, photometric, flat chunky array);
-    raises ValueError with the reason when the layout is not decoded."""
+    raises ValueError with the reason when the layout is not decoded. Damaged CCITT strips / tiles are decoded as far
+    as they go; the reasons land in notes["problems"] when a notes dict is passed."""
     g = lambda tag, dflt=None: raw[tag][2] if tag in raw else dflt
     w, h = g(256), g(257)
     if not isinstance(w, int) or not isinstance(h, int) or w <= 0 or h <= 0:
@@ -239,8 +241,10 @@ def decode_samples(t: Tiff, raw: dict):
     spp, bps = g(277, 1), _ints(g(258, 1))
     pred, planar = g(317, 1), g(284, 1)
     fmt = _ints(g(339, 1))[0]
-    if comp not in (1, 5, 8, 32946, 32773):
+    if comp not in (1, 2, 3, 4, 5, 8, 32946, 32773, 50000):
         raise ValueError(f"compression {COMPRESSION.get(comp, comp)} not decoded")
+    if comp in (2, 3, 4) and (spp != 1 or _ints(g(258, 1)) != [1]):
+        raise ValueError(f"{COMPRESSION[comp]} with {spp} samples of {g(258, 1)} bits (bilevel only)")
     if planar not in (1, 2):
         raise ValueError(f"planar configuration {planar} not decoded")
     bits = bps[0]
@@ -285,7 +289,13 @@ def decode_samples(t: Tiff, raw: dict):
             buf = lzw_decode(src, need)
         elif comp == 32773:
             buf = packbits_decode(src, need)
-
+        elif comp in (2, 3, 4):
+            buf, problem = ccitt.decode(bytes(src), comp, pw, ph, _ints(g(292, 0))[0], _ints(g(293, 0))[0],
+                                        g(266, 1) == 2)
+            if problem and notes is not None:
+                notes.setdefault("problems", []).append(f"{'tile' if 322 in raw else 'strip'} {i}: {problem}")
+        elif comp == 50000:
+            buf = zstd.decompress(bytes(src), max_output=need)
         else:
             buf = zlib.decompressobj().decompress(src, need)
         buf = bytearray(buf[:need].ljust(need, b"\0"))
@@ -314,8 +324,8 @@ def decode_samples(t: Tiff, raw: dict):
 def decode_image(t: Tiff, raw: dict):
     """Return (width, height, rgba, notes) or raise ValueError with the reason it is not decoded."""
     g = lambda tag, dflt=None: raw[tag][2] if tag in raw else dflt
-    w, h, spp, bits, fmt, phot, vals = decode_samples(t, raw)
     notes = {}
+    w, h, spp, bits, fmt, phot, vals = decode_samples(t, raw, notes)
     # display mapping to 8 bits
     if bits == 8 and fmt == 1:
         disp = vals
@@ -378,8 +388,8 @@ class TiffConverter:
     extensions = (".tif", ".tiff", ".dng", ".btf", ".tf8", ".nef", ".cr2", ".arw", ".pef", ".orf", ".srw", ".3fr", ".erf")
     description = ("Every IFD (chain, SubIFDs, Exif / GPS / Interop) with all tags, typed values and names (baseline, "
                    "Exif, DNG); strips / tiles (chunky or planar) of 1/2/4/8/16/32-bit integer and 32/64-bit float gray, "
-                   "RGB(A), palette and CMYK images (none / LZW / Deflate / PackBits, predictors 2 and 3) decoded to "
-                   "pixel stats + 8-bit PNG children.")
+                   "RGB(A), palette and CMYK images (none / LZW / Deflate / PackBits / zstd, predictors 2 and 3; bilevel "
+                   "CCITT RLE, T.4 / Group 3 1-D and 2-D, T.6 / Group 4 fax) decoded to pixel stats + 8-bit PNG children.")
 
     def sniff(self, head, path):
         if head[:4] in (b"II*\0", b"MM\0*", b"II+\0", b"MM\0+"):
@@ -427,6 +437,8 @@ class TiffConverter:
                     info["pixels"] = stats_and_preview(w, h, rgba)
                     if notes:
                         info["decode_notes"] = notes
+                    for pr in notes.get("problems", []):
+                        rep.warn(f"{label} pixels: {pr} (decoded as far as the data goes, the rest left blank)")
                     images += 1
                     rep.children.append(convert_child(encode_png_rgba(w, h, rgba), f"{path}!/{label}.png", opts))
                 except Exception as ex:
