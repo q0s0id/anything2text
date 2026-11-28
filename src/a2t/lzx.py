@@ -170,8 +170,12 @@ def _e8(buf, frame_off, size):
         i = buf.find(0xE8, i + 5, n - 10)
 
 
-def decompress(src, out_size: int, window_bits: int, reset_interval_frames: int = 0, frame_offsets=None):
+def decompress(src, out_size: int, window_bits: int, reset_interval_frames: int = 0, frame_offsets=None, wim: bool = False):
     """Decode ``out_size`` bytes of an LZX stream.
+
+    ``wim``: the WIM variant (one chunk of a WIM resource, decoded independently): no E8 header (translation is
+    always on with a 12000000-byte translation size), block sizes are a 1-bit "default 32768" flag else 16 bits (+8
+    more bits for windows >= 64 KiB), and the chunk is a single unit (no 32 KiB frame realignment).
 
     ``window_bits``: 15..21 (CAB) or up to 25. ``reset_interval_frames``: CHM-style full state reset every N frames
     (0 = never). ``frame_offsets``: optional expected input byte offset of every frame start (a CHM reset table
@@ -193,6 +197,9 @@ def decompress(src, out_size: int, window_bits: int, reset_interval_frames: int 
     frame = 0
     pos = 0
     rawsrc = br.raw
+    if wim:
+        e8_size = 12000000
+        header_read = True
     while pos < out_size:
         if reset_interval_frames and frame % reset_interval_frames == 0 and frame:
             if remaining:
@@ -207,12 +214,19 @@ def decompress(src, out_size: int, window_bits: int, reset_interval_frames: int 
         if not header_read:
             e8_size = (br.read(16) << 16 | br.read(16)) if br.read(1) else 0
             header_read = True
-        fend = min(pos + FRAME, out_size)
+        fend = out_size if wim else min(pos + FRAME, out_size)
         fstart = pos
         while pos < fend:
             if remaining == 0:
                 btype = br.read(3)
-                remaining = br.read(16) << 8 | br.read(8)
+                if not wim:
+                    remaining = br.read(16) << 8 | br.read(8)
+                elif br.read(1):
+                    remaining = FRAME
+                else:
+                    remaining = br.read(16)
+                    if window_bits >= 16:
+                        remaining = remaining << 8 | br.read(8)
                 if btype == 2:
                     al = [br.read(3) for _ in range(8)]
                     al_t = _table(al, "aligned")

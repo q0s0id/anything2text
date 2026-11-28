@@ -75,6 +75,7 @@ FORMAT_MODULES = [
     "a2t.formats.msi",
     "a2t.formats.bmpico",
     "a2t.formats.lzop",
+    "a2t.formats.wim",
     "a2t.formats.generic",
 ]
 
