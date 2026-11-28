@@ -1,6 +1,11 @@
 """LZ4 frame format (magic 04 22 4D 18) decoder, stdlib only: frame descriptor (+ xxHash32 header checksum),
 linked / independent blocks, uncompressed blocks, block + content checksums, skippable frames.
-``walk`` only measures a frame (block-size walk, no decompression) - used by the binary carver."""
+``walk`` only measures a frame (block-size walk, no decompression) - used by the binary carver.
+
+Legacy frames (magic 02 21 4C 18, ``lz4 -l``, Linux kernel / initramfs LZ4): a magic, then independent blocks of
+<= 8 MiB output each, every block preceded by its LE32 compressed size; no end mark — the stream ends at EOF, at a
+size word that cannot be a block (> LZ4_compressBound(8 MiB), e.g. the kernel's appended uncompressed-size word) or
+where another legacy magic starts a new frame (``decompress_legacy`` / ``walk_legacy``)."""
 from __future__ import annotations
 
 import struct
@@ -9,6 +14,9 @@ MAGIC = b"\x04\x22\x4d\x18"
 P1, P2, P3, P4, P5 = 2654435761, 2246822519, 3266489917, 668265263, 374761393
 M32 = 0xFFFFFFFF
 MAX_CHECKSUM_VERIFY = 8 << 20
+LEGACY_MAGIC = b"\x02\x21\x4c\x18"
+LEGACY_BLOCK = 8 << 20
+LEGACY_BOUND = LEGACY_BLOCK + LEGACY_BLOCK // 255 + 16  # LZ4_compressBound(8 MiB)
 
 
 class Lz4FrameError(ValueError):
@@ -93,9 +101,10 @@ def _block(src: bytes, out: bytearray, limit: int):
         s = len(out) - off
         if ml <= off:
             out += out[s:s + ml]
-        else:
-            for k in range(ml):
-                out.append(out[s + k])
+        else:  # overlapping copy: the last ``off`` bytes repeat
+            chunk = out[s:s + off]
+            q, r = divmod(ml, off)
+            out += chunk * q + chunk[:r]
         if len(out) - start > limit:
             raise Lz4FrameError("block larger than its maximum size")
 
@@ -217,3 +226,68 @@ def decompress(d: bytes, max_out: int | None = None):
     if not frames:
         raise Lz4FrameError("no LZ4 frame")
     return bytes(out[:max_out] if truncated else out), frames, p, truncated
+
+
+def _legacy_blocks(d: bytes, o: int):
+    """Yield (block offset, compressed size) of every legacy frame starting at ``o`` (frames may be concatenated)
+    and finally ("end", end offset)."""
+    if d[o:o + 4] != LEGACY_MAGIC:
+        raise Lz4FrameError("not an LZ4 legacy frame")
+    p = o + 4
+    while p + 4 <= len(d):
+        sz = struct.unpack_from("<I", d, p)[0]
+        if d[p:p + 4] == LEGACY_MAGIC:
+            p += 4
+            yield ("frame", p)
+            continue
+        if sz == 0 or sz > LEGACY_BOUND or p + 4 + sz > len(d):
+            break
+        yield (p + 4, sz)
+        p += 4 + sz
+    yield ("end", p)
+
+
+def walk_legacy(d: bytes, o: int = 0):
+    """-> (length, info) of the legacy stream at ``o`` (block walk, no decompression)."""
+    blocks = frames = 0
+    end = o
+    for a, b in _legacy_blocks(d, o):
+        if a == "end":
+            end = b
+        elif a == "frame":
+            frames += 1
+        else:
+            blocks += 1
+    if not blocks:
+        raise Lz4FrameError("LZ4 legacy frame without blocks")
+    return end - o, {"legacy": True, "blocks": blocks, "frames": frames + 1, "block_max_size": LEGACY_BLOCK}
+
+
+def decompress_legacy(d: bytes, max_out: int | None = None):
+    """-> (bytes, info, consumed, truncated). Every block is independent (no history across blocks)."""
+    out = bytearray()
+    info = {"legacy": True, "offset": 0, "blocks": 0, "frames": 1, "block_max_size": LEGACY_BLOCK, "short_blocks": []}
+    end = 4
+    truncated = False
+    for a, b in _legacy_blocks(d, 0):
+        if a == "end":
+            end = b
+            break
+        if a == "frame":
+            info["frames"] += 1
+            continue
+        tmp = bytearray()
+        _block(d[a:a + b], tmp, LEGACY_BLOCK)
+        if len(tmp) < LEGACY_BLOCK:
+            info["short_blocks"].append(info["blocks"])  # only the last block of a frame should be short
+        out += tmp
+        info["blocks"] += 1
+        if max_out is not None and len(out) > max_out:
+            truncated = True
+            end = a + b
+            break
+    if not info["blocks"]:
+        raise Lz4FrameError("LZ4 legacy frame without blocks")
+    if not info["short_blocks"]:
+        del info["short_blocks"]
+    return bytes(out[:max_out] if truncated else out), info, end, truncated

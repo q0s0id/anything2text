@@ -5,7 +5,7 @@
   (ZIP via EOCD, PNG chunk walk, JPEG segment walk to EOI, gzip/zlib/bzip2/xz by decompressing,
   zstd frame/block walk, 7z start header, ELF/PE headers, RIFF size, Ogg page walk, ID3+MPEG frame
   walk, SQLite page count, CSO index, ISO 9660 volume size, SWF header length, SquashFS bytes_used, cpio walk to
-  TRAILER!!!, CAB cbCabinet, lzma-alone by decompressing, LZ4 frame block walk, FDT totalsize, lzop header
+  TRAILER!!!, CAB cbCabinet, lzma-alone by decompressing, LZ4 frame block walk, LZ4 legacy block walk + first block decoded, FDT totalsize, lzop header
   checksum + block walk, CHM (ITSF) file size from header section 0 + ITSP directory check, ...). Formats whose
   end cannot be computed run to the next accepted hit / end of file (``length_source: "to-next"``).
   Budgets: candidates per signature, accepted hits, decompressed bytes per probe. Scans are
@@ -587,6 +587,22 @@ def _v_lz4(d, o, p):
     return {"length": ln, "info": {k: info[k] for k in ("blocks", "block_max_size", "content_size") if k in info}}
 
 
+def _v_lz4_legacy(d, o, p):
+    from .. import lz4frame
+    try:
+        ln, info = lz4frame.walk_legacy(d, o)
+        sz = struct.unpack_from("<I", d, o + 4)[0]
+        first = bytearray()
+        lz4frame._block(d[o + 8:o + 8 + sz], first, lz4frame.LEGACY_BLOCK)  # the first block must decode
+    except (lz4frame.Lz4FrameError, struct.error, IndexError):
+        return None
+    if info["blocks"] > 1 and len(first) != lz4frame.LEGACY_BLOCK:
+        return None
+    if len(first) < 64 and info["blocks"] == 1:
+        return None
+    return {"length": ln, "info": {"blocks": info["blocks"], "frames": info["frames"], "first_block_output": len(first)}}
+
+
 def _v_lzop(d, o, p):
     from .lzop import walk, LzopError
     try:
@@ -659,6 +675,7 @@ SIGNATURES = [
     # lzma-alone: default properties (lc=3 lp=0 pb=2) + power-of-two dictionary 64 KB..64 MB (all xz/lzma presets)
     *[(b"\x5d" + struct.pack("<I", 1 << k), "lzma", "LZMA (lzma-alone) stream", _v_lzma) for k in range(16, 27)],
     (b"\x04\x22\x4d\x18", "lz4", "LZ4 frame", _v_lz4),
+    (b"\x02\x21\x4c\x18", "lz4", "LZ4 legacy frame", _v_lz4_legacy),
     (b"\xd0\x0d\xfe\xed", "dtb", "Flattened device tree", _v_dtb),
     (b"\x89LZO\x00\r\n\x1a\n", "lzo", "lzop file", _v_lzop),
     (b"ITSF\x03\0\0\0", "chm", "Compiled HTML Help (CHM)", _v_chm), (b"ITSF\x02\0\0\0", "chm", "Compiled HTML Help (CHM)", _v_chm),

@@ -127,7 +127,7 @@ GZ_OS = {0: "FAT", 1: "Amiga", 2: "VMS", 3: "Unix", 4: "VM/CMS", 5: "Atari TOS",
 @register
 class CompressedConverter:
     id = "compressed"
-    name = "Compressed stream (gzip / bzip2 / xz / lzma / zstd / brotli / lz4 frame / zlib)"
+    name = "Compressed stream (gzip / bzip2 / xz / lzma / zstd / brotli / lz4 frame + legacy / zlib)"
     extensions = (".gz", ".tgz", ".bz2", ".xz", ".lzma", ".z", ".zst", ".tzst", ".zstd", ".br", ".tlz4")
     description = "Header fields (gzip: name, mtime, OS, comment, extra), every member, decompressed child report."
 
@@ -138,6 +138,9 @@ class CompressedConverter:
             return 0.85
         if head[:4] == b"\x04\x22\x4d\x18":
             return 0.9
+        if head[:4] == b"\x02\x21\x4c\x18" and len(head) >= 8:  # LZ4 legacy frame: first block size must be plausible
+            sz = struct.unpack_from("<I", head, 4)[0]
+            return 0.85 if 0 < sz <= (8 << 20) + (8 << 20) // 255 + 16 else 0.0
         if head[:1] == b"\x5d" and path.lower().endswith(".lzma"):
             return 0.7
         if path.lower().endswith(".br"):  # Brotli has no magic: try the first bytes
@@ -207,6 +210,36 @@ class CompressedConverter:
             for f in frames:
                 if f.get("content_checksum_ok") is False:
                     rep.warn(f"LZ4 frame at {f['offset']}: content checksum mismatch")
+        elif data[:4] == b"\x02\x21\x4c\x18":
+            from .. import lz4frame
+            if base.lower().endswith(".tlz4"):
+                inner = base[:-5] + ".tar"
+            cap = budget.inflate_cap()
+            try:
+                payload, info, used, trunc = lz4frame.decompress_legacy(data, max_out=cap)
+            except (lz4frame.Lz4FrameError, struct.error, IndexError) as ex:
+                rep.errors.append({"error": f"lz4 legacy frame decompression failed: {ex}"})
+                rep.data = {"container": "lz4-legacy", "raw": Blob(data, 0, "undecodable LZ4 legacy frame")}
+                return rep
+            budget.charge(len(payload))
+            rep.data = {"container": "lz4-legacy", "frames": [info]}
+            if trunc:
+                budget.note(rep, "decompressed bytes per stream / per conversion", cap, inflated=len(payload),
+                            kept="partial payload converted; whole compressed stream kept raw")
+                rep.data["truncated"] = True
+                rep.data["raw"] = Blob(data, 0, "lz4 legacy stream (not fully decompressed: budget)")
+            elif used < len(data):
+                tail = data[used:]
+                if len(tail) == 4:  # Linux kernel images append the uncompressed size
+                    rep.data["trailing_size_word"] = struct.unpack("<I", tail)[0]
+                    if rep.data["trailing_size_word"] != len(payload):
+                        rep.warn(f"trailing size word {rep.data['trailing_size_word']} != decoded {len(payload)} bytes")
+                else:
+                    rep.warn(f"{len(tail)} byte(s) after the LZ4 legacy stream")
+                    rep.unparsed.append(Blob(tail, used, "bytes after the LZ4 legacy stream"))
+            if len(info.get("short_blocks", [])) > info["frames"]:
+                rep.warn(f"LZ4 legacy: {len(info['short_blocks'])} blocks shorter than 8 MiB (expected only the last "
+                         f"of each frame)")
         elif data[:2] == b"\x1f\x8b":
             members, out, pos = [], bytearray(), 0
             while pos < len(data) and data[pos:pos + 2] == b"\x1f\x8b":
