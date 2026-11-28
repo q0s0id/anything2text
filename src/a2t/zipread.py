@@ -286,6 +286,14 @@ class ZipArchive:
                 props = raw[4:4 + ps]
                 filt = lzma._decode_filter_properties(lzma.FILTER_LZMA1, props)
                 out = budget.decompress_lzma(raw[4 + ps:], fmt=lzma.FORMAT_RAW, filters=[filt])
+            elif method == 9:
+                from .inflate64 import inflate64
+                cap = budget.inflate_cap(floor=e.usize)
+                out = inflate64(raw, min(e.usize, cap) if e.usize else cap)
+                budget.charge(len(out))
+                if e.usize and len(out) < e.usize and len(out) >= cap:
+                    out = budget.Inflated(out)
+                    out.budget_hit, out.cap = True, cap
             elif method == 93:
                 out = budget.decompress_zstd(raw, max_out=e.usize if e.usize else None)
             elif method == 95:

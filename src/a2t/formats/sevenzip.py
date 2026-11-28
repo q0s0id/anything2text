@@ -8,7 +8,7 @@ Copy, LZMA, LZMA2, BCJ x86 / PPC / IA64 / ARM / ARMT / SPARC, Delta (liblzma via
 alone is run through liblzma by feeding it an uncompressed LZMA2 container), ARM64 (pure Python), BCJ2 (pure
 Python, 4-stream x86 branch converter), Deflate (zlib), BZip2 (bz2), zstd / Brotli (7-Zip ZS method IDs, a2t's own
 decoders) and 7zAES (AES-256-CBC, key = SHA-256 iterated 2^N over salt + UTF-16LE password + counter) with the
-user's --password. PPMd and Deflate64 are reported but not decoded (folder kept raw)."""
+user's --password; Deflate64 by a2t.inflate64. PPMd is reported but not decoded (folder kept raw)."""
 from __future__ import annotations
 
 import bz2
@@ -630,6 +630,15 @@ def _run_coder(c: dict, inputs: list, size: int, ctx: dict) -> bytes:
         if len(out) != size:
             raise SevenZipError(f"Deflate decoded {len(out)} of {size} bytes")
         return out
+    if mid == "040109":
+        from ..inflate64 import Inflate64Error, inflate64
+        try:
+            out = inflate64(data, size)
+        except Inflate64Error as ex:
+            raise SevenZipError(f"Deflate64 data error: {ex}") from None
+        if len(out) != size:
+            raise SevenZipError(f"Deflate64 decoded {len(out)} of {size} bytes")
+        return out
     if mid == "040202":
         out = bytearray()
         rest = data
@@ -830,7 +839,7 @@ class SevenZipConverter:
     name = "7-Zip archive (.7z)"
     extensions = (".7z",)
     description = ("Signature header with CRCs, plain / packed / encrypted header, folders with coder graphs (LZMA, "
-                   "LZMA2, BCJ, BCJ2, ARM64, Delta, Deflate, BZip2, zstd, Brotli, 7zAES with --password), every file "
+                   "LZMA2, BCJ, BCJ2, ARM64, Delta, Deflate, Deflate64, BZip2, zstd, Brotli, 7zAES with --password), every file "
                    "record (name, size, times, attributes) and a fully converted child per file with its CRC32 checked.")
 
     def sniff(self, head, path):
