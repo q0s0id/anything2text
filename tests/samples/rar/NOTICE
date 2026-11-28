@@ -1,5 +1,6 @@
 The RAR files in this directory are copies (uudecoded, renamed: the test_read_format_ prefix dropped) of
-test fixtures from libarchive (https://github.com/libarchive/libarchive, libarchive/test/*.rar.uu), used as
+test fixtures from libarchive (https://github.com/libarchive/libarchive, libarchive/test/*.rar.uu; volumes/: the
+test_read_format_rar5_multiarchive.partNN and test_rar_multivolume_single_file.partN sets, prefixes dropped), used as
 regression fixtures for a2t's RAR converter. They are covered by libarchive's license, reproduced below.
 
 Copyright (c) 2003-2018 <author(s)>

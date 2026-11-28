@@ -154,6 +154,18 @@ def test_truncated_and_volume():
     assert "split across volumes" in rep.data["entries"][0]["note"]
 
 
+@pytest.mark.parametrize("first,nvol,names", [
+    ("rar5_multiarchive.part01.rar", 8, ["bsdcat_test", "bsdtar_test"]),
+    ("rar_multivolume_single_file.part1.rar", 3, ["LibarchiveAddingTest.html"])])
+def test_multi_volume_members_joined(first, nvol, names):
+    rep = convert_file(os.path.join(D, "volumes", first), Options())
+    assert rep.summary["volumes"] == nvol and rep.summary["not_decoded"] == 0 and not rep.warnings, rep.warnings
+    files = [e for e in rep.data["entries"] if not e.get("service")]
+    assert [e["name"].rsplit("/", 1)[-1] for e in files] == names
+    assert all(e["crc_ok"] for e in files) and all(len(e["volumes"]) > 1 for e in files)
+    assert rep.data["volumes"][0]["name"] == first
+
+
 def test_unicode_name_decoder():
     # FHD_UNICODE: high byte 0x30, then flags 01 (code unit = low | high<<8) for 3 chars
     enc = bytes([0x30, 0b01010100, 0x68, 0x69, 0x6E])

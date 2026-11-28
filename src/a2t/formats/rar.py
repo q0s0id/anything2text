@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import os
+import re
 import struct
 import time
 import zlib
@@ -589,6 +591,76 @@ def _decrypt5_stored(f, raw, passwords):
     return None, "wrong"
 
 
+# ------------------------------------------------------------------ multi-volume
+
+def next_volumes(path: str) -> list:
+    """Volume files after ``path`` (a first volume): name.partN.rar -> partN+1 ... (same digit width), or the old
+    naming name.rar -> name.r00, name.r01 ...; stops at the first missing file."""
+    if "!/" in path or not os.path.isfile(path):
+        return []
+    out = []
+    m = re.search(r"\.part(\d+)\.rar$", path, re.I)
+    if m:
+        w, n = len(m.group(1)), int(m.group(1))
+        stem, ext = path[:m.start()], path[m.end() - 4:]
+        while len(out) < 9999:
+            n += 1
+            v = f"{stem}.part{n:0{w}d}{ext}"
+            if not os.path.isfile(v):
+                break
+            out.append(v)
+        return out
+    if path.lower().endswith(".rar"):
+        stem = path[:-4]
+        for k in range(0, 1000):
+            v = f"{stem}.{'r' if k < 100 else chr(ord('r') + k // 100)}{k % 100:02d}"
+            if not os.path.isfile(v):
+                v2 = f"{stem}.{'R' if k < 100 else chr(ord('R') + k // 100)}{k % 100:02d}"
+                if not os.path.isfile(v2):
+                    break
+                v = v2
+            out.append(v)
+    return out
+
+
+def merge_volumes(first_data: bytes, info: dict, fmt: str, vols: list, pws) -> tuple:
+    """Parse the following volumes and join split members: -> (files, volume list, problems)."""
+    files = []
+    for f in info["files"]:
+        f["_vol"] = 0
+        f["_raw"] = first_data[f["data_offset"]:f["data_offset"] + f["packed_size"]]
+        files.append(f)
+    vlist = [{"index": 0, "name": None, "size": len(first_data)}]
+    problems = []
+    for i, v in enumerate(vols, 1):
+        with open(v, "rb") as fh:
+            d = fh.read()
+        vi = parse5(d, 0, pws) if fmt == "RAR 5" and d[:8] == SIG5 else parse4(d, 0) if d[:7] == SIG4 else None
+        vlist.append({"index": i, "name": os.path.basename(v), "size": len(d)})
+        if vi is None:
+            problems.append(f"volume {os.path.basename(v)}: not a {fmt} archive")
+            break
+        problems += [f"volume {os.path.basename(v)}: {p}" for p in vi["problems"]]
+        for f in vi["files"]:
+            f["_vol"] = i
+            f["_raw"] = d[f["data_offset"]:f["data_offset"] + f["packed_size"]]
+            prev = next((x for x in reversed(files) if x.get("service") == f.get("service")), None)
+            if f.get("split_before") and prev is not None and prev.get("split_after") and prev["name"] == f["name"]:
+                prev["_raw"] = prev["_raw"] + f["_raw"]
+                prev["packed_size"] += f["packed_size"]
+                prev.setdefault("_parts", [prev["_vol"]]).append(i)
+                for k in ("_crc", "crc32", "hash"):  # the last part carries the whole file's checksum
+                    if k in f:
+                        prev[k] = f[k]
+                if not f.get("split_after"):
+                    prev.pop("split_after", None)
+                    if not prev.get("split_before"):
+                        prev["volumes"] = [vlist[j]["name"] or "(this file)" for j in prev.pop("_parts")]
+                continue
+            files.append(f)
+    return files, vlist, problems
+
+
 # ------------------------------------------------------------------ converter
 
 @register
@@ -648,6 +720,15 @@ class RarConverter:
             rep.errors.append({"converter": self.id, "error": "no RAR signature"})
             rep.unparsed.append(Blob(data, 0, "data"))
             return rep
+        volumes = None
+        if info["archive"].get("volume") and not info["archive"].get("volume_number") and \
+                (fmt == "RAR 5" or info["archive"].get("first_volume") or not re.search(r"\.part0*[2-9]\d*\.rar$", path, re.I)):
+            vols = next_volumes(path)
+            if vols:
+                files, volumes, vprob = merge_volumes(data, info, fmt, vols, pws)
+                info["files"] = files
+                info["problems"] += vprob
+                volumes[0]["name"] = os.path.basename(path)
         for pr in info["problems"][:30]:
             rep.warn(pr)
         entries = []
@@ -656,7 +737,7 @@ class RarConverter:
         undecoded = 0
         unp = None  # RAR 5 decoder state (carries over between solid members)
         for f in info["files"]:
-            raw = data[f["data_offset"]:f["data_offset"] + f["packed_size"]]
+            raw = f["_raw"] if "_raw" in f else data[f["data_offset"]:f["data_offset"] + f["packed_size"]]
             e = {k: v for k, v in f.items() if not k.startswith("_") and k != "encryption"}
             if "encryption" in f:
                 e["encryption"] = {k: v for k, v in f["encryption"].items() if not k.startswith("_")}
@@ -715,6 +796,8 @@ class RarConverter:
                     e["comment"] = body.decode("utf-8", "replace")
             elif body is not None and not f.get("directory"):
                 child = convert_child(body, f"{path}!/{f['name']}", opts)
+                if f.get("_vol"):
+                    e["volume"] = f["_vol"]
                 e["child"] = len(rep.children)
                 e["detected"] = child.format_id
                 rep.children.append(child)
@@ -725,7 +808,8 @@ class RarConverter:
                     e["note"] = note
                 if not f.get("service") or f["name"] not in ("QO", "RR"):
                     undecoded += 1
-                rep.unparsed.append(Blob(raw, f["data_offset"], f"{f['name']}: {note or 'packed data'}"))
+                rep.unparsed.append(Blob(raw, f["data_offset"] if not f.get("_vol") and "volumes" not in f else None,
+                                         f"{f['name']}: {note or 'packed data'}"))
             elif raw:
                 rep.unparsed.append(Blob(raw, f["data_offset"], f"{f['name']} data"))
             entries.append(e)
@@ -752,7 +836,7 @@ class RarConverter:
             rep.warn("RAR 3.x / 4.x headers are encrypted (AES-128); not attempted")
             p = info["blocks"][-1]["offset"] + info["blocks"][-1]["header_size"]
             rep.unparsed.append(Blob(data[p:], p, "encrypted RAR headers + data"))
-        rep.data = {"format": fmt, "archive": info["archive"], "header_encryption": he,
+        rep.data = {"format": fmt, "archive": info["archive"], "header_encryption": he, "volumes": volumes,
                     "blocks": info["blocks"], "entries": entries}
         files = [e for e in entries if not e.get("service")]
         rep.summary = {"container": "rar", "format": fmt, "files": sum(1 for e in files if not e.get("directory")),
@@ -762,6 +846,8 @@ class RarConverter:
                        "unpacked_bytes": sum(e.get("size") or 0 for e in files),
                        "packed_bytes": sum(e.get("packed_size") or 0 for e in files),
                        "converted": n_child, "not_decoded": undecoded}
+        if volumes:
+            rep.summary["volumes"] = len(volumes)
         if he:
             rep.summary["headers_encrypted"] = True
             rep.summary["password"] = he["password"]
