@@ -792,6 +792,23 @@ def parse_cmap(data: bytes) -> dict:
                         elif isinstance(dst, bytes) and dst:
                             base = int.from_bytes(dst, "big") + j
                             out["map"][key] = _utf16(base.to_bytes(len(dst), "big"))
+            elif mode == "begincidchar":
+                cm = out.setdefault("cid", {})
+                for i in range(0, len(items) - 1, 2):
+                    a, b = items[i], items[i + 1]
+                    if isinstance(a, bytes) and a and isinstance(b, int):
+                        cm[bytes(a)] = b
+            elif mode == "begincidrange":
+                cm = out.setdefault("cid", {})
+                for i in range(0, len(items) - 2, 3):
+                    a, b, dst = items[i], items[i + 1], items[i + 2]
+                    if not (isinstance(a, bytes) and isinstance(b, bytes) and a and isinstance(dst, int)):
+                        continue
+                    lo, hi = int.from_bytes(a, "big"), int.from_bytes(b, "big")
+                    if hi < lo or hi - lo > 65535:
+                        continue
+                    for j, code in enumerate(range(lo, hi + 1)):
+                        cm[code.to_bytes(len(a), "big")] = dst + j
         elif k == "name":
             stack.append(v)
             if len(stack) >= 2 and stack[-2] == "CMapName":
@@ -1248,7 +1265,17 @@ class Font:
         self.encoding_desc = None
         self.embedded = None
         self.scale = 0.001
+        self._df = {}
+        self._enc = None
+        self._code_cid = None      # embedded CMap: {code bytes: CID}
+        self.cid_unicode = {}      # CID -> Unicode guessed from the embedded program (no ToUnicode entry)
+        self.code_map = None       # simple TrueType: code -> glyph record from the embedded cmap / post names
+        self.cid_glyphs = None     # CID fonts: per-CID glyph records
+        self.cid_to_gid_desc = None
+        self.width_check = None
+        self._code_names = {}      # simple fonts: code -> glyph name (Differences / built-in / StandardEncoding)
         enc = r(self.d.get("Encoding"))
+        self._enc = enc
         tu = r(self.d.get("ToUnicode"))
         if isinstance(tu, Stream):
             data = doc.decode_stream(tu)
@@ -1267,6 +1294,7 @@ class Font:
             df = r(desc[0]) if isinstance(desc, list) and desc else {}
             df = df if isinstance(df, dict) else {}
             self.cid_subtype = r(df.get("Subtype"))
+            self._df = df
             self.default_w = _num(r(df.get("DW")), 1000.0)
             W = r(df.get("W"))
             if isinstance(W, list):
@@ -1296,6 +1324,8 @@ class Font:
                     try:
                         ec = parse_cmap(data)
                         ecs = ec["codespace"]
+                        if ec.get("cid"):
+                            self._code_cid = ec["cid"]
                         if not cname:
                             m = re.search(rb"/CMapName\s*/([^\s/\[\]<>(){}]+)", data)
                             cname = m.group(1).decode("latin-1") if m else None
@@ -1353,10 +1383,19 @@ class Font:
                         self.program = {"key": k, "problem": f"{type(ex).__name__}: {ex}"}
                     break
         self._use_builtin_encoding()
+        if self.program and self.program.get("_glyph_info"):
+            try:
+                if self.two_byte:
+                    self._cid_program_maps(self.program["_glyph_info"])
+                elif self.subtype != "Type3":
+                    self._simple_program_maps(self.program["_glyph_info"])
+            except Exception as ex:  # noqa: BLE001 — glyph maps are extra information; never fail the font
+                doc.rep.warn(f"font {name}: glyph map from the embedded program not built: {type(ex).__name__}: {ex}")
 
     def _apply_diffs(self):
         r = self.doc.r
         diffs = getattr(self, "_diffs", None)
+        self._diff_names = {}
         if isinstance(diffs, list):
             code = 0
             nd = 0
@@ -1369,6 +1408,7 @@ class Font:
                     if u is None:
                         u = _code_named_glyph(x, code)
                     self.table[code] = u if u is not None else "\ufffd"
+                    self._diff_names[code] = x
                     code += 1
                     nd += 1
             self.encoding_desc = f"{self.encoding_desc} + {nd} Differences"
@@ -1397,6 +1437,159 @@ class Font:
         self.table = tbl
         self.encoding_desc = f"built-in encoding of the embedded {prog.get('kind', 'font')} ({len(bm)} codes)"
         self._apply_diffs()
+
+    # ---- embedded program glyph maps (TrueType cmap / post names, CFF charset, CIDToGIDMap) + width cross-check
+    def _flags(self) -> int:
+        return _int(self.doc.r(self.fd.get("Flags"))) if isinstance(self.fd, dict) else 0
+
+    def _simple_program_maps(self, gi: dict):
+        """Simple fonts with an embedded program: code -> glyph (gid, name, Unicode) records.
+        TrueType follows PDF 32000 9.6.6.4: symbolic fonts / fonts without /Encoding look codes up in the (3,0) cmap
+        (code, 0xF000 + code, 0xF100 + code, 0xF200 + code) else the (1,0) cmap; nonsymbolic fonts with an encoding map
+        code -> character (encoding) -> (3,1) cmap. The glyph's Unicode comes from its post / CFF glyph name, else from
+        the program's Unicode cmap. Without a ToUnicode CMap these Unicode values are used for text: for every code
+        when the PDF gives no /Encoding, otherwise only for codes the encoding left unmapped (U+FFFD)."""
+        cm = gi.get("cmaps") or {}
+        enc_given = self._enc is not None
+        symbolic = bool(self._flags() & 4)
+        recs = {}
+        if self.subtype == "TrueType" or (gi.get("sfnt") and cm and not gi.get("cff")):
+            c31 = cm.get((3, 1)) or cm.get((0, 3)) or cm.get((0, 4))
+            for c in range(256):
+                gid, via = None, None
+                if not symbolic and enc_given and c31 and self.table is not None:
+                    u = self.table[c]
+                    if u and u != "\ufffd" and len(u) == 1 and c31.get(ord(u)):
+                        gid, via = c31[ord(u)], "encoding -> (3,1) cmap"
+                dn = getattr(self, "_diff_names", {}).get(c)
+                if gid is None and dn and dn in (gi.get("gid_of") or {}):
+                    gid, via = gi["gid_of"][dn], "Differences glyph name (post table)"
+                if gid is None and (3, 0) in cm:
+                    for off in (0, 0xF000, 0xF100, 0xF200):
+                        if cm[(3, 0)].get(off + c):
+                            gid, via = cm[(3, 0)][off + c], "(3,0) cmap" if not off else f"(3,0) cmap U+{off + c:04X}"
+                            break
+                if gid is None and (1, 0) in cm and cm[(1, 0)].get(c):
+                    gid, via = cm[(1, 0)][c], "(1,0) cmap"
+                if gid is None and (symbolic or not enc_given) and c31 and c31.get(c):
+                    gid, via = c31[c], "(3,1) cmap by code"
+                if gid:
+                    recs[c] = {"gid": gid, "via": via}
+        else:
+            # Type 1 / CFF: code -> glyph name (Differences, built-in encoding, StandardEncoding) -> gid by name
+            from .cff_data import STANDARD_ENCODING
+            gid_of = gi.get("gid_of") or {}
+            bm = (self.program or {}).get("builtin_map") or {}
+            base_std = self.encoding_desc is None or str(self.encoding_desc).startswith(("StandardEncoding", "built-in"))
+            for c in range(256):
+                nm = self._diff_names.get(c) if hasattr(self, "_diff_names") else None
+                via = "Differences" if nm else None
+                if nm is None and bm.get(c) and not getattr(self, "_base_given", True):
+                    nm, via = bm[c], "built-in encoding"
+                if nm is None and base_std and not isinstance(self._enc, str) and STANDARD_ENCODING[c] != ".notdef":
+                    nm, via = STANDARD_ENCODING[c], "StandardEncoding"
+                if nm and nm in gid_of:
+                    recs[c] = {"gid": gid_of[nm], "via": via}
+        if not recs:
+            return
+        filled = 0
+        for c, rr in recs.items():
+            g = rr["gid"]
+            nm = gi["names"].get(g)
+            if nm:
+                rr["glyph"] = nm
+            u, how = _program_unicode(gi, g)
+            if u:
+                rr["unicode"] = u
+                rr["unicode_from"] = how
+            adv = gi["adv"].get(g)
+            if adv is not None:
+                rr["program_advance"] = round(adv, 3)
+            if c in self.widths:
+                rr["pdf_width"] = self.widths[c]
+            if u and not self.cmap and self.table is not None and self.subtype == "TrueType" and \
+                    (not enc_given or self.table[c] == "\ufffd") and self.table[c] != u:
+                self.table[c] = u
+                filled += 1
+        self.code_map = {c: recs[c] for c in sorted(recs)}
+        if filled:
+            self.encoding_desc = (f"{self.encoding_desc or 'none'}; {filled} codes from the embedded TrueType cmap / glyph names")
+        self.width_check = _width_check({c: (self.widths[c], r_.get("program_advance")) for c, r_ in recs.items()
+                                         if c in self.widths}, "code")
+
+    def _cid_program_maps(self, gi: dict):
+        """Type 0 fonts: CID -> GID (CIDToGIDMap for CIDFontType2, CFF charset for CID-keyed CIDFontType0), per-CID
+        glyph records (glyph name, Unicode guess from the program, /W width vs program advance)."""
+        r = self.doc.r
+        df = self._df
+        ng = gi.get("num_glyphs") or 0
+        c2g = None
+        if self.cid_subtype == "CIDFontType2" or (gi.get("sfnt") and not gi.get("cff")):
+            m = r(df.get("CIDToGIDMap"))
+            if isinstance(m, Stream):
+                data = self.doc.decode_stream(m)
+                if data is None:
+                    self.doc.rep.warn(f"font {self.name}: CIDToGIDMap stream not decoded; Identity assumed")
+                else:
+                    if m.ref:
+                        self.doc.streams_used.add(m.ref.num)
+                    n = min(len(data) // 2, MAX_CID_RECORDS)
+                    vals = struct.unpack_from(f">{n}H", data, 0)
+                    c2g = {cid: g for cid, g in enumerate(vals) if g or cid == 0}
+                    self.cid_to_gid_desc = f"stream ({len(data) // 2} CIDs, {len(c2g)} mapped)"
+                    if len(data) % 2:
+                        self.doc.rep.warn(f"font {self.name}: CIDToGIDMap stream has an odd length ({len(data)})")
+            elif m is not None and m != "Identity":
+                self.doc.rep.warn(f"font {self.name}: CIDToGIDMap {m!r} is neither /Identity nor a stream; Identity assumed")
+            if c2g is None:
+                c2g = {g: g for g in range(min(ng, MAX_CID_RECORDS))}
+                self.cid_to_gid_desc = "Identity" + ("" if m == "Identity" else " (default, no CIDToGIDMap)")
+        elif gi.get("cid_to_gid"):
+            c2g = dict(gi["cid_to_gid"])
+            self.cid_to_gid_desc = f"CFF charset ({len(c2g)} CIDs)"
+        else:
+            c2g = {g: g for g in range(min(ng, MAX_CID_RECORDS))}
+            self.cid_to_gid_desc = "CID = GID (the embedded CFF is not CID-keyed)"
+        recs = []
+        for cid in sorted(c2g)[:MAX_CID_RECORDS]:
+            g = c2g[cid]
+            rr = {"cid": cid, "gid": g}
+            nm = gi["names"].get(g)
+            if nm:
+                rr["glyph"] = nm
+            u, how = _program_unicode(gi, g)
+            if u:
+                rr["unicode"] = u
+                rr["unicode_from"] = how
+                self.cid_unicode[cid] = u
+            if cid in self.widths:
+                rr["pdf_width"] = self.widths[cid]
+            adv = gi["adv"].get(g)
+            if adv is not None:
+                rr["program_advance"] = round(adv, 3)
+            if g >= ng > 0:
+                rr["problem"] = f"GID {g} beyond the program's {ng} glyphs"
+            recs.append(rr)
+        self.cid_glyphs = recs
+        if len(c2g) > MAX_CID_RECORDS:
+            self.doc.rep.warn(f"font {self.name}: only the first {MAX_CID_RECORDS} of {len(c2g)} CIDs listed")
+        self.width_check = _width_check({cid: (w, gi["adv"].get(c2g[cid])) for cid, w in self.widths.items() if cid in c2g},
+                                        "cid")
+        if self.cid_unicode and not self.cmap:
+            enc = self._enc
+            if self._code_cid is None and enc not in ("Identity-H", "Identity-V"):
+                self.encoding_desc = f"{self.encoding_desc}; code -> CID unknown for this CMap, program Unicode not used"
+                self.cid_unicode = {}
+            else:
+                self.encoding_desc = (f"{str(self.encoding_desc).replace(' — codes shown as CIDs', '')}; Unicode from the embedded "
+                                      f"program for {len(self.cid_unicode)} CIDs")
+
+    def code_to_cid(self, c: bytes) -> int | None:
+        if self._code_cid is not None:
+            return self._code_cid.get(c)
+        if self._enc in ("Identity-H", "Identity-V"):
+            return int.from_bytes(c, "big")
+        return None
 
     def codes(self, s: bytes):
         if not self.two_byte:
@@ -1429,7 +1622,7 @@ class Font:
             elif self.table is not None:
                 u = self.table[code & 0xFF]
             elif self.two_byte:
-                u = "\ufffd"
+                u = self.cid_unicode.get(self.code_to_cid(c), "\ufffd") if self.cid_unicode else "\ufffd"
             w = self.widths.get(code, self.default_w if self.two_byte else 0.0)
             if not w:
                 w = 500.0 if not self.two_byte else 1000.0
@@ -1456,10 +1649,153 @@ class Font:
              "descendant": getattr(self, "cid_subtype", None)}
         if self.program:
             d["font_program"] = {("used_by" if k == "fonts" else k): v for k, v in self.program.items()
-                                 if k not in ("builtin_map", "report")}
+                                 if k not in ("builtin_map", "report") and not k.startswith("_")}
         if self.builtin_encoding:
             d["builtin_encoding"] = self.builtin_encoding
+        if self.code_map:
+            d["code_map"] = {str(c): v for c, v in self.code_map.items()}
+        if self.cid_to_gid_desc:
+            d["cid_to_gid"] = self.cid_to_gid_desc
+        if self.cid_glyphs is not None:
+            d["cid_glyphs"] = self.cid_glyphs
+        if self.width_check:
+            d["width_check"] = self.width_check
         return d
+
+
+MAX_CID_RECORDS = 65536
+MD_CID_GLYPHS = 2000
+MAX_WIDTH_MISMATCHES = 200
+_GENERIC_GLYPH = re.compile(r"(?:\.notdef|\.null|nonmarkingreturn|(?:cid|gid|glyph|index)\d+|U\+[0-9A-F]{4,6})")
+
+
+def _program_unicode(gi: dict, gid: int):
+    """Unicode for one glyph of an embedded program: its glyph name (post table / CFF charset / Type 1 CharStrings)
+    through the glyph-name table, else the program's own Unicode cmap. -> (text, source) or (None, None)."""
+    nm = gi["names"].get(gid)
+    if nm and not _GENERIC_GLYPH.fullmatch(nm):
+        u = glyph_to_unicode(nm)
+        if u:
+            return u, "glyph name"
+    u = gi.get("uni_rev", {}).get(gid)
+    if u:
+        return u, "program Unicode cmap"
+    return None, None
+
+
+def _width_check(pairs: dict, key: str):
+    """{code or CID: (PDF width, program advance in 1/1000 em)} -> summary; differences above 1 unit are listed as
+    information (PDF widths win for layout; a mismatch usually means a re-encoded / substituted program)."""
+    if not pairs:
+        return None
+    out = {"pdf_widths": len(pairs), "compared": 0, "matching": 0, "mismatching": 0, "no_program_glyph": 0}
+    mm = []
+    for k in sorted(pairs):
+        w, a = pairs[k]
+        if a is None:
+            out["no_program_glyph"] += 1
+            continue
+        out["compared"] += 1
+        if abs(float(w) - float(a)) <= 1.0:
+            out["matching"] += 1
+        else:
+            out["mismatching"] += 1
+            if len(mm) < MAX_WIDTH_MISMATCHES:
+                mm.append({key: k, "pdf_width": w, "program_advance": round(float(a), 3)})
+    if mm:
+        out["mismatches"] = mm
+    out["note"] = "program advances scaled to 1/1000 em; |difference| <= 1 counts as matching; PDF widths are used for layout"
+    return out
+
+
+def _glyph_info(data: bytes, child) -> dict:
+    """Glyph-level facts of an embedded font program for the PDF font: gid -> name, gid -> advance (1/1000 em),
+    raw cmap subtables {(platform, encoding): {code: gid}}, gid -> Unicode from the best Unicode cmap, CID -> GID
+    from a CID-keyed CFF charset."""
+    from . import fonts as F
+    cd = child.data if isinstance(child.data, dict) else {}
+    gi = {"names": {}, "adv": {}, "cmaps": {}, "uni_rev": {}}
+    gl = (cd.get("glyphs") or {}).get("list") or []
+    upem = (cd.get("head") or {}).get("unitsPerEm") or 0
+    cff = cd.get("cff") if isinstance(cd.get("cff"), dict) else {}
+    fm = (cff.get("top_dict") or {}).get("FontMatrix")
+    cff_scale = 1000.0 * fm[0] if isinstance(fm, list) and fm and isinstance(fm[0], (int, float)) and fm[0] else 1.0
+    fdm = {tuple(f.get("FontMatrix") or ()) for f in cff.get("fd_array") or []}
+    if len(fdm) == 1 and next(iter(fdm)) and isinstance(next(iter(fdm))[0], (int, float)):
+        # CID-keyed CFF: glyph space = FDArray FontMatrix x Top DICT FontMatrix (default 0.001)
+        top0 = fm[0] if isinstance(fm, list) and fm and isinstance(fm[0], (int, float)) and fm[0] else 0.001
+        cff_scale = 1000.0 * next(iter(fdm))[0] * top0 / 0.001
+    t1 = cd.get("type1") if isinstance(cd.get("type1"), dict) else {}
+    t1m = t1.get("FontMatrix") or (t1.get("font_dict") or {}).get("FontMatrix") if t1 else None
+    if isinstance(t1m, list) and t1m and isinstance(t1m[0], (int, float)) and t1m[0]:
+        cff_scale = 1000.0 * t1m[0]
+    for rr in gl:
+        g = rr.get("gid")
+        if not isinstance(g, int):
+            continue
+        if rr.get("name"):
+            gi["names"][g] = str(rr["name"])
+        if rr.get("advance") is not None and upem:
+            gi["adv"][g] = float(rr["advance"]) * 1000.0 / upem
+        elif rr.get("width") is not None:
+            gi["adv"][g] = float(rr["width"]) * cff_scale
+    if not gl and upem:
+        for mt in (cd.get("hmtx") or {}).get("metrics") or []:
+            gi["adv"][mt["gid"]] = float(mt["advance"]) * 1000.0 / upem
+    gi["num_glyphs"] = (cd.get("maxp") or {}).get("numGlyphs") or len(gl)
+    gi["cff"] = bool(cff)
+    if cff.get("cid_keyed"):
+        c2g = {}
+        for g, nm in gi["names"].items():
+            m = re.fullmatch(r"cid(\d+)", nm)
+            if m:
+                c2g.setdefault(int(m.group(1)), g)
+        c2g.setdefault(0, 0)
+        gi["cid_to_gid"] = c2g
+    if data[:4] in (b"\0\1\0\0", b"true", b"OTTO") and len(data) >= 12:
+        gi["sfnt"] = True
+        try:
+            _v, _dirs, tables = F.parse_sfnt(data, 0, Report("font", "font"), None)
+        except (struct.error, IndexError, ValueError):
+            tables = {}
+        post = tables.get("post")
+        if post and len(post) >= 32:
+            try:
+                _d, pn = F.dec_post(post, gi["num_glyphs"])
+            except (struct.error, IndexError, ValueError):
+                pn = {}
+            if pn:
+                for g, nm in pn.items():
+                    gi["names"][g] = nm
+            elif not cff:
+                gi["names"] = {}  # glyf fonts without post names: the converter's U+XXXX labels are not glyph names
+        elif not cff:
+            gi["names"] = {}
+        cm = tables.get("cmap")
+        if cm and len(cm) >= 4:
+            try:
+                n = struct.unpack_from(">H", cm, 2)[0]
+                for i in range(min(n, 64)):
+                    pid, eid, off = struct.unpack_from(">HHI", cm, 4 + 8 * i)
+                    try:
+                        _fmt, codes = F._cmap_codes(cm, off)
+                    except (struct.error, IndexError, ValueError):
+                        codes = None
+                    if codes and (pid, eid) not in gi["cmaps"]:
+                        gi["cmaps"][(pid, eid)] = codes
+            except (struct.error, IndexError):
+                pass
+        for key in ((3, 10), (0, 4), (0, 6), (3, 1), (0, 3), (0, 2), (0, 1), (0, 0)):
+            codes = gi["cmaps"].get(key)
+            if codes:
+                for c in sorted(codes, key=lambda c: (0xE000 <= c <= 0xF8FF, c)):
+                    if 0 < c <= 0x10FFFF and not 0xD800 <= c <= 0xDFFF:
+                        gi["uni_rev"].setdefault(codes[c], chr(c))
+                break
+    gi["gid_of"] = {}
+    for g in sorted(gi["names"], reverse=True):
+        gi["gid_of"][gi["names"][g]] = g
+    return gi
 
 
 _FONTFILE_KIND = {"FontFile": "Type 1 (FontFile)", "FontFile2": "TrueType (FontFile2)"}
@@ -1538,6 +1874,10 @@ def embedded_font_program(doc: Doc, font: Font, key: str, ref, st, sub) -> dict:
         bm = {int(c): n for c, n in t1["encoding"]["map"].items() if str(c).isdigit()}
     elif isinstance(cff, dict) and cff.get("encoding_map") and cd.get("sfnt_version") is None:
         bm = {int(c): n for c, n in cff["encoding_map"].items()}
+    try:
+        e["_glyph_info"] = _glyph_info(data, child)
+    except Exception as ex:  # noqa: BLE001 — glyph-level extras only
+        doc.rep.warn(f"font {who}: glyph map of the embedded program not built: {type(ex).__name__}: {ex}")
     if bm:
         e["builtin_map"] = bm
         e["builtin_encoding"] = "custom"
@@ -2042,7 +2382,7 @@ class PdfConverter:
                 fp["child"] = len(children)
                 children.append(fp["report"])
         rep.data["font_programs"] = [{("used_by" if k == "fonts" else k): v for k, v in fp.items()
-                                      if k not in ("builtin_map", "report")} for fp in doc.font_programs]
+                                      if k not in ("builtin_map", "report") and not k.startswith("_")} for fp in doc.font_programs]
         rep.data["fonts"] = [dict(f.describe(), object=k if k.endswith(" R") else None) for k, f in fonts_ctx["font_refs"].items()]
         # every object + raw streams
         objs = []
@@ -2337,7 +2677,8 @@ class PdfConverter:
             out.append(table(d["acroform"]["fields"], opts))
         if d["fonts"]:
             out.append("\n### Fonts\n")
-            out.append(table([{k: v for k, v in f.items() if k not in ("font_program", "builtin_encoding")} |
+            out.append(table([{k: v for k, v in f.items() if k not in ("font_program", "builtin_encoding", "code_map", "cid_glyphs",
+                                                                       "width_check")} |
                               ({"program": f"{f['font_program'].get('kind')} {f['font_program'].get('object') or ''}".strip()
                                 + (f" -> child {f['font_program']['child']}" if "child" in f["font_program"] else "")
                                 + (f" ({f['font_program']['problem']})" if f["font_program"].get("problem") else "")}
@@ -2346,6 +2687,26 @@ class PdfConverter:
                 if f.get("builtin_encoding"):
                     out.append(f"\nBuilt-in encoding of {esc(str(f.get('base_font') or f.get('resource')))} (glyph name -> code): "
                                + esc(", ".join(f"{n}={c}" for n, c in f["builtin_encoding"].items())))
+            for f in d["fonts"]:
+                who = esc(str(f.get("base_font") or f.get("resource")))
+                if f.get("code_map"):
+                    out.append(f"\nGlyph map of {who} from the embedded program (code -> glyph): " + esc(", ".join(
+                        f"{c}={v.get('glyph', '')}(gid {v['gid']}" + (f", {v['unicode']!r}" if v.get("unicode") else "")
+                        + f", {v.get('via')})" for c, v in f["code_map"].items())))
+                if f.get("cid_glyphs") is not None:
+                    cg = f["cid_glyphs"]
+                    shown = cg[:MD_CID_GLYPHS]
+                    out.append(f"\nCID glyphs of {who} (CIDToGIDMap / charset: {esc(str(f.get('cid_to_gid')))}; {len(cg)} CIDs): " + esc(
+                        ", ".join(f"{g['cid']}->gid {g['gid']}" + (f" {g['glyph']}" if g.get("glyph") else "")
+                                  + (f" {g['unicode']!r}" if g.get("unicode") else "") for g in shown))
+                               + (f" … ({len(cg) - len(shown)} more in the JSON)" if len(cg) > len(shown) else ""))
+                wc = f.get("width_check")
+                if wc:
+                    out.append(f"\nWidths of {who} vs program advances (info): {wc['compared']} compared, {wc['matching']} matching, "
+                               f"{wc['mismatching']} mismatching, {wc['no_program_glyph']} without a program glyph"
+                               + ("; mismatches: " + esc(", ".join(
+                                   f"{m.get('code', m.get('cid'))}: PDF {m['pdf_width']} vs program {m['program_advance']}"
+                                   for m in wc.get("mismatches", []))) if wc.get("mismatches") else ""))
         if d.get("font_programs"):
             out.append("\n### Embedded font programs\n")
             out.append(table([{k: v for k, v in fp.items() if k not in ("sha256",)} for fp in d["font_programs"]], opts))

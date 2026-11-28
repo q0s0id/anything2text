@@ -18,6 +18,15 @@ from a2t.core import Options  # noqa: E402
 from a2t.registry import convert_file  # noqa: E402
 
 
+# Samples whose fonts have no ToUnicode: poppler prints the raw codes / CIDs, a2t maps them through the embedded
+# program (TrueType (3,0)/(1,0) cmap + post names, CIDToGIDMap / CFF charset + the program's Unicode cmap). The a2t text
+# is pinned here instead (MuPDF agrees on S1/S2 of fonts_truetype_symbolic.pdf: '€AЖ$ ' and '€B').
+KNOWN = {
+    "fonts_truetype_symbolic.pdf": {1: "€AЖ$ €B ЖB"},
+    "fonts_cid_programs.pdf": {1: "AЖ€ €ЖA Ag \ufffd\ufffd \ufffd"},
+}
+
+
 def norm(s: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
@@ -35,8 +44,14 @@ def check(path: str) -> list:
     pages = rep.data.get("pages", [])
     pop = poppler_pages(path, len(pages))
     diffs = []
+    known = KNOWN.get(os.path.basename(path), {})
     for p, q in zip(pages, pop):
         a, b = norm(p["text"]), norm(q)
+        if p["index"] in known and a == known[p["index"]]:
+            if a != b:
+                print(f"  page {p['index']}: known difference (no ToUnicode; poppler prints raw codes, a2t text from the "
+                      f"embedded program matches the pinned text)")
+            continue
         if a != b and a.replace(" ", "") != b.replace(" ", ""):
             diffs.append((p["index"], a, b))
         elif a != b:

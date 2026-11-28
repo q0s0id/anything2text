@@ -418,6 +418,8 @@ class _T2:
             else:
                 dx6, dy6 = -dx, a[10]
             self._curve(*a[0:6]); self._curve(a[6], a[7], a[8], a[9], dx6, dy6)
+        elif e == 0:
+            pass  # dotsection: deprecated Type 1 leftover, a no-op in Type 2 (fontTools / FreeType ignore it)
         elif e in (3, 4, 5, 9, 10, 11, 12, 14, 15, 18, 20, 21, 22, 24, 26, 27, 28, 29, 30):
             self._arith(e, st)
             return True
@@ -575,6 +577,8 @@ def decode_cff(b: bytes, metrics=None, names=None, warn=None, keep=None):
                 pr = _private(b, int(fd[18][0]), int(fd[18][1]), problems, f"FD {k}") if 18 in fd and len(fd[18]) == 2 else \
                     {"info": {}, "subrs": [], "dw": 0, "nw": 0}
                 pr["name"] = _sid(strings, int(fd[1238][0])) if 1238 in fd else None
+                if 1207 in fd and len(fd[1207]) == 6:
+                    pr["info"] = dict(pr["info"], FontMatrix=list(fd[1207]))  # unrounded: it scales every width
                 fds.append(pr)
         if not fds:
             raise CFFError("CID font without FDArray")
