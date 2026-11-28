@@ -61,7 +61,32 @@ class ZipConverter:
             return 0.9  # (a spanning marker first: split archive that fit in one part, or the first part)
         if path and path.lower().endswith(".zip") and os.path.isfile(os.path.splitext(path)[0] + ".z01"):
             return 0.9  # last part of a split archive: starts mid-data
+        if self.part_of_set(path):
+            return 0.7  # a later piece of a split set (no signature of its own)
         return 0.0
+
+    @staticmethod
+    def part_of_set(path):
+        """``name.zNN`` next to ``name.zip`` (Info-ZIP split) or ``name.NNN`` (N > 1) next to a ``name.001`` that starts
+        with a local header (7-Zip raw split) -> (kind, file to open for the whole archive, part number) or None."""
+        import re
+        if not path or "!/" in path:
+            return None
+        m = re.search(r"\.[zZ](\d{2,})$", path)
+        if m:
+            stem = path[:m.start()]
+            target = next((stem + e for e in (".zip", ".ZIP") if os.path.isfile(stem + e)), None)
+            return ("split", target, int(m.group(1))) if target and int(m.group(1)) >= 1 else None
+        m = re.search(r"\.(\d{3,})$", path)
+        if m and int(m.group(1)) > 1:
+            first = f"{path[:m.start()]}.{1:0{len(m.group(1))}d}"
+            try:
+                with open(first, "rb") as f:
+                    if f.read(4) == b"PK\x03\x04":
+                        return ("raw", first, int(m.group(1)))
+            except OSError:
+                return None
+        return None
 
     @staticmethod
     def split_parts(data, path):
@@ -122,10 +147,74 @@ class ZipConverter:
             k += 1
         return (b"".join(chunks), parts) if len(chunks) > 1 else None
 
+    def _part_report(self, data, path, kind, target, num):
+        """A later piece of a split set: where it belongs and which entries' bytes it holds; its bytes stay raw."""
+        from ..zipread import ZipArchive
+        rep = Report(self.id, "ZIP archive (split part)")
+        with open(target, "rb") as f:
+            tdata = f.read(budget.inflate_cap() + 1)
+        joined = self.split_parts(tdata, target) if kind == "split" else self.raw_split_parts(tdata, target)
+        me = os.path.basename(path)
+        rep.summary = {"kind": "ZIP split part", "part": num, "whole_archive_in": os.path.basename(target)}
+        rep.data = {"note": f"piece {num} of a split ZIP; the whole archive (every entry converted) is in the report of "
+                            f"{os.path.basename(target)}", "raw": Blob(data, 0, me)}
+        if not joined:
+            rep.warn(f"could not join the set from {os.path.basename(target)}; this piece is kept raw")
+            return rep
+        if kind == "split":
+            jdata, starts, parts = joined
+            z = ZipArchive(jdata, disk_starts=starts)
+        else:
+            jdata, parts = joined
+            starts, pos = [], 0
+            for p in parts:
+                starts.append(pos if "not_read" not in p else None)
+                pos += p.get("size", 0) if "not_read" not in p else 0
+            z = ZipArchive(jdata)
+        names = [p["name"].replace(" (this file)", "") for p in parts]
+        idx = next((i for i, n in enumerate(names) if n == me), None)
+        for p in parts:
+            p["name"] = p["name"].replace(" (this file)", "")
+            if p["name"] == me:
+                p["name"] += " (this file)"
+        rep.summary.update({"part": (idx + 1) if idx is not None else num, "parts": len(parts)})
+        rep.data["parts"] = parts
+        if idx is None or starts[idx] is None:
+            rep.warn("this piece was not part of the joined set (missing or over budget)")
+            return rep
+        lo = starts[idx]
+        hi = lo + len(data)
+        inside = []
+        for e in z.entries[:MAX_MEMBERS]:
+            z.raw(e)
+            a = e.local_offset
+            b = (e.data_offset or a) + max(e.csize, 0)
+            if a < hi and b > lo:
+                inside.append({"name": e.name, "starts_in_this_part": lo <= a < hi,
+                               "offset_in_part": max(a, lo) - lo, "bytes_in_part": min(b, hi) - max(a, lo),
+                               "compressed_size": e.csize, "size": e.usize})
+        rep.summary["entries_touching_part"] = len(inside)
+        rep.data["entries"] = inside
+        return rep
+
     def convert(self, data, path, opts) -> Report:
         from ..zipread import ZipArchive
+        part = self.part_of_set(path)
+        opened_from = None
+        if part and (part[0] == "raw" or part[2] > 1 or data[:4] not in (b"PK\x07\x08", b"PK00", b"PK\x03\x04")):
+            return self._part_report(data, path, *part)
+        split = None
+        if part:  # name.z01: open the whole set through name.zip
+            with open(part[1], "rb") as f:
+                split = self.split_parts(f.read(budget.inflate_cap() + 1), part[1])
+            if split:
+                opened_from = os.path.basename(path)
+                for p in split[2]:
+                    p["name"] = p["name"].replace(" (this file)", "")
+                    if p["name"] == opened_from:
+                        p["name"] += " (this file)"
         rep = Report(self.id, self.name)
-        split = self.split_parts(data, path)
+        split = split or self.split_parts(data, path)
         raw_split = None if split else self.raw_split_parts(data, path)
         if raw_split:
             data, rparts = raw_split
@@ -194,6 +283,8 @@ class ZipConverter:
         rep.data = {"archive_comment": z.comment, "entries": entries}
         if parts:
             rep.data["parts"] = parts
+        if opened_from:
+            rep.data["opened_from_part"] = opened_from
         rep.summary = {"kind": kind, "entries": len(z.entries), "files": sum(1 for e in z.entries if not e.is_dir),
                        "uncompressed_bytes": sum(e.usize for e in z.entries), "compressed_bytes": sum(e.csize for e in z.entries)}
         if parts:
