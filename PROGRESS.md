@@ -1,8 +1,39 @@
 # anything2text — progress log
 
-Last updated: 2026-11-28 07:50 MSK (latest: **PDF corpus follow-ups — standard-14 AFM widths for fonts without /Widths + width-aware word gaps, xref repair by scanning (wrong offsets, non-catalog /Root, missing %PDF- header), xref chain with a shared /Prev (lost pages), per-filter crypt methods (StrF / named /Crypt / EFF, indirect /CF); fuzz finds in AFM + CFF fixed**; suite 1037 passed, 2 skipped)
+Last updated: 2026-11-28 08:06 MSK (latest: **SquashFS 4 full decoding — inode / directory / id / fragment / export / xattr tables, file tree with modes / owners / times / symlinks / devices / xattrs / hard links, file data (blocks, sparse, fragments) converted as children; gzip / xz / lzma / lz4 / zstd; unsquashfs + PySquashfsImage cross-check**; suite 1057 passed, 2 skipped)
 
 ## Done
+
+- SquashFS 4 full support (2026-11-28 07:55–08:06 MSK session; suite 1057 passed, 2 skipped), commit 2b29e8a:
+  `src/a2t/formats/squashfs_fs.py` (new, stdlib) + `SquashfsConverter` in firmware.py. Metadata blocks (cached, read across
+  block boundaries), compressor options (gzip level/window/strategies, xz dictionary + BCJ filters, lz4 version/HC, zstd
+  level, lzo algorithm/level), id table, fragment table, export table (checked against every inode ref →
+  `export_table.consistent`), xattr id table + key/value pairs (user./trusted./security., out-of-line values), inode
+  table — all 14 inode types (basic + extended dir / file / symlink / block + char device / fifo / socket; extended-dir
+  indexes, sparse counts, nlink, xattr index; devices split with the kernel's new_decode_dev), directory table (headers,
+  ≤256 entries, inode-number + type cross-checks), BFS walk with loop / depth (64) / entry (200 000) limits. Report: `tree`
+  (path, type, mode + mode_string incl. setuid/sticky, uid/gid via id table, mtime + UTC, nlink, inode, basic/extended
+  inode type, size, blocks, fragment, sparse blocks, symlink target, device major/minor, xattrs, hard_link_to, child,
+  detected, problem) + "File tree" Markdown table; regular files rebuilt from block lists (compressed / stored / sparse
+  blocks) + fragment tails and converted as children (hard links converted once; per-file cap = budget.inflate_cap(),
+  total = MAX_INFLATE_TOTAL via new `budget.remaining()`, child budget via convert_child). Decompressors: gzip (zlib), xz
+  + lzma (lzma-alone) via stdlib lzma, lz4 via `a2t.lz4frame._block` (raw blocks), zstd via pure-Python `a2t.zstd`; LZO:
+  no pure-Python decoder in the repo → one warning, only images with uncompressed tables/data (-noI -noD -noF -noX) are
+  decoded. Damaged tables / inodes / blocks → warnings + per-entry `problem` + raw image in `unparsed` (no exceptions).
+  Carving: carved `hsqs` regions now decode the whole tree (binscan unchanged — the child goes through the converter).
+  Samples `tests/samples/squashfs/` (full_gzip: 727 entries incl. 700-entry indexed dir, sparse / multi-block /
+  fragment / empty files, hard link, setuid, sticky, devices with minor 300, fifo, socket, xattrs; small_xz (BCJ x86),
+  small_lzma, small_lz4 (HC), small_zstd, small_lzo, lzo_uncompressed) from `tools/gen_squashfs_samples.py` (mksquashfs
+  4.6.1 from the Debian .deb unpacked into /workspace/sqfs-tools; reproducible timestamps). `tools/crosscheck_squashfs.py`
+  (dev venv): every sample + 120 random mksquashfs images (random compressor, block size 4K–1M, -noI/-noD/-noF/
+  -no-fragments/-always-use-fragments/-no-duplicates/-noX) vs `unsquashfs -lln` (paths, modes, owners, sizes, mtimes,
+  targets) + unsquashfs extraction (bytes, user.* xattrs) + PySquashfsImage (read_file bytes, rdev): OK, 13 114 files,
+  0 mismatches (PySquashfsImage 0.9.0 needed two runtime fixes in the script: its LZ4 reader uses LZ4 frames instead of
+  raw blocks, and it has no legacy-lzma entry; unsquashfs 4.6.1's listing prints minors > 255 differently from the kernel
+  split, so devices are compared to PySquashfsImage's raw rdev). Tests: `tests/test_squashfs.py` (20: tree / modes /
+  xattrs / hard links / devices, exact file bytes, every compressor, LZO warning, carving, corrupt dir header + unknown
+  inode type, budget, truncation + bit-flip fuzz per sample, optional cross-check run); test_firmware superblock test
+  adapted (random-table sample now warns).
 
 - PDF corpus follow-ups (2026-11-28 07:01–07:50 MSK session; suite 1037 passed, 2 skipped; corpus = pdf.js test/pdfs +
   py-pdf/sample-files, 1143 files vs pdftotext via tools/crosscheck_pdf_corpus.py):
@@ -717,7 +748,8 @@ Last updated: 2026-11-28 07:50 MSK (latest: **PDF corpus follow-ups — standard
 | udf (.iso/.udf) | src/a2t/formats/udf.py (ECMA-167 / OSTA UDF). Volume recognition sequence (BEA01/NSR02/NSR03/TEA01), AVDP at 256 + backup anchors, main + reserve VDS and integrity sequence with tag checksum and CRC-CCITT checks, PVD/IUVD/PD/LVD/USD, partition maps (type 1; type 2 identified), File Set Descriptor, File Entry / Extended File Entry (short/long/embedded allocation descriptors, perms as rwx, uid/gid, links, times), FIDs, CS0 (8/16-bit) names; files become child reports. Used standalone for UDF-only discs and inside iso9660 for bridge discs | bridge image + synthesized UDF-only image (recognition sequence moved to sector 16); damaged anchor keeps raw bytes; 1500-variant fuzz: 0 crashes |
 | psp: sfo / pbp / psp-prx / psar / cso (+ UMD summary in iso9660) | src/a2t/formats/psp.py. PARAM.SFO: header (version, table offsets), index entries (key offset, fmt utf8/utf8-S/int32, len, max_len, data offset), keys, values, padding (zero count or kept blob), key-table padding, sort/alignment/overlap/bounds checks, known keys explained (CATEGORY, DISC_ID product code -> media/licensing/region/kind, PSP_SYSTEM_VER, REGION, PARENTAL_LEVEL, ATTRIBUTE bits with PS3-wiki names, TITLE_n languages, savedata keys). PBP: header + 8 section offsets (monotonic/bounds checks with field offsets), each section a child (SFO, PNG, ELF, ~PSP, PSAR), plain-ELF DATA.PSP sceModuleInfo. ~PSP: all 0x150 header fields (PPSSPP PSP_Header layout), payload kept raw. DATA.PSAR: PSISOIMG/PSTITLEIMG disc ids, 32-byte block index, stored/deflate 0x9300 blocks inflated, raw 2352 disc image -> iso9660 child, STARTDAT PNG; NPUMDIMG recognised. CSO v0/v1/v2 + ZSO: header, index (shift, flag bit, v2 rules, monotonic, bounds, trailing bytes), per-block deflate/LZ4 (lz4 module or pure-Python decoder), alignment padding accounted, decompressed sha256, ISO child (temp file + mmap above 256 MiB, not decompressed above 8 GiB). UMD: detected by system id PSP GAME / UMD_DATA.BIN / PSP_GAME/; summary (title, disc id, version, category, region, firmware, parental level), UMD_DATA.BIN fields, SFO vs UMD id check, PSP layout with roles (BOOT.BIN zero-filled flag) | tests/test_psp.py (14) on tools/gen_psp_samples.py output: pycdlib PSP ISO; CSO v1 (shift 0 and 2), CSO v2 (deflate + LZ4), ZSO written by our own writers following maxcso's README_CSO.md, LZ4 compressor cross-checked with the lz4 module; decompressed == original ISO for all four (both lz4-module and pure-Python paths); homebrew / NPUMDIMG / PS1-classic PBPs (PS1 built on the fly from tests/samples/iso/plain.iso as MODE2 raw sectors); damaged variants (truncation, bad offsets, corrupt blocks, v2 rule violations) reported with offsets; ~300-variant fuzz (SFO 150, CSO/ZSO 75, PBP 80): 0 crashes |
 
-| cpio / CAB / DTB / SquashFS / LZ4 frame | new 2026-11-26 14:36 MSK: cpio newc/crc/odc/binary members + children; CAB stored + MSZIP → children (LZX/Quantum listed); DTB tree + DTS; SquashFS 4 superblock only; LZ4 frames decompressed (pure Python) | synthetic samples; cabarchive / fdt / python-lz4 cross-checks; no real firmware image, no cpio reference tool on the box |
+| cpio / CAB / DTB / SquashFS / LZ4 frame | new 2026-11-26 14:36 MSK: cpio newc/crc/odc/binary members + children; CAB stored + MSZIP → children (LZX/Quantum listed); DTB tree + DTS; SquashFS 4 superblock (full SquashFS row below); LZ4 frames decompressed (pure Python) | synthetic samples; cabarchive / fdt / python-lz4 cross-checks; no real firmware image, no cpio reference tool on the box |
+| SquashFS 4 (.squashfs/.sqsh/.sfs/.snap + carved) | updated 2026-11-28 08:06 MSK (src/a2t/formats/squashfs_fs.py): all tables (inode — 14 basic/extended types, directory + indexes, id, fragment, export, xattr, compressor options), full file tree (path, mode, uid/gid, mtime, size, symlink target, devices, nlink, hard links, xattrs) and file data (blocks, sparse, fragments) → children; gzip / xz / lzma / lz4 / zstd decoded; LZO only uncompressed images (warning) | mksquashfs 4.6.1 samples (all compressors) + 120 random images vs unsquashfs (listing + extraction) and PySquashfsImage: 0 mismatches / 13 114 files; truncation + bit-flip fuzz: 0 crashes; no real firmware image yet |
 
 ## Where the q0/q1/qv formats came from
 
@@ -804,8 +836,10 @@ glTF only count-checked (keyframe values not compared); no real ODF, OBJ/MTL or 
 - WOFF2 / glyphs / carving 2 (2026-11-26 14:36 MSK): WOFF2 collections (TTC flavour, collection directory) not parsed; (CFF outlines decoded since 2026-11-26 15:24 MSK)
   CFF2 (variable, blend/vsindex) outlines not decoded; gvar variations / hinting bytecode not disassembled (instruction byte count
   only, bytes in raw glyf); glyph records for huge fonts are not capped (outline strings dropped past 20 M points). SquashFS:
-  superblock only — inode / directory / fragment tables and file extraction not done; SquashFS 1–3 and cramfs / JFFS2 / UBI not
-  carved. CAB: LZX and Quantum folders not decompressed (raw), checksums not verified, multi-cabinet spanning files not joined.
+  (4.x tables + file extraction done 2026-11-28 08:06 MSK) LZO-compressed images not decoded (no pure-Python LZO1X decoder —
+  ~100 lines, would unlock OpenWrt-era LZO images); big-endian v4 (`sqsh`) handled by the code but untested (no tool makes
+  it); xattrs of hard-linked files repeated per path; tree order is BFS (unsquashfs lists depth-first); no real firmware
+  image tested; SquashFS 1–3 and cramfs / JFFS2 / UBI not decoded/carved. CAB: LZX and Quantum folders not decompressed (raw), checksums not verified, multi-cabinet spanning files not joined.
   cpio: no reference tool here (only own samples); hard links not resolved. lzma-alone carving only for default properties
   (0x5D) and power-of-two dictionaries 64 KB–64 MB; LZ4 legacy frames (0x184C2102) not carved/decoded. No real firmware corpus.
 
@@ -964,8 +998,8 @@ glTF only count-checked (keyframe values not compared); no real ODF, OBJ/MTL or 
   15:52 MSK), WOFF2 collections, gvar deltas + TrueType bytecode disassembly.
 - (WOFF2 glyf/loca + carving 2, 2026-11-26 14:36 MSK; WOFF2 glyf/loca/hmtx reversal, TrueType glyphs, SquashFS/cpio/CAB/lzma-alone/LZ4/DTB
   carving + converters DONE — commits ccbb4cf, 6991f9b) next: (CFF charstring outlines done 2026-11-26 15:24 MSK, commit e622303; CFF2 open)
-  WOFF2 collections, gvar deltas + TrueType bytecode disassembly; SquashFS 4 directory/inode tables + file extraction
-  (gzip/xz/lzma/lz4/zstd stdlib-or-own decoders), cramfs / UBI / JFFS2; CAB LZX decompressor (+ Quantum), CAB checksums; real
+  WOFF2 collections, gvar deltas + TrueType bytecode disassembly; (SquashFS 4 directory/inode tables + file extraction
+  (gzip/xz/lzma/lz4/zstd) DONE 2026-11-28 08:06 MSK, commit 2b29e8a; remaining: pure-Python LZO1X for LZO images, SquashFS 1–3), cramfs / UBI / JFFS2; CAB LZX decompressor (+ Quantum), CAB checksums; real
   firmware corpus (OpenWrt sysupgrade, initramfs cpio.gz, Android vendor_boot / dtbo.img); LZ4 legacy frames.
 - (Unity follow-ups 2, 2026-11-26 13:45 MSK; BC6H / ATC / PVRTC, Sprite crop + SpriteAtlas, skinned Mesh DONE — commits 0223b22, 8362ff2, 1a51b99)
   next: a real Unity corpus with BC6H / ATC / PVRTC / ASTC / crunched textures, skinned meshes and tight-packed atlases; ASTC HDR
