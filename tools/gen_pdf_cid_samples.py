@@ -12,7 +12,8 @@ fonts_cid_programs.pdf  Type 0 fonts without ToUnicode:
     C1  CIDFontType2, Identity-H, CIDToGIDMap /Identity, (3,1) cmap; /W [1 [600 600 750]] (CID 3: 750 vs 600 mismatch)
     C2  CIDFontType2, Identity-H, CIDToGIDMap stream (CID 100 -> GID 3, 101 -> GID 2, 102 -> GID 1), /W [100 102 600]
     C3  CIDFontType0, FontFile3 /OpenType (pretendard_cid_subset.otf: CID-keyed CFF + Unicode cmap), embedded CMap
-        stream with 1-byte codespace + cidchar/cidrange (A -> CID 3, g -> CID 537)
+        stream with 1-byte codespace + cidchar/cidrange (A -> CID 3, g -> CID 537); /W [3 [4000]] and g drawn exactly at
+        A's advance (48 pt at 12 pt) -> no space only when /W is looked up by CID (not by the code 0x41)
     C4  CIDFontType0, FontFile3 /CIDFontType0C (the bare CID CFF: glyph names cidNNNNN, no cmap) -> records, no Unicode;
         FDArray FontMatrix 1/2048 applied; /W [3 [646] 537 [700]] (CID 537: 700 vs 579.1 mismatch)
     C5  CIDFontType2 with /Encoding /UniJIS-UCS2-H (predefined, no code -> CID table here) -> map recorded, text not
@@ -120,7 +121,7 @@ def cid():
     objs = {}
     content = (b"BT /C1 12 Tf 72 700 Td <000100020003> Tj ET\n"
                b"BT /C2 12 Tf 72 680 Td <006400650066> Tj ET\n"
-               b"BT /C3 12 Tf 72 660 Td (Ag) Tj ET\n"
+               b"BT /C3 12 Tf 72 660 Td (A) Tj 48 0 Td (g) Tj ET\n"
                b"BT /C4 12 Tf 72 640 Td <00030219> Tj ET\n"
                b"BT /C5 12 Tf 72 620 Td <0041> Tj ET\n")
     page_objs(objs, {"C1": 10, "C2": 20, "C3": 30, "C4": 40, "C5": 50}, content)
@@ -138,7 +139,7 @@ def cid():
     objs[24] = stream(b"/Filter /FlateDecode", zlib.compress(bytes(m)))
     otf = rd("pretendard_cid_subset.otf")
     objs[30] = type0(b"CCCCCC+Pretendard", b"35 0 R", 31)
-    objs[31] = cidfont(b"CIDFontType0", b"CCCCCC+Pretendard", 32)
+    objs[31] = cidfont(b"CIDFontType0", b"CCCCCC+Pretendard", 32, b" /W [3 [4000]]")
     objs[32] = desc(b"CCCCCC+Pretendard", b"FontFile3", 33, 4)
     objs[33] = stream(b"/Subtype /OpenType", otf)
     objs[35] = stream(b"/Type /CMap /CMapName /A2T-OneByte /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) "

@@ -53,7 +53,7 @@ def test_cid_fonts_cidtogidmap_charset_and_unicode_fallback():
     rep, fonts = conv("fonts_cid_programs.pdf")
     assert not rep.errors
     lines = rep.data["pages"][0]["text"].split("\n")
-    assert lines[:3] == ["AЖ€", "€ЖA", "Ag"]
+    assert lines[:3] == ["AЖ€", "€ЖA", "Ag"]  # C3: /W looked up by CID 3 (4000), not by code 0x41 -> no gap before g
     assert lines[3] == "\ufffd\ufffd" and lines[4] == "\ufffd"  # bare CID CFF without cmap / predefined CMap: not guessed
     c1 = fonts["C1"]
     assert c1["cid_to_gid"] == "Identity"

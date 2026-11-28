@@ -1623,7 +1623,11 @@ class Font:
                 u = self.table[code & 0xFF]
             elif self.two_byte:
                 u = self.cid_unicode.get(self.code_to_cid(c), "\ufffd") if self.cid_unicode else "\ufffd"
-            w = self.widths.get(code, self.default_w if self.two_byte else 0.0)
+            wkey = code
+            if self.two_byte and self._code_cid is not None:  # /W is indexed by CID: map the code through the embedded CMap
+                cid = self._code_cid.get(c)
+                wkey = cid if cid is not None else code
+            w = self.widths.get(wkey, self.default_w if self.two_byte else 0.0)
             if not w:
                 w = 500.0 if not self.two_byte else 1000.0
             out.append((u or "", w * self.scale, len(c) == 1 and code == 32))
