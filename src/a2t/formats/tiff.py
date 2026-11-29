@@ -231,6 +231,14 @@ def _unpack(buf: bytes, n: int, bits: int, fmt: int, bo: str) -> list:
     if bits < 8:
         per, mask = 8 // bits, (1 << bits) - 1
         return [(buf[i // per] >> (8 - bits * (i % per + 1))) & mask for i in range(n)]
+    if fmt == 1 and 8 < bits < 16:  # DNG / camera raws: 10 / 12 / 14-bit samples packed MSB first
+        mask, out, step = (1 << bits) - 1, [], bits  # `bits` bytes hold exactly 8 samples
+        shifts = [bits * (7 - j) for j in range(8)]
+        for p in range(0, (n * bits + 7) // 8, step):
+            chunk = buf[p:p + step]
+            v = int.from_bytes(chunk.ljust(step, b"\0"), "big")
+            out.extend([(v >> s) & mask for s in shifts])
+        return out[:n]
     code = {(16, 1): "H", (16, 2): "h", (32, 1): "I", (32, 2): "i", (32, 3): "f", (64, 3): "d"}[(bits, fmt)]
     return list(struct.unpack(f"{bo}{n}{code}", buf[:n * bits // 8]))
 
@@ -272,7 +280,7 @@ def decode_samples(t: Tiff, raw: dict, notes: dict | None = None):
                              "samples not decoded")
     elif any(b != bits for b in bps) or (bits, fmt) not in ((1, 1), (2, 1), (4, 1), (8, 1), (8, 2), (16, 1), (16, 2),
                                                             (32, 1), (32, 2), (32, 3), (64, 3)) and \
-            not (comp == 7 and (bits, fmt) == (12, 1)):
+            not (comp == 7 and (bits, fmt) == (12, 1)) and not (fmt == 1 and 8 < bits < 16 and comp != 7):
         raise ValueError(f"bits per sample {bps} (sample format {fmt}) not decoded")
     if comp == 7 and not lossless:
         if bits not in (8, 12) or fmt != 1 or planar != 1 or (phot, spp) not in ((0, 1), (1, 1), (2, 3), (6, 3), (5, 4)):
@@ -283,7 +291,7 @@ def decode_samples(t: Tiff, raw: dict, notes: dict | None = None):
         sub = _ints(g(530, [2, 2]))
         if len(sub) < 2 or sub[0] not in (1, 2, 4) or sub[1] not in (1, 2, 4) or sub[1] > sub[0]:
             raise ValueError(f"YCbCrSubSampling {sub} not decoded")
-    elif not lossless and phot not in (0, 1, 2, 3, 5) or (phot == 2 and spp < 3) or (phot == 5 and (spp < 4 or g(332, 1) != 1)):
+    elif not lossless and phot not in (0, 1, 2, 3, 5, 32803, 34892) or (phot == 32803 and spp != 1) or (phot == 2 and spp < 3) or (phot == 5 and (spp < 4 or g(332, 1) != 1)):
         raise ValueError(f"photometric {PHOTOMETRIC.get(phot, phot)} / {spp} samples not decoded")
     if phot == 3 and (spp != 1 or bits > 16 or fmt != 1):
         raise ValueError("palette image with more than one sample / over 16 bits")
@@ -307,7 +315,7 @@ def decode_samples(t: Tiff, raw: dict, notes: dict | None = None):
     if lossless or comp == 7:
         tc = "B" if bits <= 8 else "H"
     else:
-        tc = {1: "B", 2: "b"}[fmt] if bits <= 8 else {(16, 1): "H", (16, 2): "h", (32, 1): "I", (32, 2): "i",
+        tc = {1: "B", 2: "b"}[fmt] if bits <= 8 else "H" if bits < 16 else {(16, 1): "H", (16, 2): "h", (32, 1): "I", (32, 2): "i",
                                                        (32, 3): "f", (64, 3): "d"}[(bits, fmt)]
     if array(tc).itemsize * 8 < max(bits, 8):
         tc = {"I": "L", "i": "l"}[tc]
@@ -371,6 +379,16 @@ def decode_samples(t: Tiff, raw: dict, notes: dict | None = None):
                 vals[base:base + n * spp] = array(tc, v[:n * spp])
             else:
                 vals[base + plane:base + n * spp:spp] = array(tc, v[:n])
+    if phot in (32803, 34892) and 50712 in raw and fmt == 1:
+        lut = _ints(g(50712))
+        if lut and max(lut) < 65536:  # DNG LinearizationTable: stored codes -> linear values (beyond the end: last)
+            last = len(lut) - 1
+            vals = array("H", [lut[v] if v <= last else lut[last] for v in vals])
+            nb = max(bits, max(lut).bit_length())
+            if notes is not None:
+                notes["linearization"] = (f"DNG LinearizationTable ({len(lut)} entries) applied: stored {bits}-bit codes "
+                                          f"-> linear values 0..{max(lut)} (as dng_validate / LibRaw)")
+            bits = nb
     return w, h, spp, bits, fmt, 2 if phot == 6 else phot, vals
 
 
