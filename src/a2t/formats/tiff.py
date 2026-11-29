@@ -271,11 +271,18 @@ def decode_samples(t: Tiff, raw: dict, notes: dict | None = None):
             raise ValueError(f"lossless JPEG with photometric {PHOTOMETRIC.get(phot, phot)} / {spp} x {bps}-bit "
                              "samples not decoded")
     elif any(b != bits for b in bps) or (bits, fmt) not in ((1, 1), (2, 1), (4, 1), (8, 1), (8, 2), (16, 1), (16, 2),
-                                                            (32, 1), (32, 2), (32, 3), (64, 3)):
+                                                            (32, 1), (32, 2), (32, 3), (64, 3)) and \
+            not (comp == 7 and (bits, fmt) == (12, 1)):
         raise ValueError(f"bits per sample {bps} (sample format {fmt}) not decoded")
     if comp == 7 and not lossless:
-        if bits != 8 or fmt != 1 or planar != 1 or (phot, spp) not in ((0, 1), (1, 1), (2, 3), (6, 3), (5, 4)):
+        if bits not in (8, 12) or fmt != 1 or planar != 1 or (phot, spp) not in ((0, 1), (1, 1), (2, 3), (6, 3), (5, 4)):
             raise ValueError(f"JPEG with photometric {PHOTOMETRIC.get(phot, phot)} / {spp} x {bits}-bit samples not decoded")
+    elif phot == 6 and comp != 7:  # uncompressed / LZW / Deflate ... YCbCr: libtiff's packed data units
+        if bits != 8 or fmt != 1 or spp != 3 or planar != 1 or pred != 1:
+            raise ValueError(f"YCbCr with {spp} x {bps}-bit samples (planar {planar}, predictor {pred}) not decoded")
+        sub = _ints(g(530, [2, 2]))
+        if len(sub) < 2 or sub[0] not in (1, 2, 4) or sub[1] not in (1, 2, 4) or sub[1] > sub[0]:
+            raise ValueError(f"YCbCrSubSampling {sub} not decoded")
     elif not lossless and phot not in (0, 1, 2, 3, 5) or (phot == 2 and spp < 3) or (phot == 5 and (spp < 4 or g(332, 1) != 1)):
         raise ValueError(f"photometric {PHOTOMETRIC.get(phot, phot)} / {spp} samples not decoded")
     if phot == 3 and (spp != 1 or bits > 16 or fmt != 1):
@@ -284,6 +291,8 @@ def decode_samples(t: Tiff, raw: dict, notes: dict | None = None):
         raise ValueError(f"predictor {pred} not decoded for sample format {fmt}")
     if 322 in raw:
         tw, th = g(322), g(323)
+        if not isinstance(tw, int) or not isinstance(th, int) or tw <= 0 or th <= 0 or tw * th > MAX_PIXELS:
+            raise ValueError(f"tile size {tw}x{th} is not usable (empty or over the pixel budget)")
         offs, cnts = _ints(g(324)), _ints(g(325))
         across, down = (w + tw - 1) // tw, (h + th - 1) // th
         per_plane = across * down
@@ -295,7 +304,7 @@ def decode_samples(t: Tiff, raw: dict, notes: dict | None = None):
         geo = lambda i: (0, i * rps, w, min(rps, h - i * rps))
     nps = spp if planar == 1 else 1  # samples per pixel inside one piece
     # typed array instead of a list: 1 / 2 / 4 / 8 bytes per sample (a 4096x4096 RGBA image would be ~540 MB as a list)
-    if lossless:
+    if lossless or comp == 7:
         tc = "B" if bits <= 8 else "H"
     else:
         tc = {1: "B", 2: "b"}[fmt] if bits <= 8 else {(16, 1): "H", (16, 2): "h", (32, 1): "I", (32, 2): "i",
@@ -310,7 +319,10 @@ def decode_samples(t: Tiff, raw: dict, notes: dict | None = None):
             continue
         src = t.d[t.base + offs[i]:t.base + offs[i] + cnts[i]]
         rb = (pw * nps * bits + 7) // 8
-        need = rb * ph
+        need = rb * min(ph, h - y0)  # rows past the image are never read
+        if phot == 6 and comp != 7:  # data units of sh x sv Y + Cb + Cr per block
+            sh, sv = sub[0], sub[1]
+            need = -(-pw // sh) * -(-min(ph, h - y0) // sv) * (sh * sv + 2)
         if comp == 1:
             buf = src
         elif comp == 5:
@@ -328,11 +340,18 @@ def decode_samples(t: Tiff, raw: dict, notes: dict | None = None):
             _lossless_piece(bytes(src), raw[347][3] if 347 in raw else None, vals, w, h, x0, y0, pw, ph, spp,
                             (1 << bits) - 1, notes, i)
             continue
+        elif comp == 7 and bits == 12:
+            _jpeg12_piece(bytes(src), raw[347][3] if 347 in raw else None, phot, vals, w, h, x0, y0, pw, ph, spp,
+                          notes, f"{'tile' if 322 in raw else 'strip'} {i}")
+            continue
         elif comp == 7:
             buf = _jpeg_piece(bytes(src), raw[347][3] if 347 in raw else None, phot, pw, ph, nps, notes)
         else:
             buf = zlib.decompressobj().decompress(src, need)
         buf = bytearray(buf[:need].ljust(need, b"\0"))
+        if phot == 6 and comp != 7:
+            _ycbcr_units(buf, sub[0], sub[1], pw, ph, vals, w, h, x0, y0, _ycbcr_tables(raw))
+            continue
         for y in range(min(ph, h - y0)):
             row = buf[y * rb:(y + 1) * rb]
             if pred == 3:
@@ -352,7 +371,72 @@ def decode_samples(t: Tiff, raw: dict, notes: dict | None = None):
                 vals[base:base + n * spp] = array(tc, v[:n * spp])
             else:
                 vals[base + plane:base + n * spp:spp] = array(tc, v[:n])
-    return w, h, spp, bits, fmt, 2 if comp == 7 and phot == 6 else phot, vals
+    return w, h, spp, bits, fmt, 2 if phot == 6 else phot, vals
+
+
+def _f32(x):
+    return struct.unpack("f", struct.pack("f", x))[0]
+
+
+def _ycbcr_tables(raw):
+    """libtiff's TIFFYCbCrToRGBInit (tif_color.c) in float32 arithmetic: YCbCrCoefficients (default 0.299 / 0.587 /
+    0.114) and ReferenceBlackWhite (default 0 255 128 255 128 255) -> (Y, Cr->R, Cb->B, Cr->G, Cb->G) tables."""
+    def flt(tag, dflt):
+        v = raw[tag][2] if tag in raw else dflt
+        v = v if isinstance(v, list) else [v]
+        return [_f32(x if x is not None else 0.0) for x in v] if len(v) >= len(dflt) else [_f32(x) for x in dflt]
+    lr, lg, lb = flt(529, [0.299, 0.587, 0.114])[:3]
+    rbw = flt(532, [0.0, 255.0, 128.0, 255.0, 128.0, 255.0])[:6]
+    clamp = lambda f, lo, hi: lo if f < lo else hi if f > hi else f
+    fix = lambda f: int(f * 65536.0 + 0.5)  # (int32)((float * 65536) + 0.5 double)
+    f1 = _f32(2 - _f32(2 * lr))
+    f2 = _f32(_f32(lr * f1) / lg) if lg else 0.0
+    f3 = _f32(2 - _f32(2 * lb))
+    f4 = _f32(_f32(lb * f3) / lg) if lg else 0.0
+    d1, d2, d3, d4 = fix(clamp(f1, 0.0, 2.0)), -fix(clamp(f2, 0.0, 2.0)), fix(clamp(f3, 0.0, 2.0)), -fix(clamp(f4, 0.0, 2.0))
+
+    def code2v(c, rb, rw, cr):
+        den = _f32(rw - rb)
+        return _f32(_f32((c - int(rb)) * cr) / (den if den != 0 else 1.0))
+    cb_lo, cb_hi = _f32(rbw[2] - 128.0), _f32(rbw[3] - 128.0)
+    cr_lo, cr_hi = _f32(rbw[4] - 128.0), _f32(rbw[5] - 128.0)
+    ytab, crr, cbb, crg, cbg = [], [], [], [], []
+    for i in range(256):
+        x = i - 128
+        cr = int(clamp(code2v(x, cr_lo, cr_hi, 127.0), -4096.0, 4096.0))
+        cb = int(clamp(code2v(x, cb_lo, cb_hi, 127.0), -4096.0, 4096.0))
+        crr.append((d1 * cr + 32768) >> 16)
+        cbb.append((d3 * cb + 32768) >> 16)
+        crg.append(d2 * cr)
+        cbg.append(d4 * cb + 32768)
+        ytab.append(int(clamp(code2v(x + 128, rbw[0], rbw[1], 255.0), -4096.0, 4096.0)))
+    return ytab, crr, cbb, crg, cbg
+
+
+def _ycbcr_units(buf, sh, sv, pw, ph, vals, w, h, x0, y0, tabs):
+    """One strip / tile of packed YCbCr data units (sh x sv luma samples, then Cb, Cr) -> RGB in vals, chroma
+    replicated over its block and converted as libtiff's TIFFRGBAImage does (TIFFYCbCrtoRGB, no interpolation)."""
+    ytab, crr, cbb, crg, cbg = tabs
+    lim = lambda v: 0 if v < 0 else 255 if v > 255 else v
+    across, n = -(-pw // sh), sh * sv + 2
+    for by in range(-(-min(ph, h - y0) // sv)):
+        for bx in range(across):
+            u = (by * across + bx) * n
+            cb, cr = buf[u + n - 2], buf[u + n - 1]
+            rr, bb, gg = crr[cr], cbb[cb], cbg[cb] + crg[cr]
+            for j in range(sv):
+                y = by * sv + j
+                if y >= ph or y0 + y >= h:
+                    break
+                for i in range(sh):
+                    x = bx * sh + i
+                    if x >= pw or x0 + x >= w:
+                        break
+                    yy = ytab[buf[u + j * sh + i]]
+                    o = ((y0 + y) * w + x0 + x) * 3
+                    vals[o] = lim(yy + rr)
+                    vals[o + 1] = lim(yy + (gg >> 16))
+                    vals[o + 2] = lim(yy + bb)
 
 
 def _lossless_jpeg_pieces(t: Tiff, raw: dict) -> bool:
@@ -404,6 +488,37 @@ def _jpeg_piece(src: bytes, tables, phot: int, pw: int, ph: int, nps: int, notes
     rb, n = pw * nps, min(w, pw) * nps
     rows = [px[y * w * nps:y * w * nps + n].ljust(rb, b"\0") for y in range(min(h, ph))]
     return b"".join(rows)
+
+
+def _jpeg12_piece(src, tables, phot, vals, w, h, x0, y0, pw, ph, spp, notes, where):
+    """One 12-bit DCT JPEG strip / tile (BitsPerSample 12, compression 7) -> its 12-bit samples written into vals,
+    YCbCr converted to RGB with libjpeg's 12-bit tables (as libtiff's JPEGCOLORMODE_RGB). A damaged piece decodes as
+    far as the data goes (libjpeg pads the rest); a piece that does not decode at all stays zero, with the reason."""
+    dec = jpegdec.Decoder(src, tables=bytes(tables) if tables else None, max_pixels=MAX_PIXELS)
+    try:
+        dw, dh, _mode, _px = dec.decode({6: "YCbCr", 2: "RGB", 5: "CMYK"}.get(phot))
+    except jpegdec.JpegError as ex:
+        if notes is not None:
+            notes.setdefault("problems", []).append(f"{where}: JPEG: {ex}")
+        return
+    if notes is not None:
+        for n in dict.fromkeys(dec.notes):
+            notes.setdefault("problems", []).append(f"{where}: JPEG: {n}")
+    if dec.full is None or dec.full[1] != 12:
+        if notes is not None:
+            notes.setdefault("problems", []).append(
+                f"{where}: BitsPerSample 12 but the JPEG stream has {dec.precision}-bit precision (left blank)")
+        return
+    full, nc = dec.full[2], {"L": 1, "RGB": 3, "CMYK": 4}[dec.full[0]]
+    if nc != spp:
+        if notes is not None:
+            notes.setdefault("problems", []).append(
+                f"{where}: JPEG has {nc} components, the IFD {spp} samples per pixel (left blank)")
+        return
+    n = min(pw, w - x0, dw)
+    for y in range(min(ph, h - y0, dh)):
+        base = ((y0 + y) * w + x0) * spp
+        vals[base:base + n * spp] = array(vals.typecode, full[y * dw * spp:(y * dw + n) * spp])
 
 
 def _interchange_jpeg(t: Tiff, raw: dict):
@@ -510,7 +625,7 @@ class TiffConverter:
     extensions = (".tif", ".tiff", ".dng", ".btf", ".tf8", ".nef", ".cr2", ".arw", ".pef", ".orf", ".srw", ".3fr", ".erf")
     description = ("Every IFD (chain, SubIFDs, Exif / GPS / Interop) with all tags, typed values and names (baseline, "
                    "Exif, DNG); strips / tiles (chunky or planar) of 1/2/4/8/16/32-bit integer and 32/64-bit float gray, "
-                   "RGB(A), YCbCr-JPEG, palette and CMYK images (none / LZW / Deflate / PackBits / zstd / JPEG, lossless JPEG "
+                   "RGB(A), YCbCr (JPEG or packed, subsampled), palette and CMYK images (none / LZW / Deflate / PackBits / zstd / 8- and 12-bit JPEG, lossless JPEG "
                    "(DNG raw tiles: CFA mosaics / LinearRaw, 2 – 16 bits), predictors 2 and 3; bilevel "
                    "CCITT RLE, T.4 / Group 3 1-D and 2-D, T.6 / Group 4 fax; old-style JPEG / thumbnail IFDs through "
                    "JPEGInterchangeFormat) decoded to pixel stats + 8-bit PNG children.")

@@ -1,0 +1,7 @@
+{
+ "cmyk_tiles.tif": "607ee3f2aad403fe998d20834bd446843ebbefd22375e5528ccf94583f7a8d6f",
+ "gray_strips.tif": "b32de592a9ca37307b985c09e95520b9b7780aabcd99f56abb59bee3b9d7bbfc",
+ "rgb_jpeg_strips.tif": "0f7327aced98da837d04d3caef0bd142c450e0298c62fe3c1f8b604ba53af9fa",
+ "ycbcr_420_tiles.tif": "4ab7f02b8f118e4f29a8a0fe60142d34a224db502769ec50f593f63bb3cae526",
+ "ycbcr_422_strips.tif": "429d41a7bae02d7502e2b9a3a397d0df7650552f3e81617874623493253c6bca"
+}

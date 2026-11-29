@@ -1,0 +1,27 @@
+{
+ "sub11_strips.tif": [
+  70,
+  30,
+  "78dca99db18dee39daaa25b14915a16ef266e7fd8ca5a8f281f850c25087da00"
+ ],
+ "sub21_tiles.tif": [
+  30,
+  29,
+  "e332c3fea7e05632971f689d0fde186f3c925c6f22140faba3199afcf34f2150"
+ ],
+ "sub22_strips_deflate.tif": [
+  18,
+  36,
+  "1378d14535d79004545612c2a6df96c62c9d0e4cc1a4eea2fbd0170ba65a95b7"
+ ],
+ "sub41_strips.tif": [
+  50,
+  37,
+  "3b8a5ff5ee9deb9ded032920a6bf799fb2abb241d90993c530c42eed4bcbfc5d"
+ ],
+ "sub42_tiles_deflate.tif": [
+  37,
+  22,
+  "f72bf815384e3414adef7e92d98ec45dd2dee68f43334a7379532b95f424504f"
+ ]
+}
